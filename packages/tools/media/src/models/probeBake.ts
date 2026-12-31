@@ -26,6 +26,8 @@ export interface LightProbeBake3D {
   readonly surfaces: readonly LightProbeSurface3D[];
   /** Stationary emitters only. Their directions point from the emitter to the scene. */
   readonly lights: readonly LightProbeEmitter3D[];
+  /** World metres per volume-local unit. Point and spot ranges are always in metres. */
+  readonly metersPerUnit?: number;
   /** Uniform solid-angle paths per probe, default 256. */
   readonly samples?: number;
 }
@@ -112,12 +114,12 @@ export interface ProbeCapture {
   readonly hits: Float32Array;
 }
 
-function captureSurfaces(
+function* captureSurfaces(
   input: LightProbeBake3D,
   count: number,
   scene: ProbeScene,
   paths: ReturnType<typeof sphere>,
-): ProbeCapture {
+): Generator<void, ProbeCapture> {
   const { resolution: n, size } = input;
   const cell = new Vector3(size.x / n.x, size.y / n.y, size.z / n.z);
   const data = new Float32Array(count * probeRows * 4);
@@ -126,6 +128,7 @@ function captureSurfaces(
   const ray = new Ray();
   let cursor = 0;
   for (let i = 0; i < count; i++) {
+    if (i > 0 && i % 16 === 0) yield;
     center(ray.origin, input, i);
     if (!visibility(scene, ray, cell, data, i * probeRows * 4)) continue;
     for (let p = 0; p < paths.length; p++) {
@@ -162,16 +165,17 @@ function captureSurfaces(
   return { data, hits: hits.subarray(0, cursor) };
 }
 
-function attenuation(light: Exclude<Emitter, { kind: "sky" }>, ray: Ray) {
+function attenuation(light: Exclude<Emitter, { kind: "sky" }>, ray: Ray, metersPerUnit: number) {
   if (light.kind === "directional") {
     ray.direction.copy(light.direction).negate();
     return 1;
   }
   const distance = ray.direction.subVectors(light.position, ray.origin).length();
-  if (!distance || (light.range && distance >= light.range)) return 0;
+  const meters = distance * metersPerUnit;
+  if (!distance || (light.range && meters >= light.range)) return 0;
   ray.direction.multiplyScalar(1 / distance);
-  const window = light.range ? 1 - (distance / light.range) ** 4 : 1;
-  let factor = (window * window) / Math.max(distance * distance, 0.01);
+  const window = light.range ? 1 - (meters / light.range) ** 4 : 1;
+  let factor = (window * window) / Math.max(meters * meters, 0.01);
   if (light.kind === "spot") {
     const cosine = -ray.direction.dot(light.direction);
     if (cosine <= light.outer) return 0;
@@ -198,7 +202,7 @@ function skyResponse(scene: ProbeScene, ray: Ray, normal: Vector3, front: Vector
   return sum * ((2 * Math.PI) / 8);
 }
 
-function integrate(
+function* integrate(
   input: LightProbeBake3D,
   scene: ProbeScene,
   paths: ReturnType<typeof sphere>,
@@ -213,6 +217,7 @@ function integrate(
   const coefficients = new Float64Array(27);
   let previous = -1;
   for (let j = 0; j < hits.length; j += record) {
+    if (j > 0 && j % (4096 * record) === 0) yield;
     const i = hits[j]!,
       p = hits[j + 1]!;
     if (i !== previous) {
@@ -230,7 +235,7 @@ function integrate(
         irradiance.addScaledVector(light.power, skyResponse(scene, shadow, normal, front, p));
         continue;
       }
-      let strength = attenuation(light, shadow);
+      let strength = attenuation(light, shadow, input.metersPerUnit ?? 1);
       if (!strength || front.dot(shadow.direction) <= 0) continue;
       strength *= normal.dot(shadow.direction);
       if (strength <= 0) continue;
@@ -253,6 +258,9 @@ function integrate(
 
 export function prepareLightProbeBake(recipe: LightProbeBake3D) {
   const count = lightProbeCount(recipe, "light probe bake");
+  const scale = recipe.metersPerUnit ?? 1;
+  if (!(scale > 0 && Number.isFinite(scale)))
+    throw new Error("light probe bake: metersPerUnit must be positive and finite");
   // Place the rays on precisely the grid recoverable from the float32 header.
   const { x, y, z } = recipe.size;
   const input = { ...recipe, size: { x: Math.fround(x), y: Math.fround(y), z: Math.fround(z) } };
@@ -270,6 +278,11 @@ export function prepareLightProbeBake(recipe: LightProbeBake3D) {
 
 /** Capture optical geometry, shade the visible surfaces and encode one indirect diffuse bounce. */
 export function bakeLightProbeVolume(input: LightProbeBake3D): Uint8Array {
+  function finish<T>(work: Generator<void, T>) {
+    let step = work.next();
+    while (!step.done) step = work.next();
+    return step.value;
+  }
   const bake = prepareLightProbeBake(input);
-  return bake.integrate(bake.capture());
+  return finish(bake.integrate(finish(bake.capture())));
 }

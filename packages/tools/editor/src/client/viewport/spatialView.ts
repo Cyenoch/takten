@@ -12,6 +12,7 @@ import {
   view3D,
   worldOfCamera,
   type View3D,
+  type RenderDebugMode,
 } from "@takten/render";
 import type { PixiRender } from "@takten/render-pixi";
 import type { ResolvedDocument } from "@takten/scene";
@@ -27,7 +28,6 @@ import {
   Box3Helper,
   DirectionalLight,
   Group,
-  InstancedMesh,
   Light,
   LineBasicMaterial,
   LineSegments,
@@ -62,6 +62,7 @@ type Projection = "perspective" | "orthographic";
 type Inspection = {
   mode: Mode;
   projection: Projection;
+  debugView: RenderDebugMode;
   space: Space;
   anchor: Anchor;
   editShape: boolean;
@@ -71,6 +72,12 @@ type Inspection = {
 };
 
 type InspectionCamera = PerspectiveCamera | OrthographicCamera;
+export interface SpatialPlace {
+  readonly file: string;
+  readonly camera: InspectionCamera;
+  readonly target: Vector3;
+  readonly mode: "2d" | "3d" | "model";
+}
 const fov = 50;
 const tangent = Math.tan((fov * Math.PI) / 360);
 const clip = { near: 0.01, far: 100000 };
@@ -280,6 +287,7 @@ interface Marker {
 export class SpatialView {
   readonly settings = new Store<Inspection>({
     mode: "2d",
+    debugView: "none",
     projection: "perspective",
     space: "world",
     anchor: "a",
@@ -306,10 +314,7 @@ export class SpatialView {
   private readonly markers: Marker[] = [];
   private readonly outline = new Box3Helper(new Box3(), 0xffbb55);
   private readonly target = new Vector3();
-  private readonly places = new Map<
-    string,
-    { camera: InspectionCamera; target: Vector3; mode: "2d" | "3d" | "model" }
-  >();
+  private readonly places = new Map<string, SpatialPlace>();
   private readonly roots = new Map<EntityId, Object3D>();
   private camera: InspectionCamera = new PerspectiveCamera(fov, 1, clip.near, clip.far);
   moves = 0;
@@ -325,7 +330,10 @@ export class SpatialView {
     private readonly element: HTMLElement,
     readonly redraw: () => void,
     readonly terrain?: TerrainBrush,
-  ) {}
+    place?: SpatialPlace,
+  ) {
+    if (place) this.places.set(place.file, place);
+  }
 
   get planar() {
     return this.settings.state.mode === "2d";
@@ -334,11 +342,14 @@ export class SpatialView {
   remember(file: string) {
     this.disconnect();
     const { mode } = this.settings.state;
-    this.places.set(file, {
+    const place: SpatialPlace = {
+      file,
       camera: this.camera,
       target: this.target.clone(),
       mode: mode === "camera" ? "3d" : mode,
-    });
+    };
+    this.places.set(file, place);
+    return place;
   }
 
   /** Each open document has its own inspection pose, including model assets. */
@@ -704,8 +715,10 @@ export class SpatialView {
     if (this.planar) return false;
     if (this.settings.state.mode === "camera") {
       if (game?.kind === "3d") {
-        this.render.onPresented(game, () => this.settings.set({ shot: cameraShot3D(game) }));
-        this.render.setViews([game], this.render.targetViews);
+        const { debugView } = this.settings.state;
+        const displayed = debugView === "none" ? game : { ...game, debugView };
+        this.render.onPresented(displayed, () => this.settings.set({ shot: cameraShot3D(game) }));
+        this.render.setViews([displayed], this.render.targetViews);
         this.render.setScreenLayersHidden?.(!editor.viewport.state.ui);
         this.render.setScreenLayerTransform?.(undefined);
         return true;
@@ -736,6 +749,7 @@ export class SpatialView {
       scaleZ: 1,
     });
     this.cameraView = view3D({
+      debugView: this.settings.state.debugView,
       pose,
       viewport: { x: 0, y: 0, width, height },
       clearColor: 0x242831,
@@ -772,23 +786,9 @@ export class SpatialView {
     const entity = id && view.shapes.isEligible(id) ? view.entity(id) : undefined;
     const selected = entity !== undefined ? this.roots.get(entity) : undefined;
     if (this.terrain && this.settings.state.mode === "3d") {
-      // Batched instances retain their individual mesh as an invisible placement.
-      const surface =
-        selected instanceof Mesh &&
-        ((selected.visible && selected.layers.isEnabled(0)) ||
-          scene.children.some(
-            (item) =>
-              item instanceof InstancedMesh &&
-              item.visible &&
-              item.layers.isEnabled(0) &&
-              item.userData.world === world &&
-              item.userData.entities?.includes(entity),
-          ))
-          ? selected
-          : undefined;
-      const terrainAvailable = this.terrain.show(surface, cameraView);
+      const terrainAvailable = this.terrain.show(selected, cameraView);
       this.settings.set({ terrainAvailable });
-      if (terrainAvailable) this.terrain.draw(active.group);
+      if (terrainAvailable) this.terrain.draw(active.group, this.roots);
       else this.terrain.exit();
     }
     if (selected && !this.terrain?.enabled) {

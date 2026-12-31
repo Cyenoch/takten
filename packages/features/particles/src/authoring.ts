@@ -4,7 +4,7 @@ import { Transform2D } from "@takten/transform";
 
 import type { ParticleEffectsInput, ParticleEffectDef } from "./index";
 import { readEffect } from "./effect";
-import { ParticleEmitter, SimParticles } from "./index";
+import { ParticleEmitter3D, ParticleEmitter, SimParticles } from "./index";
 import { checkedNames } from "./namedCurves";
 
 export { readEffect } from "./effect";
@@ -54,6 +54,32 @@ const emitter = {
 
 export const authoring = defineBuiltinAuthoring({
   components: [
+    [
+      ParticleEmitter3D,
+      {
+        title: { en: "3D particle emitter", "zh-CN": "3D 粒子发射器" },
+        fields: {
+          effect: { title: { en: "Effect handle", "zh-CN": "效果标识" } },
+          active: { title: { en: "Emitting", "zh-CN": "发射" } },
+          seed: { title: { en: "Random seed", "zh-CN": "随机种子" } },
+          rateScale: { min: 0, title: { en: "Emission rate multiplier", "zh-CN": "发射速率倍数" } },
+          space: {
+            title: { en: "Particle space", "zh-CN": "粒子空间" },
+            enumTitles: {
+              world: { en: "World", "zh-CN": "世界空间" },
+              local: { en: "Local", "zh-CN": "局部空间" },
+            },
+          },
+          clock: {
+            title: { en: "Clock", "zh-CN": "时钟" },
+            enumTitles: {
+              scaled: { en: "Game time", "zh-CN": "游戏时间" },
+              real: { en: "Real time", "zh-CN": "真实时间" },
+            },
+          },
+        },
+      },
+    ],
     [
       ParticleEmitter,
       {

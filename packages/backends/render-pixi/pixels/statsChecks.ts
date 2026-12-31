@@ -55,7 +55,12 @@ async function compare(
   check(
     `stats cost nothing after the last collector: ${name}`,
     calls() === before && Object.values(s.render.stats).every((v) => v === 0),
-    s.render.stats,
+    {
+      method,
+      restored: calls() === before,
+      nonzero: Object.entries(s.render.stats).flatMap(([key, value]) => (value === 0 ? [] : [key])),
+      stats: s.render.stats,
+    },
   );
   s.dispose();
   oracle.stop();
@@ -146,20 +151,31 @@ async function retainedTarget() {
   try {
     const { world, assets, render } = s;
     render.setQuality("low");
-    const camera = world.spawn();
-    addTransform(world, camera, { x: 1000, y: 1000 });
-    world.add(camera, Camera2D, { layerMask: 1 });
     const texture = targetTexture(assets, "steady");
-    world.add(camera, RenderTarget2D, { texture, width: 256, height: 256 });
-    const shader = defineShader({
-      name: "steady",
-      uniforms: {},
-      fragment: "vec4 effect(vec2 uv) { return source(uv).bgra; }",
-      wgsl: "fn effect(uv: vec2<f32>) -> vec4<f32> { return source(uv).bgra; }",
-    });
-    world.add(camera, PostShader, { shader: shaderHandle(assets, shader) });
-    s.sprite("white", 1000, 1000, 256, 256, 0, { tint: 0xff0000 });
-    s.sprite("target:steady", 128, 128, 256, 256, 1);
+    const shader = shaderHandle(
+      assets,
+      defineShader({
+        name: "steady",
+        uniforms: {},
+        fragment: "vec4 effect(vec2 uv) { return source(uv).bgra; }",
+        wgsl: "fn effect(uv: vec2<f32>) -> vec4<f32> { return source(uv).bgra; }",
+      }),
+    );
+    const open = () => {
+      const camera = world.spawn();
+      addTransform(world, camera, { x: 1000, y: 1000 });
+      world.add(camera, Camera2D, { layerMask: 1 });
+      world.add(camera, RenderTarget2D, { texture, width: 256, height: 256 });
+      world.add(camera, PostShader, { shader });
+      const actors = [
+        camera,
+        s.sprite("white", 1000, 1000, 256, 256, 0, { tint: 0xff0000 }),
+        s.sprite("target:steady", 128, 128, 256, 256, 1),
+        s.sprite("target:steady", 80, 80, 64, 64, 3),
+      ];
+      return { camera, actors };
+    };
+    let { camera, actors } = open();
     await Effect.runPromise(assets.whenLoaded());
     s.frame();
     s.frame();
@@ -180,6 +196,69 @@ async function retainedTarget() {
       created === 0 && released === 0 && writes === 2 && !!readers?.length,
       { baseline, created, released, writes, readers, owners: [...owners] },
     );
+    if (new URLSearchParams(location.search).has("perf")) {
+      const perf = performance as Performance & {
+        measureUserAgentSpecificMemory?(): Promise<{ bytes: number }>;
+        memory?: { usedJSHeapSize: number };
+      };
+      const collect = async () => {
+        const memory = await perf.measureUserAgentSpecificMemory?.();
+        return { page: memory?.bytes, js: perf.memory?.usedJSHeapSize };
+      };
+      let allocations = 0,
+        removals = 0;
+      let site: number | undefined;
+      const detach = render.traceResources((event) => {
+        if (event.owner !== "camera.output:" + texture) return;
+        if (event.kind === "create") {
+          allocations++;
+          site ??= event.stackId;
+        } else if (event.kind === "release") removals++;
+      });
+      try {
+        for (let i = 0; i < 600; i++) {
+          world.set(camera, RenderTarget2D, { width: i % 2 ? 256 : 128 });
+          s.frame();
+        }
+      } finally {
+        detach();
+      }
+      check(
+        "600 recreated named outputs balance with an allocation site",
+        allocations === 600 &&
+          removals === 600 &&
+          site !== undefined &&
+          !!render.resolveResourceStack(site),
+        { allocations, removals, site },
+      );
+      const cycle = () => {
+        for (const actor of actors) world.destroyImmediate(actor);
+        s.frame();
+        ({ camera, actors } = open());
+        s.frame();
+      };
+      cycle();
+      for (let i = 0; i < 62; i++) s.frame();
+      const before = await collect();
+      const first = render.renderResources();
+      await fetch("/running", { method: "POST", body: "camera scene lifetime" });
+      for (let i = 0; i < 50; i++) cycle();
+      for (let i = 0; i < 62; i++) s.frame();
+      const after = await collect();
+      const last = render.renderResources();
+      check(
+        "50 same-page scene cycles return to warmed live counts " +
+          JSON.stringify({
+            before,
+            after,
+            targets: last.targets.live,
+            framebuffers: last.framebuffers.live,
+          }),
+        first.framebuffers.live === last.framebuffers.live &&
+          first.targets.live === last.targets.live,
+        { before, after, first, last },
+      );
+    }
     for (let i = 0; i < 50; i++) {
       world.set(camera, RenderTarget2D, { width: 128 });
       s.frame();

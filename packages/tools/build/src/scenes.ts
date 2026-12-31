@@ -1,6 +1,5 @@
 import { realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { readModelDescriptor3D, validateModelSelection3D } from "@takten/assets";
 import { sceneAssets } from "@takten/scene/runtime";
 import { hasModelTools, indexMotions, levelSourceReader } from "./modelSources";
 import { checkEffectModel, effectModels } from "./visualEffects";
@@ -12,7 +11,7 @@ import { loadAuthoring } from "./authoring";
 import { resolveAssetsForTarget, listDocumentInputs } from "./overrides";
 import { isEffectAsset, isProjectInput } from "./projectFiles";
 import { playedByCode } from "./references";
-import { presentationModule } from "./presentation";
+import { presentationModule, preparationSelections } from "./presentation";
 import type { GeneratedDocuments } from "./projectTypes";
 import {
   collisionPlacements,
@@ -65,6 +64,7 @@ export async function compileScenes(
   }
   const authoring = await loadAuthoring(project, modules);
   const platform = target === "dev" ? target : platformOf(target);
+  const selections = preparationSelections(authoring.preparationSets ?? {}, platform);
   const base = scanAssets(project);
   const effective = platform === "dev" ? base : resolveAssetsForTarget(project, platform, base);
   const sources = new Map(effective.map(({ path, file }) => [path, file]));
@@ -167,11 +167,8 @@ export async function compileScenes(
       }
       const { spatialLevels, verifyLevels } = await import("./spatialLevels");
       const levels = spatialLevels(scenes);
-      const variants = Object.values(authoring.preparationSets ?? {}).flatMap(
-        (set) => set.models ?? [],
-      );
       const selected = new Set([
-        ...variants.map((v) => v.path),
+        ...selections.models,
         ...levels.flatMap((level) => [level.exact, level.base]),
       ]);
       for (const { file, asset } of references) {
@@ -239,36 +236,25 @@ export async function compileScenes(
         if (layers) await checkEffectModel(path, result, layers);
         models.set(path, result);
       }
-      await verifyLevels(project.root, levels, models);
-      for (const variant of variants) {
-        const asset = models.get(variant.path);
-        if (!asset)
-          throw new Error(target + " preparationSets " + variant.id + ": missing " + variant.path);
-        const descriptor = readModelDescriptor3D(variant.path, await asset.file.content.json());
-        validateModelSelection3D(
-          target + " preparationSets " + variant.id + " " + variant.path,
-          descriptor,
-          variant,
-        );
-      }
-      return { assets: models, animations, sprites: base.filter((asset) => asset.sprite) };
+      const spatialIndex = await verifyLevels(project, levels, models, target);
+      return {
+        assets: models,
+        animations,
+        spatialIndex,
+        sprites: base.filter((asset) => asset.sprite),
+      };
     },
   );
   const preparationInputs: string[] = [];
-  const presentation =
-    authoring.preparationSets &&
-    (await presentationModule(
-      authoring.preparationSets,
-      sources,
-      target,
-      selectedBytes,
-      documents.models,
-      (file, bytes) => {
-        const path = problemFile(project, file);
-        preparationInputs.push(path);
-        recordBakeInput?.(path, bytes);
-      },
-    ));
+  const presentation = await presentationModule(
+    project,
+    selections,
+    sources,
+    target,
+    capture,
+    documents.models,
+    (file) => preparationInputs.push(problemFile(project, file)),
+  );
   const root = realpathSync(project.root);
   // Keep the bytes validated above even if a source is saved during importer work.
   const effectFiles = new Map<string, string>();
@@ -293,7 +279,10 @@ export async function compileScenes(
   }
   return {
     ...documents,
-    ...(presentation && { presentationModule: presentation }),
+    ...(presentation && {
+      presentationModule: presentation.source,
+      preparationGroups: presentation.groups,
+    }),
     effectFiles,
     authoringSources: [...authoringSources, ...preparationInputs],
     playedByCode: playedByCode(project, documents.effects),

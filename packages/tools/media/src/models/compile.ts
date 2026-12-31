@@ -1,12 +1,25 @@
-import { Logger, NodeIO, VertexLayout, type JSONDocument, type Node } from "@gltf-transform/core";
+import {
+  Logger,
+  NodeIO,
+  VertexLayout,
+  type Document,
+  type JSONDocument,
+  type Node,
+  type Primitive,
+} from "@gltf-transform/core";
+import { EXTMeshoptCompression } from "@gltf-transform/extensions";
 import { imageSize, readModelDescriptor3D } from "@takten/assets";
 import type { ModelLevel } from "@takten/build/model-level";
 
+import type { AstcOptions } from "../textures/astc";
+import { planModelMips, bakeModelMips, type ModelSibling } from "./imageMips";
 import { animationData, type AnimationInputs } from "./animationData";
 import { compileOutfits } from "./outfit";
+import { generateModelTangents, optimizeGeometry } from "./geometryBake";
 import {
   checkProfile,
   extensions,
+  readModelDocument,
   selectors,
   splitTextureRoles,
   validateModelBytes,
@@ -14,7 +27,8 @@ import {
 
 function parts(path: string, source: Uint8Array, { json, resources }: JSONDocument) {
   const hash = new Bun.CryptoHasher("sha256").update(source);
-  const files = [...(json.buffers ?? []), ...(json.images ?? [])].map((item, index) => {
+  const buffers = (json.buffers ?? []).filter((buffer) => buffer.uri);
+  const files = [...buffers, ...(json.images ?? [])].map((item, index) => {
     const bytes = item.uri && resources[item.uri];
     if (!bytes) throw new Error(`resources[${index}]: missing "${item.uri}"`);
     const extension = "mimeType" in item ? (item.mimeType === "image/png" ? "png" : "jpg") : "bin";
@@ -27,7 +41,7 @@ function parts(path: string, source: Uint8Array, { json, resources }: JSONDocume
 }
 
 export async function openModel(bytes: Uint8Array) {
-  await validateModelBytes(bytes);
+  await validateModelBytes(bytes, undefined, "source");
   const io = new NodeIO()
     .registerExtensions(extensions)
     .setLogger(new Logger(Logger.Verbosity.ERROR));
@@ -37,7 +51,7 @@ export async function openModel(bytes: Uint8Array) {
   const scenes = selectors(source.scenes!, "scenes", "scene");
   const materials = selectors(source.materials ?? [], "materials", "material");
   const names = selectors(source.animations ?? [], "animations", "clip");
-  const document = await io.readJSON(input);
+  const document = await readModelDocument(io, input);
   const root = document.getRoot();
   for (const [i, image] of root.listTextures().entries()) {
     // NodeIO also resolves the media type carried by an embedded data URI.
@@ -54,9 +68,49 @@ export async function openModel(bytes: Uint8Array) {
 export async function bakeSkinnedOutfit3D(bytes: Uint8Array, outfit: number) {
   const { io, document } = await openModel(bytes);
   compileOutfits(document, outfit);
+  generateModelTangents(document);
   const result = await io.writeBinary(document);
   await validateModelBytes(result);
   return result;
+}
+
+export type ModelCompression = "none" | "quantize" | "meshopt" | "auto";
+
+function payloadBytes({ json }: JSONDocument) {
+  return (
+    Buffer.byteLength(JSON.stringify(json)) +
+    (json.buffers ?? []).reduce((sum, buffer) => sum + (buffer.uri ? buffer.byteLength : 0), 0)
+  );
+}
+
+async function encodeGeometry(
+  io: NodeIO,
+  document: Document,
+  generated: Primitive[],
+  mode: ModelCompression,
+) {
+  const write = async () => ({
+    ...(await io.writeJSON(document)),
+    generatedTangentBytes: generated.reduce(
+      (sum, primitive) => sum + primitive.getAttribute("TANGENT")!.getByteLength(),
+      0,
+    ),
+  });
+  if (mode === "none" || !document.getRoot().listMeshes().length) return write();
+  const { MeshoptEncoder } = await import("meshoptimizer/encoder");
+  await MeshoptEncoder.ready;
+  const original = mode === "auto" ? await write() : undefined;
+  optimizeGeometry(document, generated, MeshoptEncoder);
+  io.setVertexLayout(VertexLayout.SEPARATE);
+  if (mode === "quantize") return write();
+  const quantized = mode === "auto" ? await write() : undefined;
+  document.createExtension(EXTMeshoptCompression).setRequired(true);
+  io.registerDependencies({ "meshopt.encoder": MeshoptEncoder });
+  const compressed = await write();
+  if (!original || !quantized) return compressed;
+  return [original, quantized, compressed].reduce((best, next) =>
+    payloadBytes(next) < payloadBytes(best) ? next : best,
+  );
 }
 
 export async function compileModel(
@@ -64,6 +118,9 @@ export async function compileModel(
   bytes: Uint8Array,
   animation?: AnimationInputs,
   level?: ModelLevel,
+  astc?: AstcOptions,
+  compression: ModelCompression = "none",
+  signal?: AbortSignal,
 ) {
   const source = await openModel(bytes);
   const { io, names } = source;
@@ -75,6 +132,7 @@ export async function compileModel(
     ? await (await import("./simplify")).simplifyModel(source.document, level)
     : { document: source.document };
   const root = document.getRoot();
+  const generated = generateModelTangents(document);
   const scenes = root.listScenes().map((scene) => scene.getName());
   const defaultScene = level?.scene ?? source.defaultScene;
   const materials = root.listMaterials().map((material) => material.getName());
@@ -126,15 +184,20 @@ export async function compileModel(
   );
   if (mixed || document.hasExtension("KHR_mesh_quantization"))
     io.setVertexLayout(VertexLayout.SEPARATE);
-  const output = await io.writeJSON(document);
+  const output = await encodeGeometry(io, document, generated, compression);
   const gltf = output.json;
   splitTextureRoles(gltf);
+  const plan = astc && planModelMips(gltf, astc);
   const files = parts(path, bytes, output);
+  const bufferCount = files.length - (gltf.images?.length ?? 0);
   const encoded = JSON.stringify(gltf);
-  await validateModelBytes(
-    Buffer.from(encoded),
-    Object.fromEntries(files.map(({ uri, bytes }) => [uri, bytes])),
-  );
+  const resources = Object.fromEntries(files.map(({ uri, bytes }) => [uri, bytes]));
+  await validateModelBytes(Buffer.from(encoded), resources);
+  if (gltf.extensionsUsed?.includes(EXTMeshoptCompression.EXTENSION_NAME)) {
+    // The validator cannot inspect compressed streams. Validate a real decode too.
+    const decoded = await readModelDocument(io, { json: JSON.parse(encoded), resources });
+    await validateModelBytes(await io.writeBinary(decoded));
+  }
   const descriptor = readModelDescriptor3D(path, {
     version: 1,
     gltf,
@@ -144,16 +207,19 @@ export async function compileModel(
     clips,
     nodeNames,
     bounds: null,
-    imageBytes: files.slice(gltf.buffers?.length ?? 0).reduce((sum, file) => {
+    ...(output.generatedTangentBytes && { generatedTangentBytes: output.generatedTangentBytes }),
+    imageBytes: files.slice(bufferCount).reduce((sum, file) => {
       const size = imageSize(file.bytes);
       if (!size) throw new Error(path + ": missing image dimensions for " + file.uri);
       return sum + size.width * size.height * 4;
     }, 0),
     resources: files.map(({ uri, path }) => ({ uri, path })),
   });
+  const siblings: ModelSibling[] = files.map(({ path, bytes }) => ({ path, bytes }));
+  if (astc && plan) await bakeModelMips(siblings.slice(bufferCount), plan, astc, signal);
   return {
     descriptor,
-    siblings: files.map(({ path, bytes }) => ({ path, bytes })),
+    siblings,
     modelAnimation,
   };
 }

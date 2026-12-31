@@ -1,8 +1,12 @@
+import { Assets } from "@takten/assets";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { modelInstance, type ModelInstance } from "./models";
 import type { App } from "@takten/core";
 import {
   ParticleBudget3D,
   particleSourceRow as sourceRow,
   sampleParticleMaterial3D,
+  sampleParticleRibbon3D,
   sampleParticlePoint3D,
   type ParticleBinding3D,
   type ParticleRows3D,
@@ -43,19 +47,6 @@ function scalar(rows: ParticleRows3D, row: number, input: number | string) {
 }
 
 type Ribbon = Extract<ParticleBinding3D, { kind: "strip" | "ribbon" }>;
-
-function section(binding: Ribbon, row: number): RibbonPoint3D {
-  if (binding.kind === "strip") return binding.points[row]!;
-  const { particles, edge, segment, color, opacity } = binding;
-  const from = particles.worldPosition(row);
-  return {
-    from,
-    to: edge === undefined ? from : vector(particles, row, edge),
-    segment: scalar(particles, row, segment ?? 0),
-    color: scalar(particles, row, color ?? 0xffffff),
-    opacity: scalar(particles, row, opacity ?? 1),
-  };
-}
 
 function stripGeometry(capacity: number, centerline: boolean) {
   const geometry = new BufferGeometry();
@@ -120,7 +111,7 @@ function writeStrip(geometry: BufferGeometry, binding: Ribbon, first: number, en
     distance = 0;
   }
   for (let row = first; row < end; row++) {
-    const point = section(binding, row);
+    const point = sampleParticleRibbon3D(binding, row);
     if (previous) {
       const a = offset.subVectors(point.from, previous.from).length();
       const b = offset.subVectors(point.to, previous.to).length();
@@ -248,10 +239,146 @@ function trim(objects: (Mesh | PointLight)[], count: number) {
   }
 }
 
+function rigidShape(model: ModelInstance, binding: Solid, needsUv: boolean) {
+  const { slot } = binding;
+  const parts: BufferGeometry[] = [];
+  model.root.updateMatrixWorld(true);
+  model.root.traverseVisible((mesh) => {
+    if (!(mesh instanceof Mesh)) return;
+    if (Array.isArray(mesh.material) || "isSkinnedMesh" in mesh || mesh.morphTargetInfluences)
+      throw new Error(model.path + ": expected rigid primitives for particle output");
+    if (slot !== undefined && model.slot(mesh.material) !== slot) return;
+    if (needsUv && !mesh.geometry.hasAttribute("uv")) {
+      const emitter = binding.particles.emitter ?? binding.kind;
+      const name = model.slot(mesh.material) ?? mesh.name;
+      throw new Error(
+        `[render-pixi] ${emitter}: ${model.path} slot "${name}" requires TEXCOORD_0 for particle UVs`,
+      );
+    }
+    const instances = mesh instanceof InstancedMesh ? mesh.count : 1;
+    for (let i = 0; i < instances; i++) {
+      const transform = mesh.matrixWorld.clone();
+      if (mesh instanceof InstancedMesh) {
+        mesh.getMatrixAt(i, matrix);
+        transform.multiply(matrix);
+      }
+      const part: BufferGeometry = mesh.geometry.index
+        ? mesh.geometry.toNonIndexed()
+        : mesh.geometry.clone();
+      for (const [key, attribute] of Object.entries(part.attributes)) {
+        if (key !== "position" && key !== "normal" && !(needsUv && key === "uv")) {
+          part.deleteAttribute(key);
+          continue;
+        }
+        // A slot can mix packed and float attributes across primitives. Bake transforms
+        // in float and give Three's merge operation one layout for each attribute.
+        if (attribute.array instanceof Float32Array) continue;
+        const values = new Float32Array(attribute.count * attribute.itemSize);
+        for (let vertex = 0; vertex < attribute.count; vertex++)
+          for (let c = 0; c < attribute.itemSize; c++)
+            values[vertex * attribute.itemSize + c] = attribute.getComponent(vertex, c);
+        part.setAttribute(key, new BufferAttribute(values, attribute.itemSize));
+      }
+      if (!part.getAttribute("normal")) part.computeVertexNormals();
+      part.applyMatrix4(transform);
+      if (transform.determinant() < 0) {
+        for (const attribute of Object.values(part.attributes)) {
+          for (let j = 0; j < attribute.count; j += 3) {
+            for (let c = 0; c < attribute.itemSize; c++) {
+              const first = attribute.getComponent(j, c);
+              attribute.setComponent(j, c, attribute.getComponent(j + 1, c));
+              attribute.setComponent(j + 1, c, first);
+            }
+          }
+        }
+      }
+      parts.push(part);
+    }
+  });
+  if (!parts.length) throw new Error(model.path + ": no rigid particle geometry for slot " + slot);
+  if (parts.length === 1) return parts[0]!;
+  const geometry = mergeGeometries(parts);
+  if (!geometry) throw new Error(model.path + ": inconsistent rigid particle geometry");
+  return geometry;
+}
+
+interface ParticleShape {
+  readonly geometry: BufferGeometry;
+  readers: number;
+}
+
+// A model revision owns one transformed rigid shape per slot and layout across
+// offscreen preparation and live scenes. Per-play row buffers stay private.
+const shapes = new WeakMap<ModelInstance["resources"], Map<string, ParticleShape>>();
+
 export class ParticleDraws {
+  private readonly models = new Map<
+    string,
+    { model: ModelInstance; shape: ParticleShape; layout: string; used: boolean }
+  >();
+  private modelGeometry(app: App, handle: number, binding: Solid) {
+    const needsUv = binding.material ? binding.material.shader.spatial.uv : !!binding.texture;
+    const layout = (needsUv ? "uv/" : "plain/") + (binding.slot ?? "");
+    const key = handle + "/" + layout;
+    const previous = this.models.get(key);
+    if (previous?.model.current()) {
+      previous.used = true;
+      return previous.shape.geometry;
+    }
+    const model = modelInstance(app.get(Assets), handle, "");
+    if (!model) return;
+    let slots = shapes.get(model.resources);
+    if (!slots) shapes.set(model.resources, (slots = new Map()));
+    let shape = slots.get(layout);
+    if (!shape) {
+      try {
+        shape = { geometry: rigidShape(model, binding, needsUv), readers: 0 };
+      } catch (error) {
+        model.dispose();
+        throw error;
+      }
+      slots.set(layout, shape);
+    }
+    shape.readers++;
+    if (previous) {
+      this.models.delete(key);
+      this.releaseShape(previous);
+    }
+    this.models.set(key, { model, shape, layout, used: true });
+    return shape.geometry;
+  }
+
+  private releaseShape({
+    shape,
+    model,
+    layout,
+  }: {
+    shape: ParticleShape;
+    model: ModelInstance;
+    layout: string;
+  }) {
+    for (const [binding, batch] of this.batches)
+      if (batch.geometry === shape.geometry) {
+        batch.dispose();
+        this.batches.delete(binding);
+      }
+    if (--shape.readers === 0) {
+      shapes.get(model.resources)!.delete(layout);
+      shape.geometry.dispose();
+    }
+    model.dispose();
+  }
+
   private readonly budget = new ParticleBudget3D();
+  get availableBatches() {
+    return this.budget.availableBatches;
+  }
   report() {
     return this.budget.report();
+  }
+
+  visibility() {
+    return Array.from(this.batches.values(), (batch) => batch.visibility());
   }
 
   reportBatches(out: BatchStats[]) {
@@ -298,11 +425,12 @@ export class ParticleDraws {
     return pool;
   }
 
-  sync(app: App, alpha: number, draws: Drawable[]) {
+  sync(app: App, alpha: number, draws: Drawable[], scratch?: readonly ParticleBinding3D[]) {
+    for (const entry of this.models.values()) entry.used = false;
     const stale = new Set(this.strips.keys());
     const retired = new Set(this.batches.keys());
     const removed = new Set(this.objects.keys());
-    for (const binding of this.budget.begin(app, true)) {
+    for (const binding of this.budget.begin(app, true, scratch)) {
       const requested = binding.kind === "strip" ? binding.points.length : binding.particles.count;
       if (!requested) continue;
       if (binding.kind !== "strip" && binding.kind !== "ribbon") {
@@ -333,32 +461,43 @@ export class ParticleDraws {
             !binding.material &&
             binding.blend !== "multiply" &&
             binding.blend !== "subtract";
-          const geometry = this.geometryFor(
-            binding.kind === "mesh" ? (binding.shape ?? "box") : "plane",
-          );
+          const geometry =
+            binding.kind === "mesh" && binding.model
+              ? this.modelGeometry(app, binding.model, binding)
+              : this.geometryFor(binding.kind === "mesh" ? (binding.shape ?? "box") : "plane");
+          if (!geometry) continue;
           const cost = (geometry.index?.count ?? geometry.getAttribute("position").count) / 3;
           const opaque =
             binding.kind === "mesh" &&
+            !binding.model &&
             binding.opacity === undefined &&
             !binding.blend &&
             !binding.softDepthRange &&
+            !binding.wrap &&
+            !binding.forwardScatter &&
             (binding.flipbookCols ?? 1) === 1 &&
             (binding.flipbookRows ?? 1) === 1;
-          this.budget.geometry(binding, batch, cost, (count) => {
-            if (batch && !opaque) {
-              retired.delete(binding);
-              this.transparent(binding, geometry, draws, count);
-              return count;
-            }
-            removed.delete(binding);
-            const pool = this.pool(binding);
-            if (batch) {
-              this.instances(binding, geometry, pool, draws, count);
-              return count;
-            }
-            this.blended(app, alpha, binding, pool, draws, count);
-            return pool.length;
-          });
+          this.budget.geometry(
+            binding,
+            batch,
+            cost,
+            (count) => {
+              if (batch && !opaque) {
+                retired.delete(binding);
+                this.transparent(binding, geometry, draws, count);
+                return count;
+              }
+              removed.delete(binding);
+              const pool = this.pool(binding);
+              if (batch) {
+                this.instances(binding, geometry, pool, draws, count);
+                return count;
+              }
+              this.blended(app, alpha, binding, pool, draws, count, geometry);
+              return pool.length;
+            },
+            batch && !opaque,
+          );
         }
         continue;
       }
@@ -414,8 +553,13 @@ export class ParticleDraws {
       this.strips.delete(binding);
     }
     for (const binding of retired) {
-      this.batches.get(binding)!.dispose();
+      this.batches.get(binding)?.dispose();
       this.batches.delete(binding);
+    }
+    for (const [key, entry] of this.models) {
+      if (entry.used) continue;
+      this.releaseShape(entry);
+      this.models.delete(key);
     }
     for (const binding of removed) {
       trim(this.objects.get(binding)!, 0);
@@ -426,6 +570,10 @@ export class ParticleDraws {
   private transparent(binding: Solid, geometry: BufferGeometry, draws: Drawable[], count: number) {
     const { texture, lit, blend, sourceAlpha, particles } = binding;
     const { flipbookCols: cols = 1, flipbookRows: rows = 1 } = binding;
+    const smoke =
+      binding.wrap || binding.forwardScatter
+        ? { wrap: binding.wrap ?? 0, forwardScatter: binding.forwardScatter ?? 0 }
+        : undefined;
     const flipbook =
       cols > 1 || rows > 1 ? { cols, rows, blend: binding.flipbookBlend ?? false } : undefined;
     const surface = this.surfaces.particle({
@@ -437,9 +585,12 @@ export class ParticleDraws {
       plane: binding.kind !== "mesh",
       vertexColors: true,
       particle:
-        binding.kind === "billboard" || binding.softDepthRange || flipbook
+        binding.kind === "billboard" || binding.softDepthRange || flipbook || smoke
           ? {
               flipbook,
+              smoke,
+              flowMap: binding.flowMap,
+              flowStrength: binding.flowStrength,
               billboard:
                 binding.kind === "billboard" ? (binding.billboardMode ?? "camera") : undefined,
               stretchScale: binding.stretchScale,
@@ -522,6 +673,7 @@ export class ParticleDraws {
     pool: (Mesh | PointLight)[],
     draws: Drawable[],
     count: number,
+    geometry: BufferGeometry,
   ) {
     const { particles, layer = 0, texture = 0, order = 0 } = binding;
     const shape = binding.kind === "mesh" ? (binding.shape ?? "box") : "plane";
@@ -570,11 +722,12 @@ export class ParticleDraws {
           });
       let mesh = pool[written++] as Mesh | undefined;
       if (!mesh) {
-        mesh = new Mesh(this.geometryFor(shape), surface.material);
+        mesh = new Mesh(geometry, surface.material);
         mesh.userData.particles = particles;
         this.scene.add(mesh);
         pool.push(mesh);
       }
+      mesh.geometry = geometry;
       mesh.material = surface.material;
       mesh.renderOrder = order;
       const draw: Drawable = { root: mesh, layer, surface };
@@ -603,6 +756,8 @@ export class ParticleDraws {
   dispose() {
     for (const batch of this.batches.values()) batch.dispose();
     this.batches.clear();
+    for (const entry of this.models.values()) this.releaseShape(entry);
+    this.models.clear();
     for (const pool of this.objects.values()) trim(pool, 0);
     this.objects.clear();
     for (const mesh of this.strips.values()) removeStrip(mesh);

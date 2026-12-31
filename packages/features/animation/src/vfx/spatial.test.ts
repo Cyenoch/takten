@@ -11,7 +11,8 @@ import {
   Surface3D,
   particleBindings3D,
 } from "@takten/graphics3d";
-import { particlesPlugin } from "@takten/particles";
+import { Particles, particlesPlugin, type Effect3DRecipe } from "@takten/particles";
+import { spatialParticles } from "@takten/particles/spatial";
 import { headlessRender, Render } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { addTransform3D, Transform3D, sampleTransform3D, transformPlugin } from "@takten/transform";
@@ -538,6 +539,8 @@ test("spatial copies sample in the presentation World, keep muted slots and rele
 
 const model: ModelDescriptor3D = {
   version: 1,
+  bufferBytes: 0,
+  decodedBufferBytes: 60,
   scenes: ["Main", "Morph", "Skin"],
   defaultScene: "Main",
   materials: ["Petal", "Other"],
@@ -567,14 +570,18 @@ const model: ModelDescriptor3D = {
       { primitives: [{ material: 1, attributes: { POSITION: 0 }, targets: [{ POSITION: 0 }] }] },
     ],
     materials: [{ name: "Petal" }, { name: "Other" }],
-    accessors: [{ count: 4 }, { count: 6 }, { count: 4095 }],
+    accessors: [
+      { count: 4, type: "VEC3", componentType: 5126 },
+      { count: 6, type: "SCALAR", componentType: 5123 },
+      { count: 4095, type: "VEC3", componentType: 5126 },
+    ],
   },
 };
 
 test("check the selected rigid scene and slot before allocating any copy", () => {
   const file = "bloom.vfx.json petals petal.glb";
   const source = { model: "petal.glb", slot: "Petal" };
-  expect(rigidGeometry(file, model, source)).toEqual({ drawables: 2, triangles: 8192 });
+  expect(rigidGeometry(file, model, source)).toEqual({ batches: 2, triangles: 8192 });
   expect(() => rigidGeometry(file, model, { ...source, slot: "Other" })).toThrow(
     /bloom.*petals.*slot.*Other.*Main/,
   );
@@ -898,7 +905,7 @@ test("a tier cut keeps live program births while restricting new ones and reduci
         reason: "particles",
       });
       expect(spark!.allocatedBytes).toBeGreaterThan(0);
-      expect(ring).toMatchObject({ admitted: 32, dropped: 4 });
+      expect(ring).toMatchObject({ admitted: 36, dropped: 0 });
     }),
   ));
 
@@ -934,8 +941,11 @@ test("a full ring reports tier pressure, rejects screen layers and frees its bud
         );
       }
       app.get(Render).setQuality("low");
+      const usage = app.get(Render).effectUsage;
+      usage.instances = 224;
       const preview = effects.preview(handle, { seed: 42 });
       preview.sample(0);
+      expect(usage.batches).toBe(1);
       expect(preview.costs[0]).toMatchObject({
         id: "sparks",
         requested: 36,
@@ -943,7 +953,7 @@ test("a full ring reports tier pressure, rejects screen layers and frees its bud
         dropped: 4,
         triangles: 64,
       });
-      expect(preview.costs[0]!.reason).toContain("low drawables");
+      expect(preview.costs[0]!.reason).toContain("low instances");
       app.frame(0);
       const boards = app.presentation.query(Read(Billboard3D));
       const occupied = new Set<number>();
@@ -998,5 +1008,248 @@ test("a full ring reports tier pressure, rejects screen layers and frees its bud
         if (time >= 0.1) expect(second.costs[1]!.dropped).toBe(1);
       }
       second.cancel();
+    }),
+  ));
+
+const recipe: Effect3DRecipe = {
+  space: "spatial",
+  seed: 8,
+  maximum: 8,
+  spawn: { kind: "burst", count: 4 },
+  shape: { kind: "point" },
+  lifetime: [1, 1],
+  speed: [1, 1],
+  gravity: { x: 0, y: 0, z: 0 },
+  drag: 0,
+  ground: { kind: "none" },
+  size: [[0, 0.2]],
+  opacity: [[0, 1]],
+  tint: 0xffffff,
+  outputs: [
+    { kind: "billboard", texture: "spark.png" },
+    { kind: "plane", texture: "spark.png" },
+  ],
+  priority: "secondary",
+};
+
+test("spatial overrides follow the selected recipe through play, inspection and admission", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(
+        builder(16)
+          .use(headlessRender())
+          .use(particlesPlugin())
+          .use(visualEffectsPlugin({ spatial: spatialEffects })),
+      );
+      const fx = app.get(VisualEffects);
+      const handle = yield* fx.prepare(
+        {
+          formatVersion: 2,
+          space: "spatial",
+          definitions: {
+            dust: { kind: "emitter", recipe },
+            spray: {
+              kind: "emitter",
+              recipe: { ...recipe, spawn: { kind: "rate", perSecond: 60 } },
+            },
+            gpu: { kind: "emitter", capacity: 4, lifetime: 1 },
+          },
+          layers: [
+            {
+              id: "plume",
+              source: { program: { id: "gpu" }, execution: "compute", fallback: { id: "dust" } },
+              start: 0,
+              duration: 1,
+            },
+            { id: "mist", source: { program: { id: "spray" } }, start: 0, duration: 1 },
+            { id: "plate", source: { plane: "spark.png" }, start: 0, duration: 1 },
+          ],
+        },
+        "dust.vfx.json",
+      );
+      const options = {
+        seed: 3,
+        overrides: {
+          plume: { countScale: 0.625, sizeScale: 2, speedScale: 0, tint: 0xff0000 },
+          mist: { countScale: 0.5 },
+        },
+      };
+      const verify = () => {
+        const binding = Array.from(particleBindings3D(app)).find(
+          (item) => item.kind === "billboard" && item.particles.emitter === "plume",
+        );
+        if (binding?.kind !== "billboard") throw new Error("missing plume billboard");
+        expect(binding.particles.count).toBe(3);
+        expect(binding.particles.value("color", 0)).toBe(0xff0000);
+        expect(binding.particles.value("size", 0)).toBeCloseTo(0.4);
+        expect(binding.particles.worldVelocity?.(0)).toEqual({ x: 0, y: 0, z: 0 });
+      };
+      const play = fx.start(handle, options);
+      app.frame(0);
+      verify();
+      play.cancel();
+      const cancel = fx.play(handle, options);
+      app.frame(0);
+      verify();
+      cancel();
+      for (const preview of [fx.preview(handle, options), fx.trace(handle, options, {})]) {
+        preview.sample(0.1);
+        app.frame(0);
+        verify();
+        expect(preview.costs[1]?.particles).toBe(3);
+        preview.cancel();
+      }
+      const silent = fx.preview(handle, {
+        seed: 3,
+        overrides: { plume: { countScale: 0 }, mist: { countScale: 0 } },
+      });
+      silent.sample(0.1);
+      app.frame(0);
+      expect(silent.costs.map((cost) => cost.particles)).toEqual([0, 0, 0]);
+      silent.cancel();
+      expect(() => fx.play(handle, { seed: 3, overrides: { plate: { tint: 1 } } })).toThrow(
+        /plate/,
+      );
+      expect(() =>
+        fx.start(handle, { seed: 3, overrides: { mist: { countScale: 1093 } } }),
+      ).toThrow(/mist.*expanded emission/);
+      expect(() =>
+        fx.preview(handle, { seed: 3, overrides: { plume: { countScale: 16385 } } }),
+      ).toThrow(/plume.*expanded burst/);
+      expect([...particleBindings3D(app)]).toHaveLength(0);
+    }),
+  ));
+
+test("ordinary and composed spatial births share remaining slots by priority and release once", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(
+        builder(16)
+          .use(headlessRender())
+          .use(
+            particlesPlugin({
+              spatial: spatialParticles({
+                ambient: { ...recipe, priority: "ambient" },
+                impact: { ...recipe, priority: "impact" },
+              }),
+            }),
+          )
+          .use(visualEffectsPlugin({ spatial: spatialEffects })),
+      );
+      const fx = app.get(VisualEffects),
+        api = app.get(Particles),
+        render = app.get(Render);
+      for (const output of [
+        { kind: "beam", width: 1, endAttribute: "missing" },
+        { kind: "ribbon", width: 1, length: 4, edgeAttribute: "velocity" },
+      ] as const) {
+        const invalid = yield* Effect.flip(
+          fx.prepare(
+            {
+              formatVersion: 2,
+              space: "spatial",
+              definitions: { dust: { kind: "emitter", recipe: { ...recipe, outputs: [output] } } },
+              layers: [{ id: "plume", source: { program: { id: "dust" } }, start: 0, duration: 1 }],
+            },
+            "dust.vfx.json",
+          ),
+        );
+        expect(String(invalid)).toMatch(
+          /dust.vfx.json.*definitions.dust.recipe.outputs\[0\]\.(end|edge)Attribute.*full program/,
+        );
+      }
+      const handle = yield* fx.prepare(
+        {
+          formatVersion: 2,
+          space: "spatial",
+          definitions: { dust: { kind: "emitter", recipe } },
+          layers: [{ id: "plume", source: { program: { id: "dust" } }, start: 0, duration: 1 }],
+        },
+        "dust.vfx.json",
+      );
+      render.setQuality("low");
+      render.effectUsage.instances = 250;
+      const point = { x: 0, y: 0, z: 0 };
+      const ambient = api.burst3D(api.effect3D("ambient"), point, 1);
+      const play = fx.start(handle, { seed: 7 });
+      const impact = api.burst3D(api.effect3D("impact"), point, 1);
+      app.frame(0);
+      expect(impact.cost.admitted).toBe(4);
+      expect(ambient.cost).toMatchObject({ admitted: 0, dropped: 4, reason: "instances" });
+      expect(play.sample.estimatedHistoryBytes).toBeGreaterThan(0);
+      expect(play.sample.costs[0]).toMatchObject({
+        id: "plume",
+        admitted: 2,
+        dropped: 2,
+        reason: "instances",
+      });
+      expect(render.effectUsage.instances).toBe(256);
+      expect(
+        [...particleBindings3D(app)].filter(
+          (b) => "particles" in b && b.particles.emitter === "plume",
+        ),
+      ).toHaveLength(2);
+      impact.cancel();
+      impact.cancel();
+      play.cancel();
+      ambient.cancel();
+      expect(render.effectUsage.instances).toBe(250);
+    }),
+  ));
+
+test("a direct recipe and a VFX program compete at the same real instants across slow motion and layer boundaries", () =>
+  runTest(
+    Effect.gen(function* () {
+      const pulse: Effect3DRecipe = {
+        ...recipe,
+        spawn: { kind: "rate", perSecond: 60 },
+        priority: "impact",
+      };
+      const app = yield* buildApp(
+        builder(16)
+          .use(headlessRender())
+          .use(particlesPlugin({ budget: { high: 1 }, spatial: spatialParticles({ pulse }) }))
+          .use(visualEffectsPlugin({ spatial: spatialEffects })),
+      );
+      app.get(Render).setQuality("high");
+      const fx = app.get(VisualEffects),
+        api = app.get(Particles);
+      for (const [start, tick, expected] of [
+        [0, 3, 1],
+        [0, 1, 0],
+        [1 / 60, 2, 1],
+        [1 / 60, 0, 0],
+      ] as const) {
+        const handle = yield* fx.prepare(
+          {
+            formatVersion: 2,
+            space: "spatial",
+            definitions: {
+              dust: {
+                kind: "emitter",
+                capacity: 1,
+                lifetime: 1,
+                priority: "impact",
+                bursts: [{ at: tick / 60, count: 1 }],
+              },
+            },
+            layers: [{ id: "fire", source: { program: { id: "dust" } }, start, duration: 1 }],
+          },
+          "fire.vfx.json",
+        );
+        const direct = api.burst3D(api.effect3D("pulse"), { x: 0, y: 0, z: 0 }, 2, {
+          clock: "scaled",
+        });
+        const play = fx.start(handle, { seed: 1, clock: "real" });
+        app.frame(0);
+        app.time.slow({ scale: 0.5, seconds: 0.09 });
+        app.frame(0.1);
+        expect([direct.rows.count, play.sample.costs[0]!.particles]).toEqual([
+          expected,
+          1 - expected,
+        ]);
+        direct.cancel();
+        play.cancel();
+      }
     }),
   ));

@@ -14,16 +14,13 @@ import {
 import { installBlendModes } from "./blend";
 import { adaptToMiniGame, isMiniGame } from "./miniGame";
 import type { SpatialDevice } from "./three/device";
+import { glCompiler, invalidateGpuCaps } from "./gpuCaps";
 import { yieldWarmupTask } from "./warmupTask";
 
 declare const ENGINE_GRAPHICS3D: boolean | undefined;
 
 /** The context disappeared inside a draw, before the browser dispatched its loss event. */
 export class WebGLContextLost extends Error {}
-
-interface ParallelShaderCompile {
-  readonly COMPLETION_STATUS_KHR: number;
-}
 
 export interface WebGL2Warmup {
   compile(what: Drawable): Promise<void>;
@@ -40,11 +37,7 @@ export function createWebGL2Warmup(
   renderer: WebGLRenderer,
   gl: WebGL2RenderingContext,
 ): WebGL2Warmup {
-  const parallelExtension = () =>
-    typeof gl.getExtension === "function"
-      ? (gl.getExtension("KHR_parallel_shader_compile") as ParallelShaderCompile | null)
-      : null;
-  let parallel = parallelExtension();
+  let parallel = glCompiler(gl);
 
   let fbo: WebGLFramebuffer | null = null;
   let rb: WebGLRenderbuffer | null = null;
@@ -492,7 +485,8 @@ export function createWebGL2Warmup(
     contextChange(): void {
       generation++;
       forgetTargets();
-      parallel = parallelExtension();
+      invalidateGpuCaps(renderer);
+      parallel = glCompiler(gl);
       warmupReady = true;
     },
     dispose(): void {

@@ -320,7 +320,7 @@ test("GLSL and WGSL emit contiguous bind groups and std140 global UBOs across Sh
       pool,
       () => Texture.WHITE,
       (h) => shaders.get(h),
-      false,
+      () => false,
       world,
       (g) => controller.groupFor(g),
     );

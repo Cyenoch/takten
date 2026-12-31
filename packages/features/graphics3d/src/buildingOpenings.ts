@@ -45,7 +45,10 @@ export function openingBounds3D(
 }
 
 /** Compose an Opening3D face in the same normalized XYZ order as the indoor passes. */
-export function openingBasis3D(interior: Readonly<Affine3D>, rect: OpeningRect3D) {
+export function openingBasis3D(
+  interior: Readonly<Affine3D>,
+  rect: Omit<OpeningRect3D, "skyReach">,
+) {
   const { u, v, width, height } = rect;
   const index = interiorFaces3D.indexOf(rect.face);
   const min = { x: 0, y: 0, z: 0 },
@@ -67,6 +70,24 @@ export function openingBasis3D(interior: Readonly<Affine3D>, rect: OpeningRect3D
     m23: (min.z + max.z) / 2,
   };
   return affine3D.multiply(basis, interior, basis);
+}
+
+/** The aperture must fit on the destination face with its local +Z pointing inside. */
+export function openingFace3D(aperture: Readonly<Affine3D>, inverse: Readonly<Affine3D>) {
+  const m = affine3D.multiply(affine3D.identity(), inverse, aperture);
+  const axes = [
+    [m.m00, m.m01, m.m02, m.m03],
+    [m.m10, m.m11, m.m12, m.m13],
+    [m.m20, m.m21, m.m22, m.m23],
+  ] as const;
+  let face: OpeningRect3D["face"] | undefined;
+  for (const [axis, [u, v, direction, center]] of axes.entries()) {
+    const half = 0.5 * (Math.abs(u) + Math.abs(v));
+    if (Math.fround(Math.abs(center) + half) > 0.5) return;
+    if (Math.fround(Math.abs(center) - half) === 0.5 && direction * center < 0)
+      face = interiorFaces3D[2 * axis + Number(center > 0)];
+  }
+  return face;
 }
 
 /** Resolve the entire immutable presentation plan before camera selection or asset loading. */

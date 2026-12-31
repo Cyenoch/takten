@@ -66,7 +66,7 @@ export function createBillboards(
     draw,
     mesh,
     layer: output.layer,
-    prepare(scene: Scene, camera: Camera, live: number) {
+    prepare(scene: Scene, camera: Camera, live: number, descriptor?: GPUComputePassDescriptor) {
       camera.matrixWorldInverse.toArray(data, 0);
       camera.projectionMatrix.toArray(data, 16);
       data[32] = output.size;
@@ -74,7 +74,7 @@ export function createBillboards(
       device.queue.writeBuffer(view, 0, data);
       const encoder = device.createCommandEncoder({ label: "particle view" });
       encoder.clearBuffer(draw, 4, 4);
-      const pass = encoder.beginComputePass();
+      const pass = encoder.beginComputePass(descriptor);
       cull(pass, size / 256);
       for (const sort of passes) sort(pass, size / 256);
       pass.end();

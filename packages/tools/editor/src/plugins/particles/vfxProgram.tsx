@@ -328,7 +328,15 @@ function Renderer({
     </>
   );
 }
-function Simulation({ def, id, apply }: { def: VfxEmitter; id: string; apply: Apply }) {
+function Simulation({
+  def,
+  id,
+  apply,
+}: {
+  def: Extract<VfxEmitter, { capacity: number }>;
+  id: string;
+  apply: Apply;
+}) {
   const { passes = [], grids = [] } = def;
   const [active, setActive] = useState<string>();
   const commit = (next: readonly VfxPass[]) =>
@@ -430,6 +438,7 @@ function Simulation({ def, id, apply }: { def: VfxEmitter; id: string; apply: Ap
 function EmitterSettings({ id, def, apply }: { id: string; def: VfxEmitter; apply: Apply }) {
   const edit = (settings: Extract<VfxChange, { kind: "emitter" }>["settings"]) =>
     void apply({ kind: "emitter", id, settings });
+  if (def.recipe) return null;
   const { publish = {}, listen = [], channels = {}, shape } = def;
   function route(kind: "listen" | "birth" | "death" | "contact" | "external", text: string) {
     const next = { ...publish };
@@ -1004,7 +1013,7 @@ export function ProgramWorkspace({
           {width > 0 && preview}
           {graph ? (
             width > 0 && <GraphCanvas key={id} {...graph} />
-          ) : def?.kind === "emitter" ? (
+          ) : def?.kind === "emitter" && !def.recipe ? (
             <Stack key={id} id={id} def={def} refs={refs} open={open} apply={apply} />
           ) : null}
         </div>
@@ -1034,7 +1043,9 @@ export function ProgramWorkspace({
             />
           )}
           {def?.kind === "emitter" && <EmitterSettings id={id} def={def} apply={apply} />}
-          {def && <Inputs key={id} id={id} inputs={def.inputs} apply={apply} />}
+          {def && !(def.kind === "emitter" && def.recipe) && (
+            <Inputs key={id} id={id} inputs={def.inputs} apply={apply} />
+          )}
           {"layers" in doc && (
             <>
               <Inputs inputs={doc.parameters} apply={apply} />

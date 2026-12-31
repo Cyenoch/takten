@@ -1,5 +1,5 @@
 import type { ModelPart3D } from "@takten/assets";
-import type { OutlineStyle3D } from "@takten/graphics3d";
+import type { OutlineStyle3D, Surface3D, ToneMapping3D } from "@takten/graphics3d";
 import { linearColorChannels3D as colorChannel } from "@takten/graphics3d";
 import { probeResidual } from "@takten/graphics3d/probe-bindings";
 import { detCos, detSin, type Affine3D } from "@takten/math";
@@ -89,7 +89,7 @@ export interface SpatialMaterial {
   readonly cutaway?: SpatialCutaway;
   readonly program?: SpatialMaterialValues & { readonly shader: SurfaceProgram };
   // All colors 0xRRGGBB sRGB. Textures are host texIds, 0 = absent.
-  readonly kind?: "basic" | "standard" | "physical";
+  readonly kind?: typeof Surface3D.schema.kind.defaultValue;
   readonly color?: number;
   readonly texture?: number;
   /** Set for shared 2D textures whose stored sRGB bytes already include alpha. */
@@ -109,7 +109,7 @@ export interface SpatialMaterial {
   readonly clearcoat?: number;
   readonly clearcoatRoughness?: number;
   readonly opacity?: number;
-  readonly alphaMode?: "opaque" | "mask" | "blend";
+  readonly alphaMode?: "opaque" | "mask" | "blend" | "hash";
   readonly alphaCutoff?: number;
   readonly side?: "front" | "back" | "double";
   readonly blend?: number;
@@ -127,6 +127,7 @@ export interface SpatialMaterial {
 export function constantShadowCoverage(material: SpatialMaterial): boolean {
   return (
     material.program?.shader.spatial.discards === false &&
+    material.alphaMode !== "hash" &&
     (material.alphaMode !== "mask" || material.alphaCutoff === 0)
   );
 }
@@ -147,6 +148,8 @@ export interface SpatialLight {
   readonly shadowBias?: number;
   readonly shadowNormalBias?: number;
 }
+const environmentCurves = { linear: 0, aces: 1, neutral: 2, agx: 3 } as const;
+
 export interface SpatialLighting {
   readonly lights: readonly SpatialLight[];
   readonly firstLocal?: number;
@@ -175,7 +178,7 @@ export interface SpatialLighting {
     readonly image: number;
     readonly intensity: number;
     readonly exposure: number;
-    readonly toneMapping: "neutral" | "aces";
+    readonly toneMapping: ToneMapping3D;
     readonly shadows: boolean;
   };
   readonly shadowResolution?: number; // 0 disables, 1024 by default
@@ -674,6 +677,7 @@ export class NativeSpatialGpu {
     if (!this.prepared || this.batch) throw new Error("[render-native] invalid spatial view start");
     this.weather = 0;
     const { lights, fog, sky, environment, clusters, localShadows, indoor, probes } = lighting;
+    const mapping = environment?.toneMapping ?? "linear";
     const lightFloats = lights.length * LIGHT_FLOATS;
     const header = VIEW_FLOATS + lightFloats + (post ? 8 : 0);
     const masks = (clusters?.words ?? 0) * 168;
@@ -717,7 +721,7 @@ export class NativeSpatialGpu {
       at + 36,
       environment?.image ? environment.intensity : 0,
       environment?.exposure ?? 1,
-      environment?.toneMapping === "aces" ? 1 : 0,
+      environmentCurves[mapping],
       0,
     );
     words[at + 39] = environment?.image ?? 0;
@@ -753,7 +757,7 @@ export class NativeSpatialGpu {
         view,
         grade,
         environment?.exposure ?? 1,
-        environment?.toneMapping === "aces",
+        mapping !== "linear",
       );
       row(out, start, exposure, grade?.contrast ?? 1, grade?.saturation ?? 1, grade?.tonemap ?? 0);
       color(out, start + 4, grade?.tint ?? 0xffffff, 0);
@@ -879,7 +883,8 @@ export class NativeSpatialGpu {
       (material.alphaMode === "blend" ? 4 : 0) |
       (material.blend === BlendMode.Add ? 8 : 0) |
       (encoded ? 16 : 0) |
-      (material.sheet ? 32 : 0);
+      (material.sheet ? 32 : 0) |
+      (material.alphaMode === "hash" ? 64 : 0);
     row(
       out,
       at + 20,

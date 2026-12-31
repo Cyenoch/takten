@@ -7,7 +7,7 @@ import {
 } from "@takten/graphics3d";
 import { addTransform3D, StaticTransform3D, Transform3D } from "@takten/transform";
 import { Effect } from "effect";
-import { gpuIdle } from "./gpuWork";
+import { gpuIdle, measuredFrame } from "./gpuWork";
 import { distribute, field } from "./lightingClusters";
 import { check, summary } from "./report";
 import { BACKEND, makeApp, type Scene } from "./scene";
@@ -19,21 +19,12 @@ const height = 1080;
 // Take diagnostic samples separately. Timings complete asynchronously on the same report,
 // even when the device returns a disjoint interval or has no query support.
 async function observe(s: Scene) {
-  s.render.requestFrameDiagnostic(undefined, {});
+  const handle = s.render.requestFrameDiagnostic(undefined, {});
   s.frame();
-  const diagnostic = s.render.consumeFrameDiagnostic();
+  const diagnostic = await measuredFrame(s.render, handle);
   const view = diagnostic?.spatial?.views[0];
   const cost = diagnostic?.resources?.views[0];
   if (!diagnostic?.spatial || !view?.lighting || !cost) throw new Error("Missing lighting costs");
-  if (diagnostic.gpuUnavailable === "pending") {
-    await new Promise<void>((resolve) => {
-      const stop = s.render.onGpuTiming(() => {
-        if (diagnostic.gpuUnavailable === "pending") return;
-        stop();
-        resolve();
-      });
-    });
-  }
   const { stats, spatial } = diagnostic;
   const { lights, clusters, shadows, probes, mode, directReason } = view.lighting;
   return {

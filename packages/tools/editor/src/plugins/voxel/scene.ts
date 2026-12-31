@@ -1,5 +1,6 @@
 import {
   pickVoxel,
+  voxelColor,
   voxelCrease,
   voxelCreases,
   voxelPlane,
@@ -409,7 +410,7 @@ export function createScene(
       model.count = indices.length;
       const [width, height] = source.doc.size;
       const mask = finish === "shaded" || finish === "raw" ? voxelCreases(source) : undefined;
-      const colors = source.swatches.map((id) => new Color(source.doc.palette[id]!));
+      const colors = source.swatches.map((id) => new Color(voxelColor(source.doc.palette[id]!)));
       const matrix = new Matrix4(),
         color = new Color();
       const accent = new Color(canvasColor.accent);

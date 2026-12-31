@@ -34,6 +34,18 @@ export async function cachedLightProbeVolume(
   signal?: AbortSignal,
 ): Promise<{ bytes: Uint8Array; geometryHit: boolean; lightingHit: boolean }> {
   signal?.throwIfAborted();
+  // Keep cache publication under its lease while the host services edits and cancellation.
+  async function finish<T>(work: Generator<void, T>) {
+    let step = work.next();
+    while (!step.done) {
+      if (signal) {
+        await Bun.sleep(1);
+        signal.throwIfAborted();
+      }
+      step = work.next();
+    }
+    return step.value;
+  }
   // Keep the bytes pinned to their cache key while another producer holds the lease.
   const snapshot = structuredClone(input);
   const { lights, ...geometry } = snapshot;
@@ -69,8 +81,8 @@ export async function cachedLightProbeVolume(
           inputs: [scene],
           signal,
         },
-        () => {
-          const { data, hits } = bake.capture();
+        async () => {
+          const { data, hits } = await finish(bake.capture());
           return {
             data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
             hits: new Uint8Array(hits.buffer, hits.byteOffset, hits.byteLength),
@@ -80,10 +92,12 @@ export async function cachedLightProbeVolume(
       geometryHit = capture.hit;
       signal?.throwIfAborted();
       return {
-        bytes: bake.integrate({
-          data: floats(capture.outputs.data),
-          hits: floats(capture.outputs.hits),
-        }),
+        bytes: await finish(
+          bake.integrate({
+            data: floats(capture.outputs.data),
+            hits: floats(capture.outputs.hits),
+          }),
+        ),
       };
     },
   );

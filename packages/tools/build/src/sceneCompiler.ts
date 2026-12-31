@@ -6,7 +6,10 @@ import {
   validateModelDrivers,
 } from "@takten/animation/documents";
 import type { MotionDocument } from "@takten/animation/motion";
-import type { ParticleEffectsInput } from "@takten/particles";
+import type { SoundConfig } from "@takten/audio";
+import type { Effect3DRecipe, ParticleEffectsInput } from "@takten/particles";
+import type { RenderVariant } from "@takten/render";
+import type { PlatformTarget } from "@takten/tools-host";
 import { particleKind, particleKindFor } from "@takten/particles/authoring";
 import { curveKind, gradientKind } from "@takten/tween/authoring";
 import { fixedOccurrences3D, type FixedOccurrence3D } from "@takten/physics3d/authoring";
@@ -42,18 +45,26 @@ import { captureSimulationAssets, runContentHash } from "./content";
 import { validatePhysicsTracks } from "./physicsTracks";
 import { compileVisualEffects, type CompiledEffect } from "./visualEffects";
 
-/** What the build uses of `src/authoring.ts`. */
+type Selection<K extends RenderVariant["kind"]> = Omit<
+  Extract<RenderVariant, { kind: K }>,
+  "kind" | "revision" | "program" | "programRevision"
+>;
+
+export interface PreparationSelection {
+  readonly models?: readonly Selection<"model">[];
+  readonly materials?: readonly (Selection<"material"> & { readonly shader?: string })[];
+  readonly particles?: readonly (Selection<"particle"> & { readonly recipe: Effect3DRecipe })[];
+  readonly sounds?: readonly (string | (SoundConfig & { readonly path: string }))[];
+}
+
+/** A platform replacement names its own complete set of dependencies. */
 export type PreparationSets = Readonly<
   Record<
     string,
-    {
-      readonly models?: readonly {
-        readonly id: string;
-        readonly path: string;
-        readonly scene?: string;
-        readonly passes: readonly ("color" | "pick" | "shadow")[];
-      }[];
-      readonly sounds?: readonly string[];
+    PreparationSelection & {
+      readonly alternatives?: Partial<
+        Record<PlatformTarget, PreparationSelection & { readonly reason: string }>
+      >;
     }
   >
 >;

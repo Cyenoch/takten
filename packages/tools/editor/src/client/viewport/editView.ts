@@ -55,7 +55,7 @@ import { lightsOff } from "./lighting";
 import { Nudge } from "./nudge";
 import { bindViewportResizeRedraw } from "./resizeSync";
 import { CLICK_RANGE, entitiesAt, holds, selectGesture } from "./select";
-import type { SpatialView } from "./spatialView";
+import type { SpatialPlace, SpatialView } from "./spatialView";
 import type {
   Gesture,
   ValueTag,
@@ -75,6 +75,7 @@ export { assetResolver };
 
 export interface EditViewOptions {
   readonly editor: EditorService;
+  readonly spatialPlace?: SpatialPlace;
   readonly container: HTMLElement;
   readonly camera: EditCamera;
   readonly log: ConsoleLog;
@@ -258,6 +259,7 @@ export class EditView implements Viewport {
   private constructor(
     { editor, container, camera, log, wheelBehavior }: EditViewOptions,
     readonly app: App,
+    readonly platform: PlatformApi,
     private readonly scope: Scope.Closeable,
     private readonly dataFiles: AppDataFiles,
     private readonly models: EditModels | undefined,
@@ -296,6 +298,10 @@ export class EditView implements Viewport {
           editor.project.generatedFiles,
           {
             codeHash: project.codeHash,
+            previewTexture: (path) =>
+              view?.lightReview?.texture?.path === path
+                ? view.lightReview.texture.bytes
+                : undefined,
             ...(models && { models }),
             subpackages: () => editor.contentSnapshot.state.subpackages,
             knownSubpackages: () => [
@@ -368,7 +374,7 @@ export class EditView implements Viewport {
           { resolveAsset: assetResolver(project, app), names: registry.nameLists },
         );
         log.configure();
-        view = new EditView(options, app, scope, dataFiles, models);
+        view = new EditView(options, app, platform, scope, dataFiles, models);
         const render = app.get(Render);
         if (
           (typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) &&
@@ -388,9 +394,10 @@ export class EditView implements Viewport {
             container,
             () => opened.markDirty(false),
             brush,
+            options.spatialPlace,
           );
         }
-        view.start(platform);
+        view.start();
         if (openingHidden) {
           view.firstFrame = view.firstFrame.finally(() =>
             runEditorPromise(SubscriptionRef.set(platform.hidden, document.hidden)),
@@ -730,6 +737,14 @@ export class EditView implements Viewport {
     return runEditorPromise(this.render.screenshot());
   }
 
+  /** An asset refresh replaces the renderer while the author stays in the scene. */
+  rememberSpatialPlace() {
+    const file = this.shown?.file;
+    if (file && file === this.editor.ui.state.file && this.spatial && !this.planar)
+      return this.spatial.remember(file);
+    return undefined;
+  }
+
   dispose(): void {
     this.cancelGesture();
     this.nudge.cancel();
@@ -810,7 +825,8 @@ export class EditView implements Viewport {
     this.log.inEditView(() => this.frame());
   }
 
-  private start(platform: PlatformApi): void {
+  private start(): void {
+    const { platform } = this;
     this.render = this.app.get(Render);
     // The interface is laid out for the game's screen, not for the editor's canvas around it.
     this.app
@@ -880,9 +896,38 @@ export class EditView implements Viewport {
     this.frameRequest = requestAnimationFrame(tick);
   }
 
+  private lightReview?: {
+    texture?: { path: string; bytes: Uint8Array<ArrayBuffer> };
+    bind: () => (() => void) | undefined;
+    dispose: () => void;
+  };
+
+  reviewLighting(review: NonNullable<EditView["lightReview"]>, signal: AbortSignal) {
+    const lifetime = AbortSignal.any([this.stop.signal, signal]);
+    lifetime.throwIfAborted();
+    this.lightReview = review;
+    this.markDirty(false);
+    lifetime.addEventListener(
+      "abort",
+      () => {
+        review.dispose();
+        if (this.lightReview !== review) return;
+        this.lightReview = undefined;
+        this.markDirty(true);
+      },
+      { once: true },
+    );
+    return lifetime;
+  }
+
   private drawFrame() {
     this.spatial?.syncGesture(this.posed ?? this.spawned, this.instance?.entities);
-    this.app.frame(0);
+    const restore = this.lightReview?.bind();
+    try {
+      this.app.frame(0);
+    } finally {
+      restore?.();
+    }
   }
 
   private frame(initial = false): void {
@@ -894,6 +939,7 @@ export class EditView implements Viewport {
       if (!this.shouldDraw()) return;
       this.dirty = false;
       this.drawFrame();
+      if (this.render.pending && this.spatial && !this.spatial.planar) this.markDirty(false);
       this.problem.set({ frame: null });
       const fit = this.toFrame;
       this.toFrame = false;

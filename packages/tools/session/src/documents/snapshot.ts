@@ -160,9 +160,14 @@ export function capture(
   options: {
     readonly allowConflicts?: boolean;
     readonly staged?: ReadonlyMap<string, StagedVersion>;
-    readonly binary?: BinarySelection;
+    readonly binary?: (session: EditSession) => Iterable<string>;
   } = {},
-): { snapshot: ProjectSnapshot; parsed: ReadonlyMap<string, Content> } {
+): {
+  snapshot: ProjectSnapshot;
+  parsed: ReadonlyMap<string, Content>;
+  view?: EditSession;
+  binaries?: BinarySelection;
+} {
   const { parsed, conflicts, unsaved, buffers, sources } = selectContent(
     ctx,
     locked,
@@ -183,9 +188,16 @@ export function capture(
     if (record.externalGen)
       external.push([record.sessionPath, record.externalGen, record.resolvedExternalGen]);
   }
+  let view: EditSession | undefined;
+  let binaries: BinarySelection | undefined;
+  if (options.binary) {
+    view = inspectionSession(ctx, parsed);
+    binaries = new Map();
+    for (const path of options.binary(view)) binaries.set(path, undefined);
+  }
   let diskRevision: string;
   try {
-    diskRevision = ctx.project.revision(diskTexts(ctx), options.staged, options.binary);
+    diskRevision = ctx.project.revision(diskTexts(ctx), options.staged, binaries);
   } catch (cause) {
     if (cause instanceof FileChangedError) throw changedMeanwhile([cause.file]);
     throw cause;
@@ -221,6 +233,8 @@ export function capture(
       deleted,
     },
     parsed,
+    view,
+    binaries,
   };
 }
 

@@ -284,6 +284,7 @@ export function createMockWebGPUDevice(options: MockWebGPUDeviceOptions = {}) {
   const durationNs = options.timestampDurationNs ?? 500_000n;
 
   const device = {
+    limits: { maxSampledTexturesPerShaderStage: 16, maxTextureDimension2D: 8192 },
     features: new Set(options.supportsTimestampQuery ? ["timestamp-query"] : []),
     extensions: {},
     lost: lost.promise,

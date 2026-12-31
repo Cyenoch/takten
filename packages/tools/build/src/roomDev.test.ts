@@ -3,6 +3,7 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  catchUpAfterActivity,
   createHostEffect,
   DockerRunner,
   ENGINE_ROOT,
@@ -938,8 +939,15 @@ test("a live socket reports admission once across resyncs and still forwards con
 });
 
 test("the original owner page detaches during a slow replacement and unloads both canvases on scope close", async () => {
+  const release = Promise.withResolvers<Response>();
+  using startup = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => release.promise });
+  // Switch entries with one config save and hold the new child before it reports readiness.
   const root = await createRoomProject("room-view", {
     "src/server/main.ts": makeRouteServer(),
+    "src/server/matches.ts": `
+      await fetch(${JSON.stringify(startup.url.href)});
+      ${makeRouteServer({ wsPrefix: "/matches" })}
+    `,
   });
   const handle = await openPairedDev(root, { hostname: " LOCALHOST " });
   const room = handle.dev.roomDev!;
@@ -987,28 +995,38 @@ test("the original owner page detaches during a slow replacement and unloads bot
     expect(lobbyKeys).toEqual(["Escape", "Enter"]);
     const old = room.generation;
     await Bun.write(
-      join(root, "src/server/main.ts"),
-      makeRouteServer({ wsPrefix: "/matches" }).replace(
-        'const VERSION = "v1";',
-        'const VERSION = "gen-2";',
-      ),
-    );
-    await Bun.write(
       join(root, "takten.json"),
       JSON.stringify({
         name: "room-view",
         server: {
-          entry: "src/server/main.ts",
+          entry: "src/server/matches.ts",
           apiPrefix: "/api",
           wsPrefix: "/matches",
           watchDirs: ["src/server"],
         },
       }),
     );
-    await expect
-      .poll(snapshot, { timeout: 10000, interval: 25 })
-      .toMatchObject({ original: true, count: 0, summary: expect.stringContaining("restarting") });
+    // A same-process save can outlive the macOS watcher's initial catch-up scans.
+    catchUpAfterActivity();
+    let replacement: string;
+    try {
+      await expect
+        .poll(async () => ({ pending: startup.pendingRequests, page: await snapshot() }), {
+          timeout: 10000,
+          interval: 25,
+        })
+        .toMatchObject({
+          pending: 1,
+          page: { original: true, count: 0, summary: expect.stringContaining("restarting") },
+        });
+      replacement = room.generation;
+      expect(room.lifecycle).toBe("restarting");
+      expect(await snapshot()).toMatchObject({ generation: replacement });
+    } finally {
+      release.resolve(new Response(null));
+    }
     await expect.poll(snapshot, { timeout: 20000, interval: 50 }).toMatchObject({
+      generation: replacement,
       original: true,
       count: 2,
       canvases: 2,
@@ -1017,7 +1035,7 @@ test("the original owner page detaches during a slow replacement and unloads bot
     expect(room.generation).not.toBe(old);
     expect(await snapshot()).toMatchObject({ generation: room.generation });
     const manifest = await (await fetch(origin + ROOM_DEV_ROUTE_BASE + "/manifest")).json();
-    expect(manifest).toMatchObject({ wsPrefix: "/matches" });
+    expect(manifest).toMatchObject({ generation: replacement, wsPrefix: "/matches" });
     expect((await fetch(origin + "/matches/duel/ws")).status).toBe(404);
     const handshake = {
       origin,

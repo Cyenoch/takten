@@ -65,16 +65,17 @@ function setPoints(
     points[6] = x3;
     points[7] = y3;
   }
-  points.length = count;
+  if (points.length > count) points.length = count;
 }
 
 /** What all channels write to. */
 class ShapeList {
   readonly shapes: Shape[] = [];
-  private readonly free: Shape[] = [];
+  // Keep records in submission order so recurring shapes reuse the same point buffers.
+  private readonly pool: Shape[] = [];
 
   add(kind: DebugShape["kind"], s: DebugStyle): Shape {
-    const shape = this.free.pop() ?? ({ points: [] as number[] } as Shape);
+    const shape = (this.pool[this.shapes.length] ??= { points: [] as number[] } as Shape);
     shape.kind = kind;
     shape.color = s.color ?? 0x00ff66;
     shape.alpha = s.alpha ?? 1;
@@ -95,11 +96,16 @@ class ShapeList {
   }
 
   clear(): void {
-    const { shapes, free } = this;
+    const { shapes, pool } = this;
     let kept = 0;
-    for (const shape of shapes) {
-      if (shape.secondsLeft > 0) shapes[kept++] = shape;
-      else free.push(shape);
+    for (let i = 0; i < shapes.length; i++) {
+      const shape = shapes[i]!;
+      if (shape.secondsLeft > 0) {
+        // Move the displaced record into the free tail before reusing its slot.
+        pool[i] = pool[kept]!;
+        pool[kept] = shape;
+        shapes[kept++] = shape;
+      }
     }
     shapes.length = kept;
   }
@@ -122,7 +128,7 @@ export class DebugChannel {
     const shape = this.list.add("path", style);
     shape.closed = closed;
     for (let i = 0; i < points.length; i++) shape.points[i] = points[i] as number;
-    shape.points.length = points.length;
+    if (shape.points.length > points.length) shape.points.length = points.length;
   }
 
   /** `x`, `y` is the top-left corner. */

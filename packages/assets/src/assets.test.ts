@@ -1009,18 +1009,696 @@ describe("loading", () => {
         expect(shown()).toEqual(["image of sheet.png v2", `image of ${region} v2`, first[2]]);
         expect(unloaded).toEqual(first.slice(0, 2) as string[]);
 
-        const error = spyOn(console, "error").mockImplementation(() => {});
+        const errors = ringSink(4);
+        configureLogging({ level: "error", sinks: [errors] });
+        yield* Effect.addFinalizer(() => Effect.sync(() => configureLogging({ level: "warning" })));
         assets.reload("texture", "sheet.png");
-        yield* settle(["sheet.png", region], fail);
+        yield* settle(["sheet.png"]);
+        yield* settle([region], fail);
         assets.advance(0);
-        error.mockRestore();
-        expect(images.get(whole as number)).toBe("image of sheet.png v2");
+        expect(shown()).toEqual(["image of sheet.png v2", `image of ${region} v2`, first[2]]);
+        expect(unloaded).toContain("image of sheet.png v3");
+        const reports = errors.records();
+        expect(reports.map(({ properties }) => properties.path).toSorted()).toEqual([
+          "sheet.png",
+          region,
+        ]);
+        for (const { properties } of reports) {
+          expect(properties.error).toMatchObject({ path: region, cause: new Error("404") });
+        }
         assets.reload("texture", "sheet.png");
         yield* settle(["sheet.png", region]);
         assets.advance(0);
         expect(images.get(whole as number)).toBe("image of sheet.png v4");
 
         expect(assets.reload("texture", "new.png")).toBe(false);
+      }),
+    ));
+
+  test("connected revisions publish after all validation and retire their old values together", () =>
+    runTest(
+      Effect.gen(function* () {
+        configureLogging({ level: "error", sinks: [ringSink(5)] });
+        yield* Effect.addFinalizer(() => Effect.sync(() => configureLogging({ level: "warning" })));
+        const assets = yield* createAssets;
+        const pending = new Map<string, Deferred.Deferred<string, Error>>();
+        const released: string[] = [];
+        const events: string[] = [];
+        const reads: string[][] = [];
+        let revision = 0;
+        const load = (path: string) => {
+          const key = path + revision;
+          if (!revision) return Effect.succeed(key);
+          const task = Deferred.makeUnsafe<string, Error>();
+          pending.set(key, task);
+          return Deferred.await(task);
+        };
+        const loader = {
+          load,
+          unload(value: string) {
+            released.push(value);
+            if (value.endsWith("0")) reads.push(visible());
+          },
+          fileChanged() {},
+          validateReplacement(_handle: number, value: string) {
+            if (value === "edge3") throw new Error("broken seam");
+          },
+        };
+        const models = assets.setLoader("model3d", loader);
+        const images = assets.setLoader("texture", loader);
+        const walls = assets.asset("model3d", "wall");
+        const edge = assets.asset("model3d", "edge");
+        const paint = assets.texture("paint");
+        const visible = () => [models.get(walls)!, images.get(paint)!, models.get(edge)!];
+        const roots = [
+          { asset: "model3d", path: "wall" },
+          { asset: "texture", path: "paint" },
+          { asset: "model3d", path: "edge" },
+        ];
+        yield* assets.whenLoaded();
+        const old = visible();
+        const scope = yield* Scope.make();
+        const pinned = yield* assets
+          .prefetch({ id: "gate", revision: "0", roots: [roots[1]!] })
+          .pipe(Scope.provide(scope));
+        const start = function* () {
+          const name = String(++revision);
+          expect(
+            assets.reloadGroup(
+              { id: "gate", revision: name, roots },
+              {
+                ready: () => events.push(name + " ready"),
+                commit: () => {
+                  events.push(name + " commit");
+                  return true;
+                },
+                failed: (failure) => events.push(failure.message),
+                cancelled: () => events.push(name + " cancelled"),
+              },
+            ),
+          ).toBe(true);
+          yield* Effect.yieldNow;
+        };
+        const finish = function* (...keys: string[]) {
+          for (const key of keys) yield* Deferred.succeed(pending.get(key)!, key);
+          yield* Effect.yieldNow;
+        };
+        yield* start();
+        yield* finish("wall1", "edge1");
+        assets.advance(0);
+        expect(visible()).toEqual(old);
+        expect(events).toEqual([]);
+        yield* start();
+        yield* finish("paint1", "wall2", "edge2");
+        yield* Deferred.fail(pending.get("paint2")!, new Error("bad paint"));
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect(visible()).toEqual(old);
+        expect(events).toEqual(["1 cancelled", expect.stringMatching(/gate.*2.*paint.*bad paint/)]);
+        yield* start();
+        yield* finish("wall3", "paint3", "edge3");
+        assets.advance(0);
+        expect(visible()).toEqual(old);
+        expect(events.at(-1)).toMatch(/gate.*3.*edge.*broken seam/);
+        expect(pinned.inspect().kind).toBe("ready");
+        yield* start();
+        yield* finish("wall4", "paint4", "edge4");
+        expect(visible()).toEqual(old);
+        assets.advance(0);
+        expect(events.slice(-2)).toEqual(["4 ready", "4 commit"]);
+        const next = ["wall4", "paint4", "edge4"];
+        expect(visible()).toEqual(next);
+        expect(reads).toEqual([next, next]);
+        expect(pinned.inspect().kind).toBe("invalidated");
+        expect(released.toSorted()).toEqual(
+          [
+            "wall0",
+            "edge0",
+            "wall1",
+            "edge1",
+            "paint1",
+            "wall2",
+            "edge2",
+            "wall3",
+            "edge3",
+            "paint3",
+          ].sort(),
+        );
+        yield* Scope.close(scope, Exit.void);
+        expect(released.at(-1)).toBe("paint0");
+      }),
+    ));
+
+  test("a commit that supersedes another ready group defers its replacement to the next frame", () =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        let version = 0;
+        const model = assets.setLoader("model3d", {
+          load: () => Effect.succeed(version),
+          unload() {},
+          fileChanged() {},
+        });
+        const house = assets.asset("model3d", "house");
+        const tree = assets.asset("model3d", "tree");
+        yield* assets.whenLoaded();
+        const revisions = () => [model.get(house), model.get(tree)];
+        const events: string[] = [];
+        version = 1;
+        assets.reload("model3d", "house", {
+          ready: () => events.push("house"),
+          failed: (error) => {
+            throw error;
+          },
+          commit() {
+            version = 2;
+            return assets.reload("model3d", "tree");
+          },
+        });
+        assets.reload("model3d", "tree", {
+          ready: () => events.push("tree"),
+          cancelled: () => events.push("cancelled"),
+          failed: (error) => {
+            throw error;
+          },
+          commit: () => true,
+        });
+        yield* Effect.yieldNow;
+        expect(events).toEqual(["house", "tree"]);
+        assets.advance(0);
+        expect(events.at(-1)).toBe("cancelled");
+        expect(revisions()).toEqual([1, 0]);
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect(revisions()).toEqual([1, 2]);
+      }),
+    ));
+
+  test("a cancellation callback can supersede the incoming pair before it starts loading", () =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const released: string[] = [];
+        const events: string[] = [];
+        let revision = 0;
+        const models = assets.setLoader("model3d", {
+          load: (path) => Effect.succeed(path + revision),
+          fileChanged() {},
+          unload: (value: string) => void released.push(value),
+        });
+        const roots = ["a", "b"].map((path) => ({ asset: "model3d", path }));
+        const handles = roots.map(({ path }) => assets.asset("model3d", path));
+        yield* assets.whenLoaded(handles);
+        const reload = (version: number) => {
+          revision = version;
+          assets.reloadGroup(
+            { id: "pair", revision: String(version), roots },
+            {
+              ready: () => events.push("ready " + version),
+              cancelled() {
+                events.push("cancelled " + version);
+                if (version === 1) reload(3);
+              },
+              failed(error) {
+                throw error;
+              },
+              commit() {
+                events.push("commit " + version);
+                return true;
+              },
+            },
+          );
+        };
+        reload(1);
+        yield* Effect.yieldNow;
+        reload(2);
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect(events).toEqual(["ready 1", "cancelled 1", "cancelled 2", "ready 3", "commit 3"]);
+        expect(handles.map(models.get)).toEqual(["a3", "b3"]);
+        expect(released.toSorted()).toEqual(["a0", "a1", "b0", "b1"]);
+      }),
+    ));
+
+  test("a synchronous failure stops the rest of a group and a throwing observer releases every candidate", () =>
+    runTest(
+      Effect.gen(function* () {
+        configureLogging({ level: "error", sinks: [ringSink(4)] });
+        yield* Effect.addFinalizer(() => Effect.sync(() => configureLogging({ level: "warning" })));
+        const assets = yield* createAssets;
+        const reads: string[] = [];
+        const unloaded: string[] = [];
+        const failures: string[] = [];
+        let version = 0;
+        const models = assets.setLoader("model3d", {
+          load(path) {
+            reads.push(path + version);
+            if (path === "a" && version === 1) return Effect.fail(new Error("bad mesh"));
+            return Effect.succeed(path + version);
+          },
+          fileChanged() {},
+          unload: (model: string) => void unloaded.push(model),
+        });
+        const roots = ["a", "b"].map((path) => ({ asset: "model3d", path }));
+        const handles = roots.map(({ path }) => assets.asset("model3d", path));
+        yield* assets.whenLoaded();
+        const replace = () =>
+          assets.reloadGroup(
+            { id: "pair", revision: String(++version), roots },
+            {
+              ready() {
+                if (version === 2) throw new Error("stale editor");
+              },
+              commit() {
+                if (version === 3) throw new Error("invalid seam");
+                return true;
+              },
+              failed: (cause) => failures.push(cause.message),
+            },
+          );
+        expect(replace()).toBe(true);
+        yield* Effect.yieldNow;
+        expect(reads).toEqual(["a0", "b0", "a1"]);
+        expect(replace()).toBe(true);
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect(failures).toEqual([
+          expect.stringMatching(/pair@1.*bad mesh/),
+          "pair@2: stale editor",
+        ]);
+        expect(unloaded.toSorted()).toEqual(["a2", "b2"]);
+        expect(handles.map(models.get)).toEqual(["a0", "b0"]);
+        expect(replace()).toBe(true);
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect(failures.at(-1)).toBe("pair@3: invalid seam");
+        expect(handles.map(models.get)).toEqual(["a0", "b0"]);
+        expect(unloaded.toSorted()).toEqual(["a2", "a3", "b2", "b3"]);
+        expect(replace()).toBe(true);
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect(handles.map(models.get)).toEqual(["a4", "b4"]);
+      }),
+    ));
+
+  test("a changed external dependency cancels publication even when its successor is in the same frame", () =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const events: string[] = [];
+        let revision = 0;
+        const models = assets.setLoader("model3d", {
+          load(_path, needs) {
+            needs(() => assets.texture("paint"));
+            return Effect.succeed(revision);
+          },
+          unload: (value) => events.push("retired " + value),
+          fileChanged() {},
+        });
+        const images = assets.setLoader("texture", {
+          load: () => Effect.succeed(revision),
+          unload() {},
+          fileChanged() {},
+        });
+        const wall = assets.asset("model3d", "wall");
+        const paint = assets.texture("paint");
+        yield* assets.whenLoaded();
+        revision = 1;
+        const ready = yield* Deferred.make<void>();
+        expect(
+          assets.reloadGroup(
+            { id: "house", revision: "1", roots: [{ asset: "model3d", path: "wall" }] },
+            {
+              ready: () => Deferred.doneUnsafe(ready, Effect.void),
+              failed: (cause) => Deferred.doneUnsafe(ready, Effect.die(cause)),
+              cancelled: () => events.push("cancelled"),
+              commit: () => true,
+            },
+          ),
+        ).toBe(true);
+        yield* Deferred.await(ready);
+        assets.reload("texture", "paint");
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect([models.get(wall), images.get(paint)]).toEqual([0, 1]);
+        expect(events.toSorted()).toEqual(["cancelled", "retired 1"]);
+      }),
+    ));
+
+  test("a replacement waiting on a shared dependency releases its candidate on supersession", () =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const images = manualLoader();
+        assets.setLoader("texture", images.loader);
+        const retired: number[] = [];
+        let revision = 0;
+        const models = assets.setLoader("model3d", {
+          load(_path, needs) {
+            if (revision === 1) needs(() => assets.texture("slow"));
+            return Effect.succeed(revision);
+          },
+          fileChanged() {},
+          unload: (value) => void retired.push(value),
+        });
+        const wall = assets.asset("model3d", "wall");
+        yield* assets.whenLoaded();
+        const image = assets.texture("slow");
+        const reload = () =>
+          assets.reloadGroup({
+            id: "gate",
+            revision: String(++revision),
+            roots: [{ asset: "model3d", path: "wall" }],
+          });
+        expect(reload()).toBe(true);
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect(models.get(wall)).toBe(0);
+        expect(reload()).toBe(true);
+        yield* Effect.yieldNow;
+        assets.advance(0);
+        expect(models.get(wall)).toBe(2);
+        expect(retired.toSorted()).toEqual([0, 1]);
+        expect(assets.status(image).state).toBe("pending");
+        images.finish("slow");
+        yield* assets.whenLoaded([image]);
+        assets.advance(0);
+        expect(retired.toSorted()).toEqual([0, 1]);
+      }),
+    ));
+
+  test("a superseded upload retains its candidate until the device work finishes", () =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const retired: number[] = [];
+        let revision = 0;
+        const upload = Promise.withResolvers<void>();
+        const submitted = yield* Deferred.make<void>();
+        const retiredOld = yield* Deferred.make<void>();
+        const models = assets.setLoader("model3d", {
+          load: () => Effect.succeed(revision),
+          fileChanged() {},
+          interruptibleReload: true,
+          stageReplacement: () => ({
+            current: () => true,
+            prepare: async (value) => {
+              if (value === 1) {
+                Deferred.doneUnsafe(submitted, Effect.void);
+                await upload.promise;
+              }
+            },
+          }),
+          unload(value) {
+            retired.push(value);
+            if (value === 1) Deferred.doneUnsafe(retiredOld, Effect.void);
+          },
+        });
+        const wall = assets.asset("model3d", "wall");
+        yield* assets.whenLoaded();
+        const ready = yield* Deferred.make<void>();
+        const events: string[] = [];
+        const reload = () =>
+          assets.reloadGroup(
+            {
+              id: "building",
+              revision: String(++revision),
+              roots: [{ asset: "model3d", path: "wall" }],
+            },
+            {
+              cancelled: () => events.push("cancelled"),
+              failed: (error) => Deferred.doneUnsafe(ready, Effect.die(error)),
+              ready: () => Deferred.doneUnsafe(ready, Effect.void),
+              commit: () => true,
+            },
+          );
+        expect(reload()).toBe(true);
+        yield* Deferred.await(submitted);
+        expect(reload()).toBe(true);
+        yield* Deferred.await(ready);
+        assets.advance(0);
+        expect(models.get(wall)).toBe(2);
+        const during = retired.slice();
+        upload.resolve();
+        yield* Deferred.await(retiredOld);
+        expect(during).toEqual([0]);
+        expect(retired).toEqual([0, 1]);
+        expect(events).toEqual(["cancelled"]);
+        assets.advance(0);
+        expect(models.get(wall)).toBe(2);
+      }),
+    ));
+
+  test("a deferred first read frees the loader and keeps its waiters through a veto", () =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const entered = yield* Deferred.make<void>();
+        const stopped = yield* Deferred.make<void>();
+        const published = yield* Deferred.make<void>();
+        const ready = yield* Deferred.make<void>();
+        let revision = "initial";
+        const reads: string[] = [];
+        const models = assets.setLoader("model3d", {
+          load() {
+            reads.push(revision);
+            if (revision !== "initial") return Effect.succeed(revision);
+            return Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
+            );
+          },
+          fileChanged() {},
+          unload() {},
+        });
+        const handle = assets.asset("model3d", "house");
+        const reader = yield* Effect.forkScoped(
+          Effect.map(assets.whenLoaded([handle]), () => models.get(handle)),
+          { startImmediately: true },
+        );
+        yield* Deferred.await(entered);
+        const clear = assets.deferLoad(handle, Deferred.await(published));
+        yield* Deferred.await(stopped);
+        expect(reader.pollUnsafe()).toBeUndefined();
+        revision = "candidate";
+        expect(
+          assets.reloadGroup({
+            id: "building",
+            revision: "1",
+            roots: [{ asset: "model3d", path: "house" }],
+          }),
+        ).toBe(false);
+        expect(
+          assets.reload("model3d", "house", {
+            ready: () => Deferred.doneUnsafe(ready, Effect.void),
+            commit: () => false,
+            failed: (error) => Deferred.doneUnsafe(ready, Effect.die(error)),
+          }),
+        ).toBe(true);
+        yield* Deferred.await(ready);
+        expect(reader.pollUnsafe()).toBeUndefined();
+        assets.advance(0);
+        expect(assets.status(handle).state).toBe("pending");
+        revision = "published";
+        clear();
+        yield* Deferred.succeed(published, undefined);
+        expect(yield* Fiber.join(reader)).toBe("published");
+        expect(reads).toEqual(["initial", "candidate", "published"]);
+      }),
+    ));
+
+  test.each(["success", "failure", "reload", "install"])(
+    "a vetoed first read observes synchronous %s in its cancellation callback",
+    (outcome) =>
+      runTest(
+        Effect.gen(function* () {
+          const assets = yield* createAssets;
+          const published = yield* Deferred.make<void, Error>();
+          const ready = yield* Deferred.make<void>();
+          const reads: string[] = [];
+          const unloaded: string[] = [];
+          let revision = "candidate";
+          const models = assets.setLoader("model3d", {
+            load() {
+              reads.push(revision);
+              return Effect.succeed(revision);
+            },
+            fileChanged() {},
+            unload: (value) => void unloaded.push(value),
+          });
+          const handle = assets.asset("model3d", "house");
+          const clear = assets.deferLoad(handle, Deferred.await(published));
+          const reader = yield* Effect.forkScoped(assets.whenLoaded([handle]), {
+            startImmediately: true,
+          });
+          assets.reload("model3d", "house", {
+            ready: () => Deferred.doneUnsafe(ready, Effect.void),
+            commit: () => false,
+            cancelled() {
+              clear();
+              revision = "published";
+              if (outcome === "reload") assets.reload("model3d", "house");
+              if (outcome === "install") models.replace("house", () => revision);
+              Deferred.doneUnsafe(
+                published,
+                outcome === "success" ? Effect.void : Effect.fail(new Error("publication failed")),
+              );
+            },
+            failed: (error) => Deferred.doneUnsafe(ready, Effect.die(error)),
+          });
+          yield* Deferred.await(ready);
+          assets.advance(0);
+          expect(unloaded).toEqual(["candidate"]);
+          if (outcome === "failure") {
+            const error = yield* Effect.flip(Fiber.join(reader));
+            expect(error.message).toContain("publication failed");
+            expect(assets.status(handle).state).toBe("failed");
+            expect(reads).toEqual(["candidate"]);
+            yield* assets.whenLoaded([handle]);
+          } else yield* Fiber.join(reader);
+          expect(assets.status(handle).state).toBe("loaded");
+          expect(models.get(handle)).toBe("published");
+          expect(reads).toEqual(outcome === "install" ? ["candidate"] : ["candidate", "published"]);
+        }),
+      ),
+  );
+
+  test.each(["ordinary", "deferred", "reentrant"])(
+    "a throwing cancellation callback settles the vetoed first read (%s)",
+    (mode) =>
+      runTest(
+        Effect.gen(function* () {
+          const ring = ringSink(4);
+          configureLogging({ level: "error", sinks: [ring] });
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => configureLogging({ level: "warning" })),
+          );
+          const assets = yield* createAssets;
+          const ready = yield* Deferred.make<void>();
+          const unloaded: string[] = [];
+          let revision = "initial";
+          const models = assets.setLoader("model3d", {
+            load: () => (revision === "initial" ? Effect.never : Effect.succeed(revision)),
+            fileChanged() {},
+            unload: (value) => void unloaded.push(value),
+          });
+          const handle = assets.declare("model3d", "house");
+          const clear = mode === "ordinary" ? undefined : assets.deferLoad(handle, Effect.never);
+          const reader = yield* Effect.forkScoped(assets.whenLoaded([handle]), {
+            startImmediately: true,
+          });
+          revision = "candidate";
+          assets.reload("model3d", "house", {
+            ready: () => Deferred.doneUnsafe(ready, Effect.void),
+            commit: () => false,
+            cancelled() {
+              clear?.();
+              revision = "published";
+              if (mode === "reentrant") assets.reload("model3d", "house");
+              throw new Error("editor cleanup failed");
+            },
+            failed: (error) => Deferred.doneUnsafe(ready, Effect.die(error)),
+          });
+          yield* Deferred.await(ready);
+          assets.advance(0);
+          expect(unloaded).toEqual(["candidate"]);
+          if (mode === "reentrant") yield* Fiber.join(reader);
+          else {
+            expect(assets.status(handle).state).toBe("failed");
+            const error = yield* Effect.flip(Fiber.join(reader));
+            expect(error.message).toContain(
+              'model3d "house" failed to load: editor cleanup failed',
+            );
+            yield* assets.whenLoaded([handle]);
+          }
+          expect(models.get(handle)).toBe("published");
+          expect(String(ring.records()[0]?.properties["error"])).toContain("editor cleanup failed");
+        }),
+      ),
+  );
+
+  test.each(["ordinary", "staged", "abandoned"])(
+    "a superseding reload drops the previous editor's cancelled first read (%s)",
+    (mode) =>
+      runTest(
+        Effect.gen(function* () {
+          const assets = yield* createAssets;
+          const published = yield* Deferred.make<void, Error>();
+          const first = yield* Deferred.make<void>();
+          const second = yield* Deferred.make<void>();
+          const unloaded: string[] = [];
+          let revision = "old";
+          const models = assets.setLoader("model3d", {
+            load: () => Effect.succeed(revision),
+            fileChanged() {},
+            unload: (value) => void unloaded.push(value),
+          });
+          const handle = assets.declare("model3d", "house");
+          const clear = assets.deferLoad(handle, Deferred.await(published));
+          const reader = yield* Effect.forkScoped(assets.whenLoaded([handle]), {
+            startImmediately: true,
+          });
+          assets.reload("model3d", "house", {
+            ready: () => Deferred.doneUnsafe(first, Effect.void),
+            failed: (error) => Deferred.doneUnsafe(first, Effect.die(error)),
+            commit: () => true,
+            cancelled() {
+              clear();
+              if (mode !== "abandoned")
+                Deferred.doneUnsafe(published, Effect.fail(new Error("old edit cancelled")));
+            },
+          });
+          yield* Deferred.await(first);
+          revision = "new";
+          if (mode === "staged") {
+            assets.reload("model3d", "house", {
+              ready: () => Deferred.doneUnsafe(second, Effect.void),
+              failed: (error) => Deferred.doneUnsafe(second, Effect.die(error)),
+              commit: () => false,
+            });
+            yield* Deferred.await(second);
+            assets.advance(0);
+          } else assets.reload("model3d", "house");
+          yield* Fiber.join(reader);
+          expect(assets.status(handle).state).toBe(mode === "staged" ? "released" : "loaded");
+          expect(models.get(handle)).toBe(mode === "staged" ? undefined : "new");
+          expect(unloaded).toEqual(mode === "staged" ? ["old", "new"] : ["old"]);
+        }),
+      ),
+  );
+
+  test("a deferred first read stays cold until requested and can fail before loader admission", () =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const published = yield* Deferred.make<void, Error>();
+        const reads: string[] = [];
+        const models = assets.setLoader("model3d", {
+          load(path) {
+            reads.push(path);
+            return Effect.succeed(path);
+          },
+          unload() {},
+        });
+        const handle = assets.declare("model3d", "house");
+        const ready = Deferred.await(published);
+        const previous = assets.deferLoad(handle, ready);
+        const clear = assets.deferLoad(handle, ready);
+        previous();
+        expect(assets.status(handle).state).toBe("released");
+        const reader = yield* Effect.forkScoped(assets.whenLoaded([handle]), {
+          startImmediately: true,
+        });
+        expect(assets.status(handle).state).toBe("pending");
+        clear();
+        yield* Deferred.fail(published, new Error("rejected edit"));
+        const error = yield* Effect.flip(Fiber.join(reader));
+        expect(error.message).toContain("rejected edit");
+        expect(assets.status(handle).state).toBe("failed");
+        expect(reads).toEqual([]);
+        yield* assets.whenLoaded([handle]);
+        expect(models.get(handle)).toBe("house");
+        expect(reads).toEqual(["house"]);
       }),
     ));
 
@@ -1325,6 +2003,28 @@ describe("loading", () => {
     ));
 });
 
+test("a pending preparation cannot accept a different first load at the same handle", () =>
+  runTest(
+    Effect.gen(function* () {
+      const assets = yield* createAssets;
+      const started = yield* Deferred.make<void>();
+      const binding = assets.setLoader("image", {
+        load: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+        unload(_value: string) {},
+      });
+      const group = { id: "paint", revision: "1", roots: [{ asset: "image", path: "wall" }] };
+      const first = yield* assets.prefetch(group).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const handle = binding.replace("wall", () => "replacement");
+      const exit = yield* Fiber.await(first);
+      expect(Exit.findErrorOption(exit)).toMatchObject({
+        value: { reason: "invalidated", subject: "paint" },
+      });
+      const next = yield* assets.prefetch({ ...group, revision: "2" });
+      expect(next.inspect()).toEqual({ kind: "ready", evidence: [handle] });
+    }),
+  ));
+
 test("scoped prefetch shares work and terminally revokes replaced or closed evidence", () =>
   runTest(
     Effect.gen(function* () {
@@ -1545,7 +2245,8 @@ test.each(["cancel", "release", "replace", "share"])(
     runTest(
       Effect.gen(function* () {
         const { assets, maps, image, close, interrupted } = yield* loadingMap;
-        const drop = action === "share" ? assets.retain([image], true) : undefined;
+        const drop =
+          action === "share" ? assets.retain([image], { priority: "speculative" }) : undefined;
         if (action === "release") maps.release();
         if (action === "replace") maps.replace("ridge", () => "clear");
         yield* close;

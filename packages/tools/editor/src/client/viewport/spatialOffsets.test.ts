@@ -17,13 +17,13 @@ import type { TransformControls } from "three/addons/controls/TransformControls.
 
 import { installTestDom } from "../../ui/testDomHarness";
 import type { EditView } from "./editView";
-import { SpatialView } from "./spatialView";
+import { SpatialView, type SpatialPlace } from "./spatialView";
 import type { ViewportOffsets3D } from "./types";
 
 const file = "slope.scene";
 const author = "user:author";
 
-function openViewport() {
+function openViewport(place?: SpatialPlace) {
   const registry = new ComponentRegistry().register(Transform3D);
   const scene = decodeDocument(
     {
@@ -120,8 +120,15 @@ function openViewport() {
     },
   } as unknown as EditView;
   const dom = installTestDom();
-  const spatial = new SpatialView(view, render, document.createElement("div"), () => {});
-  spatial.open(file, "3d");
+  const spatial = new SpatialView(
+    view,
+    render,
+    document.createElement("div"),
+    () => {},
+    undefined,
+    place,
+  );
+  const first = spatial.open(file, "3d");
   function draw() {
     spatial.syncGesture(current.resolved, current.entities);
     spatial.setView();
@@ -135,6 +142,7 @@ function openViewport() {
     return root.controls;
   }
   return {
+    first,
     session,
     provider,
     extensions,
@@ -273,6 +281,54 @@ test("an in-flight drag cannot restore its starting pose over a replacement docu
     expect(view.session.history).toHaveLength(1);
   } finally {
     view.dispose();
+  }
+});
+
+test("the inspection camera follows the debug selector without editing the scene", () => {
+  const view = openViewport();
+  try {
+    view.draw();
+    expect(view.spatial.cameraView?.debugView).toBe("none");
+    for (const debugView of ["normal", "ssr", "none"] as const) {
+      view.spatial.settings.set({ debugView });
+      view.draw();
+      expect(view.spatial.cameraView?.debugView).toBe(debugView);
+    }
+    expect(view.session.history).toHaveLength(0);
+  } finally {
+    view.dispose();
+  }
+});
+
+test("reopening the same document keeps the inspection pose until the author reframes", () => {
+  const before = openViewport();
+  const saved = (() => {
+    try {
+      expect(before.first).toBeTrue();
+      before.spatial.switchProjection();
+      before.spatial.frame(["box"]);
+      before.draw();
+      const view = before.spatial.cameraView!;
+      return { view, place: before.spatial.remember(file) };
+    } finally {
+      before.dispose();
+    }
+  })();
+  const after = openViewport(saved.place);
+  try {
+    expect(after.first).toBeFalse();
+    after.draw();
+    expect(after.spatial.cameraView?.pose).toEqual(saved.view.pose);
+    expect(after.spatial.cameraView?.projection).toEqual(saved.view.projection);
+    after.spatial.frame([]);
+    after.draw();
+    expect(after.spatial.cameraView?.pose).not.toEqual(saved.view.pose);
+    after.spatial.remember(file);
+    expect(after.spatial.open("other.scene", "3d")).toBeTrue();
+    after.draw();
+    expect(after.spatial.cameraView?.projection.kind).toBe("perspective");
+  } finally {
+    after.dispose();
   }
 });
 

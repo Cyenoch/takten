@@ -76,15 +76,32 @@ The frame selects a rectangle in the original image. Omit it to sample the whole
 
 ### Review and refresh
 
-Select the local owner in the viewport and choose **Review collision**, or save a request such as `{"file":"wall.collision.json","destination":{"file":"prefabs/wall.prefab","body":"wall"}}` in `request.json`. Use the same inputs with the MCP tools `collision.inspect`, `collision.preview` and `collision.accept`.
+Select a local owner in the viewport and choose **Review collision**. For CLI or MCP, a single request such as `{"file":"wall.collision.json","destination":{"file":"prefabs/wall.prefab","body":"wall"}}` places a new collider. A refresh can use its saved placement with just `file`. Adjust a planar mask separately with `file` and `pivot`, for example `{"file":"wall.collision.json","pivot":[0.5,1]}`.
+
+Use `recipes` for up to 16 distinct spatial recipes. For example, the following request refreshes two existing parts and attaches a third to the same prefab. Save `request.json` outside the game directory.
+
+```json
+{
+  "recipes": [
+    { "file": "left.collision.json" },
+    { "file": "right.collision.json" },
+    {
+      "file": "base.collision.json",
+      "destination": { "file": "prefabs/frame.prefab", "body": "frame" }
+    }
+  ]
+}
+```
 
 ```fish
-bun run takten collision inspect request.json ./game --source disk --json
+bun run takten collision inspect request.json ./game --source session --json
 bun run takten collision preview request.json ./game --source session --json
 bun run takten collision accept reviewed.json ./game --source session --json
 ```
 
-Use `topic` of `parts`, `sources`, `geometry` or `uses` for inspection. Pass `nextCursor` as `cursor` with the same filters for the next page. For acceptance add the preview's `revision` as `expectedRevision` and `candidateHash` as `expectedCandidateHash` to the placement request. Keep the same source, destination, optional mask pivot and remapping. A changed input requires a fresh preview. The editor submits the batch as one undo step. Disk edits save immediately.
+Use the same objects with the MCP tools `collision.inspect`, `collision.preview` and `collision.accept`. Choose `session` to include unsaved voxel edits or `disk` to read saved inputs. The review lists costs, affected colliders and issues in project path order. Add `"topic":"uses"` to inspect each occurrence or `"topic":"geometry","focus":"left.collision.json"` to page through one mesh. Other topics are `parts` and `sources`. Pass `nextCursor` as `cursor` with the same filters for the next page.
+
+For acceptance, copy the preview's `revision` to `expectedRevision` and its complete `candidateHash` to `expectedCandidateHash` in `reviewed.json`. Keep the original source, recipes, destinations and adjustments. A conflict or an over-budget part blocks the entire selection. Fix the affected recipe and preview again after any change. The editor submits one undo step. To save just these edits, use `list` and `save` with the recipe files, changed destinations, edited sources and their contributors. Disk edits save immediately. Reopening the saved placements and previewing again should report zero changes.
 
 Refresh reuses named children and matching pieces. The preview applies each existing collider's local offset and rotation. The source and new parts use the body frame. If a removed piece still has edits or references, resolve the conflict or pass `remap` from a new part name to the old child entity ID.
 
@@ -98,18 +115,50 @@ Add `{ "use": "@takten/media/models" }` to `plugins` in `takten.json` and enable
 
 The plugin registers `.voxel`, `.lod` and `.motion3d.json` documents and their edit commands. It supplies the clip and state machine kinds when the project does not already register them. Put motion documents outside the assets directory. For example, `motions/actor.motion3d.json` can name `"model": "models/actor.glb"`. Each model has at most one motion document. The importer adds the authored takes to the delivered GLB and keeps the original file available for reimport.
 
+### HDR panoramas
+
+Place a linear, equirectangular `.hdr` or `.exr` file in the assets directory and enable `@takten/media/models`. Use the entire image as a `texture` in `Sky3D.image`, `Environment3D.image` or `ReflectionProbe3D.image`. A file at `assets/hall.exr` has the logical name `hall.exr` on every target. Web builds keep the encoded image. WeChat and Douyin package its bytes as a `.bin` file resolved through the asset manifest. Planar builds omit these panoramas.
+
+Export Radiance RGBE with `-Y height +X width`, or a single-part, non-deep OpenEXR 2 image with half- or single-precision channels. Use matching color channel types and full-resolution sampling for broad compatibility. The importer checks dimensions, channel and chunk boundaries, decoder support and finite samples before publishing. An invalid file reports its path and the cause. The build budget counts eight bytes per pixel once per source for linear RGBA16F. The device measures filtered cubes and probe coefficients when a view uses them. See [sky and local reflections](../../features/graphics3d/README.md#sky-and-local-reflections).
+
 ### GLB profile
 
 - Export triangles with positions, optional normals, tangents, vertex colors, UV sets 0 and 1, skins and morph targets. Include the skeleton and all joints in every scene using that skin. Use Takten cameras.
 - The importer stores vertex attributes separately when a primitive mixes component types, such as float positions and normalized integer colors. This avoids uploading the full vertex record once per type.
-- For offline quantization, export `KHR_mesh_quantization` with the GLB. The importer preserves the encoded vertex attributes in separate buffer views. Quantizing positions can change node transforms and inverse bind matrices. Recheck existing motion bindings after re-export.
-- Embed PNG or JPEG images. Use core metallic-roughness, `KHR_materials_unlit`, `KHR_materials_clearcoat`, `KHR_materials_emissive_strength` and `KHR_texture_transform`. Each textured primitive must supply the UV set each map uses. Color and data maps can share an image with independent sampling and UV transforms.
+- Import ordinary, `KHR_mesh_quantization` or `EXT_meshopt_compression` geometry. For normal and clearcoat normal textures or anisotropy, supply normals and the selected UV set. The compiler preserves authored tangents and generates missing tangent frames offline with Three’s MikkTSpace implementation. Mirrored UV seams split vertices together with their skin and morph data.
+- Embed PNG or JPEG images. The metallic-roughness profile supports `KHR_texture_transform` and the `KHR_materials_*` extensions for unlit, clearcoat, emissive strength, IOR, specular, sheen, iridescence, anisotropy, transmission and volume. Each primitive must supply the UV set selected by each map. Base color, emissive, specular color and sheen color use sRGB. Numeric maps sample linear data, including transmission, thickness and anisotropy. Separate sampler bindings let both roles use the same image.
 - For `EXT_mesh_gpu_instancing`, supply at least one of translation, rotation and scale with equal counts. Use finite float vectors and unit quaternions (float or normalized signed byte or short). Every instance must have positive determinant. Use rigid meshes and opaque or masked slots. A blended `Surface3D` override on a batch fails the build.
 - Animate node transforms and morph weights with step, linear or cubic spline interpolation. Each clip must target nodes in the selected scene. Joint display names may repeat.
 
 `Model3D.scene` defaults to the file's default scene, or the first scene if none is declared. Select materials by `Surface3D.slot` and animations by `ModelAnimation3D.clip` and `clip2`. Each name must be unique within its kind and fit in 255 UTF-8 bytes. Unnamed entries use the zero-based index, e.g. `scene_0`, `material_1` or `clip_2`, appending underscores to avoid names already in use.
 
 Each logical model path serves a version 1 JSON descriptor in development and releases. Read it with `readModelDescriptor3D(path, value)` from `@takten/assets` for names, clip durations in seconds and the ordered buffer and image paths. Bounds are unknown (`null`) for this profile. Each model owns its private files under `<path>.parts/<revision>/`. The media cache keys the complete generation by model content, motion content, logical path, target, requested animation data and tool versions. Builds check effective scene and prefab selectors on cache hits too.
+
+### Geometry delivery
+
+Development uses the Web settings. By default Web and native builds compare the JSON and geometry sizes of the original, quantized and Meshopt encodings for each model. WeChat and Douyin default to quantization. Their WebAssembly APIs require a package path, so selecting the inline Meshopt decoder for either target fails the build.
+
+Use a single mode for all targets or set individual modes in the models plugin.
+
+```json
+{
+  "use": "@takten/media/models",
+  "config": {
+    "compression": {
+      "web": "meshopt",
+      "wechat": "quantize",
+      "douyin": "quantize",
+      "native": "none"
+    }
+  }
+}
+```
+
+- `none` preserves source attribute precision after import and tangent generation.
+- `quantize` reorders indexed triangles for vertex cache locality, preserving named triangle ranges, translucent order and shared streams. Positions in the unit cube centered at the origin with side length two, normals and generated tangents use normalized signed 16-bit components. Position rounding error is at most 0.027 mm in model space. UVs in [0, 1] use normalized unsigned 16-bit components. Wider ranges retain their float precision to preserve the bind pose and node transforms.
+- `meshopt` also compresses buffer views. A local Three.js decoder reads the binary supplied by the platform. The build validates the delivered JSON and a decoded GLB.
+
+The target budget report shows binary transfer bytes in `model.bufferBytes` and decoded vertex and index allocation in `model.decodedBufferBytes`. Generated tangent storage is included in the geometry total. The runtime reserves the complete decoded Meshopt output, including animation data, during loading and prices the selected backend's actual buffer layout at publication.
 
 ### Generated model levels
 
@@ -147,7 +196,7 @@ The importer retains blended primitives and named index ranges. A masked batch c
 **Exact** merges compatible surface rectangles and carries cell colors in a nearest-sampled atlas. Parts that move independently keep their contact faces. Compare `staticTriangles`, `exactTriangles` and `triangles` to see the cost of movement and the final mesh. **Fit** tries bounded alternatives when the exact mesh exceeds an explicit ceiling. Inspect the silhouette, paint and contact changes in the [delivery preview](../cli/README.md#voxel-models-and-motion). Fitting operates on the delivered copy. If every candidate fails, `BUDGET_UNMET` reports the measured attempts and the source remains editable.
 
 - `maxTriangles` limits indexed triangles across primitives. `maxGeometryBytes` limits `geometryBytes`, the sum of distinct vertex and index buffer views including their padding. `bindingBytes` counts the joint and weight attributes already included in `vertexBytes`.
-- `maxTextureBytes` limits `textureBytes`, the decoded RGBA atlas at four bytes per pixel. `pngBytes` measures the encoded image.
+- `maxTextureBytes` limits `textureBytes`, all decoded RGBA atlases at four bytes per pixel. `pngBytes` measures their combined encoded size.
 - `inverseBindBytes` and `animationBytes` measure separate accessor payloads. `keyTimeBytes` is part of `animationBytes`. `bufferBytes` includes the image and binary padding. Adding `containerBytes` gives `glbBytes` for the standalone file.
 
 The GLB export carries visual takes. Keep the motion document for sockets and the [game clips](../../features/animation/README.md#game-clips-for-3d-models) for gameplay cues, masks and state transitions. Release builds package compiled model data and private resources for the selected renderer.
@@ -188,6 +237,23 @@ parts. Keep each source primitive within three independent flags. The importer
 splits additional independent choices across batches, each with at most eight
 index views sharing the vertex data. Select a look with `Model3D.outfit`.
 
+### Bake vertex animation for distant crowds
+
+Pass the `ImportedFile` from `assets.convert` or `assets.readImport` to the offline baker. It samples the delivered geometry after conversion. Use the same target, conversion settings and source revision as the published model.
+
+```ts
+import { bakeVertexAnimation3D } from "@takten/media/model-bake";
+
+const bytes = await bakeVertexAnimation3D(file, {
+  clips: ["Walk", "Run"],
+  fps: 48,
+  maxTextureSize: 1024,
+});
+await Bun.write("fox.vat", bytes);
+```
+
+The default scene supplies the primitives unless you set `scene`. Each primitive stores one RGBA16F texture with position and normal deltas, plus a tangent delta where present. Each clip includes its endpoint. A lower sample rate or fewer clips reduces storage if either image dimension exceeds `maxTextureSize` (default 4096). The baker reports the affected primitive and dimensions. Supply the bytes to [graphics3D](../../features/graphics3d/README.md#streamed-presentation-parts) before building the game.
+
 ### Bake directional shadows
 
 Pass the opaque static meshes in their world transforms to the offline baker. Each caster supplies an `Affine3D` matrix named `world`, XYZ `positions` and triangle `indices`. The direction points toward the sun and must have positive Y.
@@ -202,6 +268,16 @@ await Bun.write("assets/roofs.layers.png", png);
 ```
 
 Assign the texture to `Light3D.bakedShadow` with the same direction, texel size and height unit. The field spans `side × 30` samples per axis centered at the world origin after projection along the sun direction. Each height must fit within ±32,767 height units. Choose a layer side from 32 to 2048 in multiples of 32. One directory layer addresses up to 255 sparse depth layers. Rebuild after changing the sun direction or static geometry.
+
+### Bake a diffuse probe field
+
+For [editor lighting reviews](../editor/README.md#bake-and-compare-lighting), select fixed occurrences by their resolved scene IDs. The tools read each selected GLB scene and its instance transforms, the accepted prefab overrides and the current unsaved placements together. Camera distance, display levels and Solo do not select bake inputs.
+
+Directional shadows use world-space triangles and the light's world **+Z** axis, pointing toward the sun. Probe bakes use the volume's local frame. Multiply each surface and emitter's world transform by the inverse volume transform on the left. Use the resulting translation for a local light and the **−Z** axis for the direction a spot or sun shines into the scene. The volume origin is its centre. Specify the box size in local metres and the number of samples along each axis in `resolution`.
+
+For a uniformly scaled volume, `bakeSceneLighting` derives `metersPerUnit` from the full parent chain. When calling the offline probe baker directly, pass this positive scale and keep point and spot ranges in world metres. The default is 1. The runtime evaluates nine spherical harmonic coefficients against the normalized local normal. Nonuniform scale and shear distort those angles. Scene baking reports the affected volume so you can remove that distortion and set the three box dimensions independently.
+
+Use `lightProbeSurfaces` for the exact source scene and `cachedLightProbeVolume` for the final bytes. Changing only a stationary emitter reuses primary surface hits. Changing a wall's placement, material or texture, or the sampling grid, requires a new capture. Store the resulting `.probes` bytes with the project and [register them under the volume's source name](../../features/graphics3d/README.md#indirect-diffuse-lighting).
 
 ### Bake a sprite strip
 
@@ -379,6 +455,14 @@ Ships an ASTC form next to chosen images. `@takten/render-pixi` uses it on GPUs 
 }
 ```
 
+For 3D surfaces use `{ "include": ["terrain/*.png", "models/*.glb"], "block": "8x8", "mipmaps": true }`. Enable `@takten/media/models` for model sources. The build filters colors in linear light, keeps alpha independent, and emits all levels down to 1×1. A GLB rule selects base color, emission, specular color and sheen color. A shared numeric image retains a separate binding. Standalone normal or numeric images require `"role": "data"` and a block width below six. Use whole spatial images for mip rules and single-level rules for sprite atlases.
+
+For a standalone metallic-roughness map, use a rule such as `{ "include": ["stone-mr.png"], "role": "data", "mipmaps": true, "normalMap": "stone-normal.png" }`. The partner path is relative to the assets folder and follows target overrides.
+
+For a model with matching tangent normal and metallic-roughness UVs and dimensions, add `"normalVariance": true` to the model mip rule. Numeric pairs use 4×4 blocks independently of the color rule. The bake keeps the original level zero, normalizes each filtered normal, and increases green-channel roughness as unresolved normal dispersion grows. A roughness image shared across distinct normals gets a separate fallback and mip chain per pairing. The audit charges each image separately. On fallback devices the original images use hardware-generated mips.
+
+WebGL2 and WebGPU upload native blocks on compatible devices. WebGPU needs `texture-compression-unaligned` when either base dimension is not a multiple of the corresponding block edge. Otherwise that shape uses the original PNG or JPEG. The target audit lists each variant's transfer and GPU bytes separately, excluding headers from residency. It counts the conventional fallback for the conservative budget. Runtime decoding only inflates the transport wrapper.
+
 It is off unless a project lists images, because both files have to ship. It saves memory on the GPU, not package size; `takten build` prints how many bytes each ASTC form adds. Measured on a 2048×2048 page of this game's sprites and on a blurry 2048×1024 background, both compared over black, grey and white after a round trip (astcenc 4.7 at `-medium`, PSNR; the plugin uses `-thorough`, which was 0.3 to 0.4 dB better on the sprites):
 
 | Format        | GPU memory of the sprites | File, with gzip | Sprites | Pixels off by more than 16 of 255 | Background |
@@ -394,7 +478,7 @@ It is off unless a project lists images, because both files have to ship. It sav
 - There is no ETC2: it takes as much memory as ASTC 4×4 and looks worse, and the encoder needed 17.8 s instead of 0.3 s at full effort.
 - Put it before `@takten/build/images` in `plugins`, so that it gets the image before that reduces its colours.
 - A pattern that matches no image fails the build.
-- Never for colour tables (`ColorAdjust.lut`), normal maps and other images that are read as numbers.
+- Keep colour tables (`ColorAdjust.lut`) uncompressed. Use spatial data rules for normal and material maps.
 
 ## Packages
 

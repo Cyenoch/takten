@@ -20,6 +20,9 @@ export {
   type PixiRenderOptions,
   type SpatialAA,
   type SpatialSSR,
+  type SpatialSSIL,
+  type AutoExposure,
+  type ColorGrade3D,
   type ContactShadows,
   type PixiSync,
   type PixiSyncContext,
@@ -105,7 +108,10 @@ export function pixiRender(
           ...(graphics3D && {
             extra: {
               graphics3D,
+              spatialPicking: options.spatialPicking !== false,
+              spatialWebGPU: options.backend === "webgpu",
               ...spatialAACapabilities(options.aa),
+              ...(options.spatialHdr === false && { spatialLdr: true }),
               ...(options.backend === "webgpu" &&
                 options.particleCompute && {
                   particleCompute: true,

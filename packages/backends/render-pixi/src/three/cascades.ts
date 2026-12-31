@@ -3,12 +3,11 @@ import {
   Matrix4,
   OrthographicCamera,
   PerspectiveCamera,
-  Vector2,
   Vector3,
   Vector4,
 } from "three";
 import { CasterFrustum, receiverFrustum } from "./casters";
-import { prepareSpatialCamera } from "./depth";
+import { minSpatialNdc, prepareSpatialCamera } from "./depth";
 
 export interface CascadeSettings {
   splitLambda: number;
@@ -32,30 +31,19 @@ export function snapShadowCenter(point: Vector3, basis: Matrix4, texel: number) 
   point.addScaledVector(up, Math.round(y / texel) * texel - y);
 }
 
-/** A directional light owns one multipass shadow. WebGL renders tiles, WebGPU renders array layers. */
+/** Light-space projections stay independent of atlas placement. */
 export class CascadedShadow extends LightShadow<OrthographicCamera> {
   readonly isDirectionalLightShadow = true;
   readonly direction = new Vector3();
-  readonly atlasSize = new Vector2();
   readonly matrices = Array.from({ length: 4 }, () => new Matrix4());
   /** First covered depth, end, start of the overlap with the next slice, world normal bias. */
   readonly slices = Array.from({ length: 4 }, () => new Vector4(0, 0, 0, 0));
   private readonly cameras: OrthographicCamera[];
   private readonly frustums: CasterFrustum[];
-  private readonly tiles: Vector4[];
-  private readonly extents: Vector2;
 
-  constructor(
-    readonly count: number,
-    readonly array: boolean,
-  ) {
+  constructor(readonly count: number) {
     super(new OrthographicCamera());
-    this.extents = array ? new Vector2(1, 1) : new Vector2(2, Math.ceil(count / 2));
-    this.tiles = Array.from(
-      { length: count },
-      (_, i) => new Vector4(i % 2, Math.floor(i / 2), 1, 1),
-    );
-    this.cameras = this.tiles.map((_, i) => {
+    this.cameras = Array.from({ length: count }, (_, i) => {
       const camera = i ? new OrthographicCamera() : this.camera;
       camera.layers.enable(1);
       return camera;
@@ -64,16 +52,8 @@ export class CascadedShadow extends LightShadow<OrthographicCamera> {
     this.matrix = this.matrices[0]!;
   }
 
-  override getFrameExtents() {
-    return this.extents;
-  }
-
   override getViewportCount() {
     return this.count;
-  }
-
-  override getViewport(index: number) {
-    return this.tiles[index]!;
   }
 
   override getCamera(index = 0) {
@@ -84,7 +64,12 @@ export class CascadedShadow extends LightShadow<OrthographicCamera> {
     return this.frustums[index]!;
   }
 
-  fit(view: PerspectiveCamera | OrthographicCamera, reach: number, settings: CascadeSettings) {
+  fit(
+    view: PerspectiveCamera | OrthographicCamera,
+    reach: number,
+    settings: CascadeSettings,
+    guardTexels = 0,
+  ) {
     const { near } = view;
     const sun = this.direction;
     up.set(0, 1, 0);
@@ -96,8 +81,8 @@ export class CascadedShadow extends LightShadow<OrthographicCamera> {
     sunView.copy(sun).transformDirection(view.matrixWorldInverse);
     const span = Math.abs(sunView.x / m[0]) + Math.abs(sunView.y / m[5]);
     const receivers = receiverFrustum(view);
-    const size = this.mapSize.x;
-    let crossesTile = !this.array && !!(m[8] || m[9] || m[12] || m[13]);
+    const size = this.mapSize.x - 2 * guardTexels;
+    const filter = Math.max(guardTexels, this.radius);
     let start = near;
     let firstTexel = 0;
     for (const [index, camera] of this.cameras.entries()) {
@@ -109,12 +94,12 @@ export class CascadedShadow extends LightShadow<OrthographicCamera> {
       const fade = index === this.count - 1 ? end : end - (end - start) * settings.blend;
       const begin = index ? this.slices[index - 1]!.z : start;
       // For a symmetric projection the far corners bound all eight slice corners
-      // about their mean. Keep a half texel for snapping and a PCF guard band.
+      // about their mean. Reserve half a texel for snapping. Atlas guards are
+      // already outside the viewport and all filter taps clamp to its inner edge.
       const halfDepth = (end - begin) / 2;
       const nearScale = perspective ? begin : 1;
       const farScale = perspective ? end : 1;
-      const radius =
-        Math.hypot(farScale * corner, halfDepth) / (1 - (2 * Math.ceil(this.radius) + 3) / size);
+      const radius = Math.hypot(farScale * corner, halfDepth) / (1 - 1 / size);
       const texel = (2 * radius) / size;
       if (!index) firstTexel = texel;
       this.slices[index]!.set(begin, end, fade, (this.normalBias * texel) / firstTexel);
@@ -136,19 +121,7 @@ export class CascadedShadow extends LightShadow<OrthographicCamera> {
       camera.updateMatrixWorld();
 
       const bias = Math.abs(this.slices[index]!.w);
-      const guard = bias + (this.radius + 2) * texel;
-      // A large normal offset can read an adjacent WebGL tile. Bound both
-      // projected end rectangles before narrowing any of the atlas frustums.
-      if (!this.array && !crossesTile) {
-        for (let i = 0; i < 2; i++) {
-          const axis = right
-            .setFromMatrixColumn(orientation, i)
-            .transformDirection(view.matrixWorldInverse);
-          const extent = Math.abs(axis.x / m[0]) + Math.abs(axis.y / m[5]);
-          if (halfDepth * Math.abs(axis.z) + farScale * extent + guard + texel / 2 >= radius)
-            crossesTile = true;
-        }
-      }
+      const guard = bias + (filter + 2) * texel;
       const z = view.matrixWorldInverse.elements;
       receivers.planes[4]!.setComponents(z[2], z[6], z[10], z[14] + end).normalize();
       receivers.planes[5]!.setComponents(-z[2], -z[6], -z[10], -z[14] - begin).normalize();
@@ -160,13 +133,9 @@ export class CascadedShadow extends LightShadow<OrthographicCamera> {
       );
       start = end;
     }
-    if (crossesTile) for (const frustum of this.frustums) frustum.clearReceivers();
-    this.needsUpdate = true;
   }
 
   override updateMatrices() {
-    const { x, y } = this.extents;
-    this.atlasSize.copy(this.mapSize).multiply(this.extents);
     for (const [i, camera] of this.cameras.entries()) {
       projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
       this.frustums[i]!.setFromProjectionMatrix(
@@ -174,17 +143,10 @@ export class CascadedShadow extends LightShadow<OrthographicCamera> {
         camera.coordinateSystem,
         camera.reversedDepth,
       );
-      const tile = this.tiles[i]!;
-      const transform = this.matrices[i]!;
-      if (this.array) {
-        // WebGPU stores depth in [0, 1] and reads the top row first.
-        transform.makeScale(0.5, -0.5, 1).setPosition(0.5, 0.5, 0);
-      } else {
-        transform
-          .makeScale(0.5 / x, 0.5 / y, camera.reversedDepth ? 1 : 0.5)
-          .setPosition((tile.x + 0.5) / x, (tile.y + 0.5) / y, camera.reversedDepth ? 0 : 0.5);
-      }
-      transform.multiply(projection);
+      const halfZ = minSpatialNdc(camera) < 0;
+      this.matrices[i]!.makeScale(0.5, 0.5, halfZ ? 0.5 : 1)
+        .setPosition(0.5, 0.5, halfZ ? 0.5 : 0)
+        .multiply(projection);
     }
   }
 

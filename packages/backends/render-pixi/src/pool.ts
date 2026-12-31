@@ -58,6 +58,7 @@ export class TargetPool {
   >();
   private readonly outputs = new Set<TextureSource>();
   private frame = 0;
+  private lastResize = 0;
 
   constructor(private ledger?: PhysicalResourceLedger) {}
 
@@ -176,9 +177,9 @@ export class TargetPool {
    */
   resolveGraph(
     graph: CompiledRenderGraph,
-    out: (RenderTexture | undefined)[] = this.resolvedScratch,
+    out: (Texture | undefined)[] = this.resolvedScratch,
     outAliasedFrom?: (string | undefined)[],
-  ): readonly (RenderTexture | undefined)[] {
+  ): readonly (Texture | undefined)[] {
     out.length = 0;
     if (outAliasedFrom) {
       outAliasedFrom.length = 0;
@@ -189,6 +190,7 @@ export class TargetPool {
     const { textures } = graph;
     for (let i = 0; i < textures.length; i++) {
       const tex = textures[i]!;
+      if (tex.desc.external) continue;
       if (outAliasedFrom) {
         const owner = this.slotOwners[tex.aliasSlot];
         if (owner === undefined) {
@@ -345,17 +347,23 @@ export class TargetPool {
     return this.transient.length;
   }
 
+  /** Let every view reclaim matching attachments before dropping the previous surface's idle set. */
+  resized(): void {
+    this.lastResize = this.frame;
+  }
+
   endFrame(): void {
     this.frame++;
+    const oldest = Math.max(this.lastResize, this.frame - KEEP);
     for (const [key, { texture, usedAt }] of this.entries) {
-      if (this.frame - usedAt <= KEEP || this.preparing(texture)) continue;
+      if (usedAt >= oldest || this.preparing(texture)) continue;
       this.trackDestroyed(texture.source);
       texture.destroy(true);
       this.entries.delete(key);
     }
     for (let i = this.transient.length - 1; i >= 0; i--) {
       const entry = this.transient[i]!;
-      if (entry.inUse || this.frame - entry.usedAt <= KEEP) continue;
+      if (entry.inUse || entry.usedAt >= oldest || this.preparing(entry.texture)) continue;
       this.trackDestroyed(entry.texture.source);
       entry.texture.destroy(true);
       this.transient.splice(i, 1);
@@ -384,7 +392,7 @@ export function graphAttachmentBytes(graph: CompiledRenderGraph | undefined): nu
   let bytes = 0;
   const slots = new Set<number>();
   for (const { aliasSlot, desc } of graph.textures) {
-    if (slots.has(aliasSlot)) continue;
+    if (desc.external || slots.has(aliasSlot)) continue;
     slots.add(aliasSlot);
     bytes += attachmentBytes(
       Math.round(desc.width * desc.resolution),

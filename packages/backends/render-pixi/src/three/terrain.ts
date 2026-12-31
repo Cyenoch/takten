@@ -91,6 +91,10 @@ export function terrainLevels(
     prior.field.rows === field.rows &&
     prior.field.width === field.width &&
     prior.field.depth === field.depth;
+  if (sameLayout && prior.field.heights === field.heights && prior.field.colors === field.colors) {
+    prior.field = field;
+    return prior;
+  }
   const first = sameLayout
     ? updateHeightfieldMesh(prior.mesh, prior.field, field)
     : heightfieldMesh(

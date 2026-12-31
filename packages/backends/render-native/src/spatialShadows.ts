@@ -53,6 +53,8 @@ export class LocalShadows {
   readonly projections: LocalProjection[] = [];
   pointFaces = 0;
   faceCount = 0;
+  /** Finest projected error among the faces selected by mask for this placement. */
+  errorTexels = 0;
 
   constructor(
     readonly pointSize: number,
@@ -99,7 +101,8 @@ export class LocalShadows {
     if (point) this.pointFaces += count;
   }
 
-  mask(bounds?: Bounds) {
+  mask(bounds?: Bounds, error = 0) {
+    this.errorTexels = bounds ? 0 : Infinity;
     if (!bounds) return (1 << this.faceCount) - 1;
     let mask = 0;
     for (const { first, light, views } of this.projections) {
@@ -109,7 +112,10 @@ export class LocalShadows {
       const z = Math.max(0, Math.abs(bounds.z - p.m23) - bounds.dz);
       if (x * x + y * y + z * z > light.range! * light.range!) continue;
       for (let i = 0; i < views.length; i++) {
-        if (views[i]!.visible(bounds)) mask |= 1 << (first + i);
+        const view = views[i]!;
+        if (!view.visible(bounds)) continue;
+        mask |= 1 << (first + i);
+        if (error > 0) this.errorTexels = Math.max(this.errorTexels, view.projectedError(error));
       }
     }
     return mask;

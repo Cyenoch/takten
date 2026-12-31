@@ -1,9 +1,11 @@
+import { casterCoverage3D } from "@takten/graphics3d";
 import {
   showsLayer,
   SpatialSurfaceCapture,
   type SpatialMaterialPath,
   type SpatialDecalDiagnostic,
   type View3D,
+  type QualityTier,
 } from "@takten/render";
 import {
   Box3,
@@ -17,33 +19,61 @@ import {
   MeshStandardMaterial,
   MeshPhysicalMaterial,
   NearestFilter,
+  type DirectionalLight,
   type Object3D,
   type Scene,
   ShaderMaterial,
   type UniformsGroup,
+  type Vector4,
   Vector3,
   type Texture,
 } from "three";
-import { installCut, cutSample, type CoverageSample, type Cutaways } from "./cutaway";
+import {
+  installCut,
+  cutSample,
+  stencilReceiver,
+  type CoverageSample,
+  type Cutaways,
+} from "./cutaway";
+import { ApertureGL } from "./apertureGL";
+import { lightingView } from "./lightingView";
 import { Atmosphere } from "./atmosphere";
 import { shadowPrograms } from "./casterPass";
+import { deblocking, installMapGL, type Deblock } from "./deblock";
+import { remapsPaint } from "./detailShader";
+import { installShadingGL } from "./shadingGL";
+import { installToonGL } from "./toonGL";
+import type { ToonProfile } from "./toon";
+import type { DetailView, TerrainContact } from "./surfaceDetail";
+import { installDetailGL } from "./surfaceDetailGL";
+import { crowds } from "./crowd";
+import { installCrowdGL } from "./crowdGL";
 import { installMaskGL } from "./maskGL";
 import { IndoorSky } from "./indoor";
 import { modelResidual, ViewProbes, type ProbeField } from "./probes";
 import { ViewPlants, foliageMeshes, landscapeSamples, type LandscapeInputs } from "./landscape";
 import { installLandscapeGL } from "./landscapeGL";
 import { installProbesGL, probeBlockGL } from "./probeGL";
+import { installReflectionsGL } from "./reflectionGL";
+import type { ReflectionBinding, ReflectionProbes } from "./reflectionProbes";
 import { indoorBlockGL, installIndoorGL } from "./indoorGL";
 import { installWeatherGL, weatherBlockGL } from "./weatherGL";
+import { ViewWeather, type WeatherReceiver, type WeatherView } from "./weather";
 import type { BakedShadow } from "./bakedShadow";
 import { installBakedShadowGL } from "./bakedShadowGL";
 import type { ViewOcclusion } from "./surface";
 import { installVisibilityGL } from "./visibilityGL";
+import { installScatteringGL } from "./scatteringGL";
+import type { ScatteringInputs } from "./scattering";
 import { decalLayout, installDecals, type Decals, type DecalInputs, type DecalRun } from "./decals";
 import type { Drawable } from "./instances";
 import type { SpatialDevice } from "./device";
-import type { ProgramBinding } from "./programs";
+import { defaultSurface, surfaceInputs, type Sampling } from "./materials";
+import { surfaceBindings, type ProgramBinding } from "./programs";
 import { destinationMode, destinationInputs } from "./blend";
+import { weightedMaterial } from "./transparency";
+import { installWeightedGL } from "./transparencyGL";
+import { installTransmissionGL } from "./transmissionGL";
 import {
   installParticleGL,
   particleDepth,
@@ -56,6 +86,12 @@ export class ViewSurfaceCapture {
   readonly roots = new Set<Object3D>();
   readonly programs = new Map<Material, SpatialMaterialPath>();
   readonly report = new SpatialSurfaceCapture();
+  private readonly bindings = new Map<Material, number>();
+  peakSamplers = 0;
+
+  trackBindings(material: Material, count: number) {
+    this.bindings.set(material, count);
+  }
   private readonly decals = new Map<Mesh, Map<Material, readonly SpatialDecalDiagnostic[]>>();
 
   bind(mesh: Mesh, material: Material, rows: readonly SpatialDecalDiagnostic[]) {
@@ -65,6 +101,7 @@ export class ViewSurfaceCapture {
   }
 
   submit(mesh: Mesh, material: Material) {
+    this.peakSamplers = Math.max(this.peakSamplers, this.bindings.get(material) ?? 0);
     const path = this.programs.get(material);
     if (path) this.report.material(path);
     else if (material instanceof MeshPhysicalMaterial || "isMeshPhysicalNodeMaterial" in material)
@@ -72,22 +109,43 @@ export class ViewSurfaceCapture {
     else if (material instanceof MeshStandardMaterial || "isMeshStandardNodeMaterial" in material)
       this.report.material("lit");
     else this.report.material("unlit");
-    if (mesh.userData.particles || mesh.userData.particleStrip)
-      this.report.particles += mesh instanceof InstancedMesh ? mesh.count : 1;
+    if (mesh.userData.particles || mesh.userData.particleStrip) {
+      const instances = mesh instanceof InstancedMesh ? mesh.count : 1;
+      this.report.particles += instances;
+      const { geometry } = mesh;
+      const indices = geometry.index?.count ?? geometry.getAttribute("position").count;
+      const triangles =
+        (instances * Math.min(indices - geometry.drawRange.start, geometry.drawRange.count)) / 3;
+      const emitters = [mesh.userData.particles?.emitter ?? "strip"];
+      if (mesh.userData.particleSources)
+        for (const rows of mesh.userData.particleSources) emitters.push(rows.emitter ?? "particle");
+      this.report.particleDraws.push({ emitters, instances, triangles });
+    }
     const projected = this.decals.get(mesh)?.get(material);
     if (projected) for (const row of projected) this.report.decal(row);
   }
 }
 
 export interface ViewInputs extends LandscapeInputs {
+  toon?: ToonProfile;
+  finish?: DetailView;
+  scattering?: ScatteringInputs;
+  weighted?: boolean;
+  pick?: Vector4 | "instances";
+  deblock?: Deblock;
+  shading?: QualityTier;
   indoor?: Float32Array;
-  weather?: Float32Array;
+  weather?: WeatherReceiver;
   probes?: ProbeField;
+  reflections?: readonly ReflectionBinding[];
   baked?: BakedShadow;
   lighting?: ViewOcclusion;
   particle?: ParticleShader;
+  particleSun?: DirectionalLight;
+  particleFlow?: Texture;
   mode?: number;
   instances?: boolean;
+  palette?: import("./crowd").CrowdBinding;
   maskShadow?: boolean;
   cut?: CoverageSample;
   decals?: DecalInputs;
@@ -101,12 +159,18 @@ interface Variant {
   depth?: MeshDepthMaterial;
   distance?: MeshDistanceMaterial;
   used: boolean;
+  baseline?: { source: Material; version: number };
 }
 
-type ViewDevice = Pick<SpatialDevice, "remainingFragmentSlots" | "viewMaterial">;
+type ViewDevice = Pick<
+  SpatialDevice,
+  "remainingFragmentSlots" | "viewMaterial" | "deblockInspection" | "shadingTier" | "caps"
+>;
 
-// The supported glTF profile covers metallic-roughness and clearcoat. Count
-// bindings, not distinct images (e.g. roughness and metalness share a source).
+const lightMapInput = surfaceInputs.indexOf("lightMap");
+const defaultLightSampling: Sampling = { ...defaultSurface, channel: 1 };
+
+// A packed image can consume several bindings, e.g. roughness and metalness.
 const receiverMaps = [
   "map",
   "lightMap",
@@ -115,6 +179,15 @@ const receiverMaps = [
   "emissiveMap",
   "roughnessMap",
   "metalnessMap",
+  "transmissionMap",
+  "thicknessMap",
+  "specularIntensityMap",
+  "specularColorMap",
+  "sheenColorMap",
+  "sheenRoughnessMap",
+  "iridescenceMap",
+  "iridescenceThicknessMap",
+  "anisotropyMap",
   "clearcoatMap",
   "clearcoatRoughnessMap",
   "clearcoatNormalMap",
@@ -130,28 +203,49 @@ function fragmentBindings(
   visibility: boolean,
   baked: boolean,
   softDepth: boolean,
+  flow: boolean,
+  scattering: import("./materials").ScatteringProfile | undefined,
+  toon: ToonProfile | undefined,
+  finish: DetailView | undefined,
   program?: ProgramBinding,
 ) {
   const gpu = !!device.viewMaterial;
   let pairs =
-    Number(Atmosphere.samplesPanorama(scene, source)) + Number(destinationMode.has(source));
+    Atmosphere.samplesPanorama(scene, source) + Number(destinationMode.has(source)) + Number(flow);
   if (lit) {
-    // Three r188 uses a DFG lookup for physical lighting. A cascade set
-    // occupies one atlas/array. Only WebGPU specializes away non-receivers.
+    pairs += Number(!!scattering?.map) + Number(!!toon?.ramp);
+    if (lightingView(scene)?.areaLights) pairs += 2;
+    // All projections share one atlas. WebGL PCSS also binds a raw sampler.
     pairs += 1 + Number(!!scene.environment);
-    if (!gpu || mesh.receiveShadow) pairs += shadowMaps;
+    if (shadowMaps && (!gpu || mesh.receiveShadow))
+      pairs += !gpu && lightingView(scene)?.shadows?.pcss ? 2 : 1;
   }
   const shader = program?.program.shader;
+  if (finish) pairs += Object.values(finish.images).filter(Boolean).length;
   if (shader) {
     const { map, detail, layers, color } = shader.spatial;
     pairs += Number(!!map) + Number(!!detail) + Number(!!layers) + Number(!!color);
   }
   let loads =
-    Number(visibility) + Number(baked) + Number(softDepth) + Number(!!shader?.spatial.depth);
+    (finish?.contact ? 3 : 0) +
+    Number(visibility) +
+    Number(baked) +
+    Number(softDepth) +
+    Number(!!shader?.spatial.depth) +
+    Number(scattering?.mode === "separable");
   const material = source as MeshPhysicalMaterial;
+  if (material.transmission > 0) pairs++;
   for (const key of receiverMaps) {
     const image = material[key];
-    if (!image || (!material.clearcoat && key.startsWith("clearcoat"))) continue;
+    if (
+      !image ||
+      (!material.transmission && (key === "transmissionMap" || key === "thicknessMap")) ||
+      (!material.clearcoat && key.startsWith("clearcoat")) ||
+      (!material.sheen && key.startsWith("sheen")) ||
+      (!material.iridescence && key.startsWith("iridescence")) ||
+      (!material.anisotropy && key === "anisotropyMap")
+    )
+      continue;
     if (gpu && key === "normalMap" && shader?.channels?.includes("tangentNormal")) continue;
     if (gpu && image.minFilter === NearestFilter && image.magFilter === NearestFilter) loads++;
     else pairs++;
@@ -161,10 +255,18 @@ function fragmentBindings(
 
 /** Restore the original bindings before another seat or a new frame selects its geometry. */
 export class ViewMaterials {
+  readonly terrainContact: TerrainContact = { roots: [] };
+  readonly weighted = new Set<Material>();
+  readonly transmissive = new Set<Material>();
+  readonly scattering = new Map<Material, ScatteringInputs>();
   readonly indoor = new IndoorSky();
+  readonly weather = new ViewWeather();
   readonly probes = new ViewProbes();
   readonly plants = new ViewPlants();
   readonly edgeShadows = new Set<Mesh>();
+  readonly silhouettes = new Map<Mesh, import("./silhouettes").Silhouette>();
+  private apertures?: ApertureGL;
+  stencil = false;
   private readonly originals = new Map<Mesh, Material | Material[]>();
   private readonly variants = new Map<string, Variant>();
   private readonly programVariants = new Map<Material, Material>();
@@ -175,7 +277,6 @@ export class ViewMaterials {
   private readonly residual = new Vector3();
   private indoorBlock?: UniformsGroup;
   private weatherBlock?: UniformsGroup;
-  private weatherTable?: Float32Array;
   private probeBlock?: UniformsGroup;
 
   programMaterial(source: Material) {
@@ -183,7 +284,15 @@ export class ViewMaterials {
   }
 
   restore() {
+    this.terrainContact.roots.length = 0;
+    this.terrainContact.target = undefined;
+    this.weighted.clear();
+    this.transmissive.clear();
+    this.scattering.clear();
     this.edgeShadows.clear();
+    this.silhouettes.clear();
+    this.apertures?.reset();
+    this.stencil = false;
     for (const [mesh, original] of this.originals) {
       mesh.material = original;
       mesh.customDepthMaterial = undefined;
@@ -198,7 +307,8 @@ export class ViewMaterials {
     this.plants.beginFrame();
     for (const item of this.variants.values()) {
       if (!item.used) {
-        item.release();
+        if (!item.baseline || item.baseline.version !== item.baseline.source.version)
+          item.release();
       } else item.used = false;
     }
   }
@@ -208,11 +318,12 @@ export class ViewMaterials {
       variant.release();
     }
     this.variants.clear();
+    this.apertures?.dispose();
+    this.apertures = undefined;
     this.indoorBlock?.dispose();
     this.indoorBlock = undefined;
     this.weatherBlock?.dispose();
     this.weatherBlock = undefined;
-    this.weatherTable = undefined;
     this.probeBlock?.dispose();
     this.probeBlock = undefined;
     this.probes.dispose();
@@ -227,7 +338,7 @@ export class ViewMaterials {
     projection: Matrix4,
     width: number,
     height: number,
-    sample: (handle: number, data: boolean) => Texture | undefined,
+    sample: (handle: number, data: boolean, sampling?: Sampling) => Texture | undefined,
     inView: (mesh: Mesh) => boolean,
     device: ViewDevice,
     scene: Scene,
@@ -235,15 +346,11 @@ export class ViewMaterials {
     occlusion?: ViewOcclusion,
     bindSun?: () => BakedShadow,
     capture?: ViewSurfaceCapture,
-    weather?: Float32Array,
+    weather?: WeatherView,
+    wboit = false,
+    reflectionVolumes?: ReflectionProbes,
   ) {
     const gpu = device.viewMaterial;
-    if (weather) {
-      // All variants share one upload. Keep its identity when another camera
-      // reuses this material pool with a different ground field.
-      this.weatherTable ??= new Float32Array(weather.length);
-      this.weatherTable.set(weather);
-    }
     let sun: BakedShadow | undefined;
     let softParticles: Set<BindParticleDepth> | undefined;
     if (decals.rows.length && !gpu) {
@@ -260,6 +367,10 @@ export class ViewMaterials {
     const { decalRows: indices, receiverBounds: bounds } = this;
     for (const {
       root,
+      plane,
+      members,
+      heightfield,
+      silhouette,
       mark,
       layer,
       surface,
@@ -267,11 +378,19 @@ export class ViewMaterials {
       edgeShadow,
       foliage,
       detailCoverage,
+      casterMask,
     } of draws) {
       if (!root.visible) continue;
       capture?.roots.add(root);
+      if (plane) {
+        capture?.trackBindings(plane.material, plane.bindings);
+        continue;
+      }
       const cut = mark && focus?.coverage(root, mark);
+      const xray = silhouette ?? members?.[0]?.draw.silhouette;
       const instances = root instanceof Mesh && root.geometry.hasAttribute("tkCoverage");
+      const group = root instanceof Mesh ? crowds.get(root) : undefined;
+      const palette = group && { texture: group.texture, vertex: group.vertex };
       const particle = surface && "particle" in surface ? surface.particle : undefined;
       indices.length = 0;
       const single =
@@ -289,21 +408,33 @@ export class ViewMaterials {
         }
       }
       if (
+        !capture &&
         !foliage &&
         !detailCoverage &&
+        !casterMask &&
         !occlusion &&
         !bindSun &&
         !edgeShadow &&
+        !xray &&
         !particle &&
         !cut &&
         !instances &&
+        !palette &&
         !indices.length &&
         !this.indoor.enabled &&
         !weather &&
         !this.probes.selection.enabled &&
         single &&
+        !(wboit && single.transparent) &&
+        !single.userData.deblock &&
+        !single.userData.tkAssociateMap &&
+        !(surface && "finish" in surface && surface.finish) &&
+        !device.deblockInspection &&
         !(gpu && destinationMode.has(single)) &&
-        !(single.alphaTest && (gpu || shadowMaps || (single.vertexColors && single.map)))
+        !(single instanceof MeshStandardMaterial) &&
+        !("isMeshStandardNodeMaterial" in single) &&
+        !single.alphaHash &&
+        !(single.alphaTest && (gpu || shadowMaps || single.vertexColors))
       )
         continue;
       let previousLit: boolean | undefined;
@@ -312,17 +443,49 @@ export class ViewMaterials {
       root.traverseVisible((mesh) => {
         if (!(mesh instanceof Mesh)) return;
         if (edgeShadow && inView(mesh)) this.edgeShadows.add(mesh);
+        if (xray && inView(mesh)) this.silhouettes.set(mesh, xray);
+        if (cut?.stencil && inView(mesh)) this.stencil = true;
         const profile = foliage && foliageMeshes.get(mesh)?.profile;
         const plant = profile && this.plants.active(mesh, profile) ? profile : undefined;
         const heights = !!plant && mesh.geometry.hasAttribute("_takten_foliage");
         const variant = (source: Material) => {
-          const program =
-            surface && "program" in surface && surface.material === source
+          const binding =
+            surface?.material === source
               ? surface
               : grounds?.find((ground) => ground.surface.material === source)?.surface;
+          const program = binding && "program" in binding ? binding : undefined;
+          const finishData = binding && "finish" in binding ? binding.finish : undefined;
+          const finish: DetailView | undefined =
+            finishData && source.visible
+              ? {
+                  ...finishData,
+                  contact:
+                    finishData.settings.w && this.terrainContact.roots.length && !heightfield
+                      ? this.terrainContact
+                      : undefined,
+                  tier: device.shadingTier ?? ("high" as const),
+                  sun: finishData.selfShadow ? lightingView(scene)?.sun : undefined,
+                }
+              : undefined;
           const detail = !source.transparent && detailCoverage;
+          const caster =
+            casterMask &&
+            casterCoverage3D(casterMask.fade, source.transparent ? 0 : casterMask.detail);
           const lit =
             source instanceof MeshStandardMaterial || "isMeshStandardNodeMaterial" in source;
+          const shading = lit && !particle?.smoke ? device.shadingTier : undefined;
+          const toon = binding?.toon;
+          const strands = !!toon?.bands.z && mesh.geometry.hasAttribute("tangent");
+          const profile = lit && surface?.material === source ? surface.scattering : undefined;
+          const scattering =
+            profile?.mode === "separable" &&
+            (shading !== "high" ||
+              source.transparent ||
+              !source.depthWrite ||
+              (source instanceof MeshPhysicalMaterial && source.transmission > 0) ||
+              !device.caps?.().halfFloatTargets)
+              ? { ...profile, mode: "thin" as const }
+              : profile;
           const baked = lit && mesh.receiveShadow && bindSun ? (sun ??= bindSun()) : undefined;
           const lighting =
             lit && !source.transparent && !particle && (occlusion?.aoStrength || mesh.receiveShadow)
@@ -337,7 +500,10 @@ export class ViewMaterials {
           const project = decalReceiver && (lit || source instanceof MeshBasicMaterial);
           let selected: DecalRun[] | undefined;
           let probes: ProbeField | undefined;
-          if (project || wantsProbes) {
+          const reflect = lit && !particle && reflectionVolumes?.enabled && inView(mesh);
+          let reflections: ReflectionBinding[] | undefined;
+          let bindings = 0;
+          if (project || wantsProbes || reflect || capture) {
             const { textures, samplers } = fragmentBindings(
               device,
               scene,
@@ -348,6 +514,10 @@ export class ViewMaterials {
               !!lighting,
               !!baked,
               !!particle?.softDepthRange,
+              !!(surface && "flow" in surface && surface.flow),
+              scattering,
+              toon,
+              finish,
               program,
             );
             if (project) {
@@ -360,69 +530,149 @@ export class ViewMaterials {
               }
               selected = previousRuns;
             }
-            if (wantsProbes) {
-              let maps = 0;
-              if (selected) for (const run of selected) maps += run.normal ? 2 : 1;
-              // A full sampler table can still accommodate an unfiltered probe texture.
-              const tables = 1 + Number(maps > 0);
-              if (device.remainingFragmentSlots(textures + maps + tables, samplers + maps) >= 0)
-                probes = this.probes.bind();
+            let maps = 0;
+            if (selected) for (const run of selected) maps += run.normal ? 2 : 1;
+            bindings = textures + maps + Number(maps > 0);
+            const paired = samplers + maps;
+            // A full sampler table can still accommodate an unfiltered probe texture.
+            if (wantsProbes && device.remainingFragmentSlots(bindings + 1, paired) >= 0) {
+              probes = this.probes.bind();
+              bindings += Number(!!probes);
+            }
+            if (reflect) {
+              // Each probe needs a cube sampler and one unfiltered SH texture.
+              let limit = 2;
+              while (
+                limit &&
+                device.remainingFragmentSlots(bindings + 2 * limit, paired + limit) < 0
+              )
+                limit--;
+              if (limit) {
+                const first = members?.[0];
+                reflections = reflectionVolumes.receiver(
+                  first?.mesh ?? mesh,
+                  limit,
+                  first?.matrix,
+                  first?.draw.playback?.bounds,
+                );
+                bindings += 2 * (reflections?.length ?? 0);
+              }
             }
           }
           const decisions =
             capture && decalReceiver ? decals.decisions(indices, selected, lit, images) : undefined;
           const mode = destinationMode.get(source);
+          const transmissive = source instanceof MeshPhysicalMaterial && source.transmission > 0;
+          const weighted = wboit && weightedMaterial(source) && inView(mesh);
           const builtin =
             source instanceof MeshBasicMaterial || source instanceof MeshStandardMaterial;
+          const deblock =
+            builtin && !program
+              ? deblocking(source, device.shadingTier ?? "high", width, device.deblockInspection)
+              : undefined;
           const mask =
-            !gpu && builtin && !program && !particle && !instances && source.alphaTest > 0;
-          const maskColor = mask && source.vertexColors && !!source.map;
+            !gpu &&
+            builtin &&
+            !program &&
+            !particle &&
+            !instances &&
+            (source.alphaHash || source.alphaTest > 0);
+          const maskColor = mask && source.vertexColors;
           const maskShadow =
             shadowMaps > 0 &&
             mesh.castShadow &&
             builtin &&
-            (mask || ((gpu || source.vertexColors) && (instances || source.alphaTest > 0)));
+            (source.alphaHash ||
+              mask ||
+              ((gpu || source.vertexColors) && (instances || source.alphaTest > 0)));
           const indoor = lit && this.indoor.enabled ? this.indoor.table : undefined;
+          const weatherMask = binding?.weatherMask ?? 1;
           const climate =
-            lit && !source.transparent && !particle && weather ? this.weatherTable : undefined;
-          if (
+            lit && !source.transparent && !particle && weatherMask > 0 ? weather : undefined;
+          // The same model slot can span primitives with different UV sets.
+          const light = surface?.material === source && surface.handles[lightMapInput];
+          const secondaryLight =
+            light && mesh.geometry.hasAttribute("uv1")
+              ? sample(
+                  light,
+                  false,
+                  surface.sampling ? { ...surface.sampling, channel: 1 } : defaultLightSampling,
+                )
+              : undefined;
+          const baseline =
+            !toon &&
+            !finish &&
+            !scattering &&
+            !transmissive &&
+            !weighted &&
+            !secondaryLight &&
             !plant &&
             !detail &&
+            !caster &&
             !indoor &&
             !climate &&
             !probes &&
+            !reflections &&
             !baked &&
             !lighting &&
             !particle &&
             !cut &&
             !instances &&
+            !palette &&
+            !deblock &&
+            !source.userData.tkAssociateMap &&
             !maskColor &&
             !maskShadow &&
             !(gpu && source.alphaTest > 0) &&
             !selected?.length &&
-            !(gpu && mode !== undefined)
-          ) {
+            !(gpu && mode !== undefined);
+          if (baseline && !shading) {
+            capture?.trackBindings(source, bindings);
             if (decisions) capture?.bind(mesh, source, decisions);
             if (wantsProbes) this.probes.capture?.skipProbeMaterial(source);
             return source;
           }
+          const particleSun = particle?.smoke ? lightingView(scene)?.sun : undefined;
           let key = [
             source.id,
             source.version,
+            toon?.ramp?.id,
+            strands,
+            finish?.sun?.id,
+            !!finish?.contact,
+            finish?.tier,
+            finish &&
+              Object.values(finish.images)
+                .map((image) => image?.id)
+                .join(","),
+            scattering?.mode,
+            scattering?.color.getHex(),
+            scattering?.radius,
+            scattering?.map?.id,
+            weighted,
+            secondaryLight?.id,
+            !!deblock,
+            shading,
             plant?.key,
             plant && this.plants.field().id,
             heights,
             detail && mesh.id,
+            caster && mesh.id,
             !!indoor,
-            !!climate,
+            climate && !!climate.table,
             !!probes,
+            reflections?.[0]?.index,
+            reflections?.[1]?.index,
             baked?.light.id,
             lighting?.contact?.light.id,
             !!lighting?.aoStrength,
             instances,
+            palette?.texture.id,
             maskShadow,
             particle?.centerline,
+            particleSun?.id,
             cut && JSON.stringify(mark),
+            cut?.stencil,
             selected && decalLayout(selected),
           ].join("/");
           const residual =
@@ -443,18 +693,30 @@ export class ViewMaterials {
           let item = this.variants.get(key);
           if (!item) {
             const inputs: ViewInputs = {
+              toon,
+              finish,
+              scattering: scattering && { ...scattering, value: null },
+              weighted,
+              deblock,
+              shading,
               foliage: plant && this.plants.bind(plant, heights),
               detail: detail ? new Vector3(detail, 0, 0) : undefined,
+              caster: caster ? new Vector3(caster, 0, 0) : undefined,
               indoor,
-              weather: climate,
+              weather: climate && { ...climate, mask: weatherMask },
               probes,
+              reflections,
               baked,
               lighting,
               particle,
+              particleSun,
+              particleFlow: surface && "flow" in surface ? surface.flow : undefined,
               mode,
               instances,
+              palette,
               maskShadow,
               cut: cut && {
+                stencil: cut.stencil,
                 projection: cut.projection.clone(),
                 circle: cut.circle.clone(),
                 raster: cut.raster.clone(),
@@ -470,6 +732,8 @@ export class ViewMaterials {
                 : undefined,
             };
             const material = gpu ? gpu(source, inputs) : source.clone();
+            if (inputs.cut?.stencil) stencilReceiver(material);
+            if (secondaryLight && "lightMap" in material) material.lightMap = secondaryLight;
             const low = residual?.clone();
             const bind = destinationInputs.get(source);
             if (bind && !gpu) destinationInputs.set(material, bind);
@@ -482,58 +746,88 @@ export class ViewMaterials {
                 material.uniforms = source.uniforms;
               if (maskColor) installMaskGL(material);
               if (instances) installCoverage(material);
+              if (palette) installCrowdGL(material, palette);
               if (plant || detail) installLandscapeGL(material, inputs);
-              if (particle) installParticleGL(material, particle);
-              if (inputs.cut) installCut(material, inputs.cut);
-              if (climate) {
-                this.weatherBlock ??= weatherBlockGL(climate);
-                installWeatherGL(material, this.weatherBlock);
+              if (particle)
+                installParticleGL(material, particle, scene, inputs.particleFlow, deblock);
+              if (inputs.cut) {
+                installCut(material, inputs.cut, true);
+                if (inputs.cut.stencil)
+                  (this.apertures ??= new ApertureGL()).install(material, inputs.cut);
+              }
+              if (indoor) {
+                this.indoorBlock ??= indoorBlockGL(indoor);
+                installIndoorGL(material, this.indoorBlock, !!inputs.weather);
+              }
+              if (inputs.weather) {
+                const group =
+                  inputs.weather.table &&
+                  (this.weatherBlock ??= weatherBlockGL(inputs.weather.table));
+                installWeatherGL(material, inputs.weather, indoor && this.indoorBlock, group);
               }
               if (inputs.decals) installDecals(material, inputs.decals, lit);
               if (lighting) installVisibilityGL(material, inputs);
+              if (inputs.scattering) installScatteringGL(material, inputs.scattering);
+              if (toon) installToonGL(material, toon, strands);
               if (baked) installBakedShadowGL(material, baked, scene);
-              if (indoor) {
-                this.indoorBlock ??= indoorBlockGL(indoor);
-                installIndoorGL(material, this.indoorBlock);
-              }
+              if (finish) installDetailGL(material, finish, scene, deblock);
+              if (!particle?.flipbook && !remapsPaint(finish)) installMapGL(material, deblock);
+              if (reflections) installReflectionsGL(material, reflections);
               if (probes) {
                 this.probeBlock ??= probeBlockGL(probes);
                 installProbesGL(material, this.probeBlock, probes, low!);
               }
+              if (shading) installShadingGL(material, shading);
+              if (transmissive && material instanceof MeshPhysicalMaterial)
+                installTransmissionGL(material);
+              if (weighted) installWeightedGL(material);
             }
             const release = () => {
               source.removeEventListener("dispose", release);
+              palette?.texture.removeEventListener("dispose", release);
               material.dispose();
               item?.depth?.dispose();
               item?.distance?.dispose();
               this.variants.delete(key);
             };
             source.addEventListener("dispose", release);
+            palette?.texture.addEventListener("dispose", release);
+            // Keep one plain lighting variant warm while another effect temporarily owns the draw.
             item = { material, inputs, residual: low, used: true, release };
-            if (plant || detail) landscapeSamples.set(material, inputs);
+            if (baseline) item.baseline = { source, version: source.version };
+            if (plant || detail || caster) landscapeSamples.set(material, inputs);
             if (
               !gpu &&
               (plant ||
                 detail ||
+                caster ||
                 maskShadow ||
+                palette ||
                 instances ||
                 (inputs.cut && mark?.shadow === "match"))
             ) {
               item.depth = new MeshDepthMaterial();
               item.distance = new MeshDistanceMaterial();
               for (const shadow of [item.depth, item.distance]) {
+                shadow.alphaHash = source.alphaHash;
                 if (source.vertexColors) installVertexAlpha(shadow);
                 if (mask) installMaskGL(shadow);
                 if (instances) installCoverage(shadow);
-                if (plant || detail) installLandscapeGL(shadow, inputs);
+                if (palette) installCrowdGL(shadow, palette);
+                if (plant || detail || caster) installLandscapeGL(shadow, inputs, true);
                 if (inputs.cut && mark?.shadow === "match") installCut(shadow, inputs.cut);
               }
             }
             this.variants.set(key, item);
           }
           item.used = true;
+          if (weighted && source.visible) this.weighted.add(item.material);
+          if (item.inputs.scattering?.mode === "separable" && source.visible && inView(mesh))
+            this.scattering.set(item.material, item.inputs.scattering);
+          if (transmissive && source.visible && inView(mesh)) this.transmissive.add(item.material);
           if (residual) item.residual!.copy(residual);
           if (detail) item.inputs.detail!.x = detail;
+          if (caster) item.inputs.caster!.x = caster;
           if (wantsProbes && !probes) this.probes.capture?.skipProbeMaterial(item.material);
           item.inputs.lighting = lighting;
           if (particle?.softDepthRange && inView(mesh)) {
@@ -552,13 +846,14 @@ export class ViewMaterials {
             mesh.customDepthMaterial = item.depth;
             mesh.customDistanceMaterial = item.distance;
           }
-          const binding = item.inputs.decals;
-          if (binding && selected) {
-            binding.table = decals.texture!;
-            binding.runs = selected;
+          const projectionInputs = item.inputs.decals;
+          if (projectionInputs && selected) {
+            projectionInputs.table = decals.texture!;
+            projectionInputs.runs = selected;
           }
           // Layout and map changes advance source.version and select a new
           // variant. Only the per-draw parameters below change in place.
+          if (deblock) item.inputs.deblock!.inspection.copy(deblock.inspection);
           item.material.visible = source.visible;
           item.material.alphaTest = source.alphaTest;
           if (!(source instanceof ShaderMaterial)) {
@@ -575,13 +870,17 @@ export class ViewMaterials {
               to.emissiveIntensity = from.emissiveIntensity;
               to.roughness = from.roughness;
               to.metalness = from.metalness;
+              to.aoMapIntensity = from.aoMapIntensity;
+              to.lightMapIntensity = from.lightMapIntensity;
             }
           }
           if (program) {
             this.programVariants.set(source, item.material);
+            surfaceBindings.set(item.material, program);
             const shadow = shadowPrograms.get(source);
             if (shadow) shadowPrograms.set(item.material, shadow);
           }
+          capture?.trackBindings(item.material, bindings);
           if (decisions) capture?.bind(mesh, item.material, decisions);
           if (instances) item.material.userData.instanceCoverage = true;
           return item.material;
@@ -615,7 +914,7 @@ function installVertexAlpha(material: MeshDepthMaterial | MeshDistanceMaterial) 
   };
 }
 
-function installCoverage(material: Material) {
+export function installCoverage(material: Material) {
   const compile = material.onBeforeCompile;
   const key = material.customProgramCacheKey();
   material.customProgramCacheKey = () => key + "/instanceCoverage";

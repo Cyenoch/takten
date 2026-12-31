@@ -40,7 +40,9 @@ bool tkDetailVisible(vec2 pixel, float coverage) {
 `;
 
 /** Work in the original local basis so Three's camera, depth and shadow chunks see the same tip. */
-export function installLandscapeGL(material: Material, { foliage, detail }: LandscapeInputs) {
+export function installLandscapeGL(material: Material, inputs: LandscapeInputs, shadow = false) {
+  const { foliage } = inputs;
+  const detail = shadow ? (inputs.caster ?? inputs.detail) : inputs.detail;
   const compile = material.onBeforeCompile;
   const key =
     material.customProgramCacheKey() + "/landscape/" + (foliage?.heights ?? "-") + "/" + !!detail;

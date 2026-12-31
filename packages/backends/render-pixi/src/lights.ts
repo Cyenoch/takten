@@ -20,6 +20,7 @@ import {
   Container,
   Matrix,
   Rectangle,
+  Sprite,
   State,
   Texture,
   UniformGroup,
@@ -93,6 +94,7 @@ export class LightRenderer {
     LIGHT_BLEND,
   );
   private readonly matrix = new Matrix();
+  private readonly projection = new Matrix();
   private readonly receiverBounds = new Rectangle();
   private readonly viewport = new Rectangle();
   private readonly clearRgba: [number, number, number, number] = [0, 0, 0, 1];
@@ -104,7 +106,7 @@ export class LightRenderer {
     layers: Layers,
     private readonly textureOf: (handle: number) => Texture | undefined,
     private readonly targets: TargetPool,
-    private readonly halfFloat: boolean,
+    private readonly halfFloat: () => boolean,
     private readonly drawList: DrawList,
   ) {
     const presentation = !app.components.has(PointLight2D.name);
@@ -114,7 +116,31 @@ export class LightRenderer {
       "low",
       (entity) => drawList.isEntityVisible(entity, presentation),
     );
-    this.normals = new NormalPass(app, textureOf, drawList);
+    this.normals = new NormalPass(app, textureOf, drawList, this.intersects);
+  }
+
+  /** Test the actual footprint after parallax and snapping, inside the conservative draw margin. */
+  private readonly intersects = (node: Container): boolean => {
+    const { matrix, receiverBounds, viewport } = this;
+    if (node instanceof Sprite) {
+      const { minX, minY, maxX, maxY } = node.visualBounds;
+      receiverBounds.set(minX, minY, maxX - minX, maxY - minY);
+    } else {
+      const box = boundsOf(node);
+      if (!box) return false;
+      receiverBounds.set(box.x, box.y, box.width, box.height);
+    }
+    matrix.copyFrom(this.projection).append(node.localTransform);
+    return viewport.intersects(receiverBounds, matrix);
+  };
+
+  private hasReceiver(layer: number): boolean {
+    const drawn = this.drawList.drawnIn(layer);
+    for (const i of drawn.indices()) {
+      const node = drawn.nodes[i]!;
+      if (node.visible && node.renderable && node.alpha > 0 && this.intersects(node)) return true;
+    }
+    return false;
   }
 
   update(alpha: number, tier: QualityTier): void {
@@ -132,22 +158,11 @@ export class LightRenderer {
     // The draw list is shared by all cameras. A layer may only have receivers in a different view.
     const { a, b, c, d, tx, ty } = view.matrix;
     const { x, y, width, height } = view.viewport;
-    const { matrix, receiverBounds, viewport } = this;
-    viewport.set(x, y, width, height);
-    const receivesLight = (node: Container) => {
-      if (!node.visible || !node.renderable || node.alpha <= 0) return false;
-      const box = boundsOf(node);
-      if (!box) return false;
-      matrix.set(a, b, c, d, tx, ty).append(node.localTransform);
-      receiverBounds.set(box.x, box.y, box.width, box.height);
-      return viewport.intersects(receiverBounds, matrix);
-    };
+    this.viewport.set(x, y, width, height);
+    this.projection.set(a, b, c, d, tx, ty);
     let receivers = 0;
     for (const layer of shownLayers) {
-      if (
-        layer < 32 &&
-        ((litBackground && layer === shownLayers[0]) || this.drawList.draws(layer, receivesLight))
-      )
+      if (layer < 32 && ((litBackground && layer === shownLayers[0]) || this.hasReceiver(layer)))
         receivers |= 1 << layer;
     }
     const groups = this.lighting.forView(view, receivers);
@@ -169,7 +184,7 @@ export class LightRenderer {
     out.width = Math.max(1, Math.ceil(view.width * scale));
     out.height = Math.max(1, Math.ceil(view.height * scale));
     out.useNormals = useNormals;
-    out.lightFormat = qualityRenderProfile(tier, this.halfFloat).lightFormat;
+    out.lightFormat = qualityRenderProfile(tier, this.halfFloat()).lightFormat;
   }
 
   drawNormals(
@@ -222,7 +237,7 @@ export class LightRenderer {
     picture: Texture,
     tier: QualityTier,
   ): void {
-    this.composite.uniforms.uDither = qualityRenderProfile(tier, this.halfFloat).dither
+    this.composite.uniforms.uDither = qualityRenderProfile(tier, this.halfFloat()).dither
       ? 1 / 255
       : 0;
     this.composite.uniforms.uLimit = group.limit;
@@ -300,7 +315,7 @@ export class LightRenderer {
   }
 
   private buffer(width: number, height: number, tier: QualityTier): Texture {
-    const format = qualityRenderProfile(tier, this.halfFloat).lightFormat;
+    const format = qualityRenderProfile(tier, this.halfFloat()).lightFormat;
     return this.targets.get("light", { width, height, format });
   }
 

@@ -1,30 +1,39 @@
-import type { PhysicalResourceLedger, SpatialLightingCapture } from "@takten/render";
+import type {
+  PhysicalResourceLedger,
+  SpatialLightingCapture,
+  SpatialShadowTileDiagnostic,
+} from "@takten/render";
 import {
   Box3,
-  DepthTexture,
+  DirectionalLight,
   Matrix4,
   PointLight,
-  RedFormat,
-  RenderTarget,
-  SpotLight,
   Vector3,
-  WebGLRenderTarget,
-  WebGLRenderer,
   WebGPUCoordinateSystem,
   type Camera,
+  type OrthographicCamera,
   type PerspectiveCamera,
-  type Scene,
+  type WebGLRenderer,
 } from "three";
 import type { Renderer } from "three/webgpu";
-import type { DiagnosticSession } from "../diagnostics";
 import type { Drawable } from "./instances";
 import { CasterInputs, type Caster } from "./casterInputs";
 import { casterFootprint } from "./casterFootprint";
 import { casterFrustum, type CasterFrustum } from "./casters";
-import { ShadowPass } from "./casterPass";
+import { ShadowPass, type ShadowBlit } from "./casterPass";
 import { prepareSpatialCamera } from "./depth";
+import { CascadedShadow } from "./cascades";
+import {
+  shadowExtent,
+  shadowSample,
+  ShadowLayout,
+  type ShadowLight,
+  type ShadowProjection,
+  type ShadowTile,
+} from "./shadowAtlas";
+import { ShadowDepth } from "./shadowDepth";
 
-type Local = PointLight | SpotLight;
+type Camera3D = OrthographicCamera | PerspectiveCamera;
 type Device = WebGLRenderer | Renderer;
 type Dirty = "static" | "dynamic" | "reuse";
 
@@ -33,8 +42,8 @@ class CasterOwners {
   private readonly worlds = new Map<object, Set<number>>();
   private readonly other = new Set<object>();
 
-  add(casters: readonly Caster[]) {
-    for (const { root } of casters) {
+  add(casters: readonly Caster[], bounds: CasterFrustum) {
+    for (const { root, mesh, rows } of casters) {
       const { world, entity, entities } = root.userData;
       if (!world || (entity === undefined && !entities)) {
         this.other.add(root);
@@ -42,7 +51,10 @@ class CasterOwners {
       }
       let ids = this.worlds.get(world);
       if (!ids) this.worlds.set(world, (ids = new Set()));
-      if (entities) for (const id of entities) ids.add(id);
+      if (rows) {
+        for (let i = 0; i < rows.length; i++)
+          if (!mesh.frustumCulled || bounds.intersectsSphere(rows[i]!.bounds)) ids.add(entities[i]);
+      } else if (entities) for (const id of entities) ids.add(id);
       else ids.add(entity);
     }
   }
@@ -58,332 +70,292 @@ class Members {
   readonly casters: Caster[] = [];
   private readonly revisions: number[] = [];
   private changed = false;
+  private cursor = 0;
 
-  add(caster: Caster) {
-    const index = this.casters.length;
-    if (this.revisions[index] !== caster.revision) {
-      this.revisions[index] = caster.revision;
+  private write(value: number) {
+    const index = this.cursor++;
+    if (this.revisions[index] !== value) {
+      this.revisions[index] = value;
       this.changed = true;
+    }
+  }
+
+  add(caster: Caster, bounds: CasterFrustum) {
+    const { rows, mesh } = caster;
+    if (rows) {
+      const before = this.cursor;
+      for (const row of rows)
+        if (!mesh.frustumCulled || bounds.intersectsSphere(row.bounds)) this.write(row.revision);
+      if (this.cursor === before) return;
+    } else {
+      if (mesh.frustumCulled && !mesh.intersectsFrustum(bounds)) return;
+      this.write(caster.revision);
     }
     this.casters.push(caster);
   }
 
   finish() {
-    const changed = this.changed || this.revisions.length !== this.casters.length;
-    this.revisions.length = this.casters.length;
+    const changed = this.changed || this.revisions.length !== this.cursor;
+    this.revisions.length = this.cursor;
+    this.cursor = 0;
     this.changed = false;
     return changed;
   }
 }
 
-/** Keep the last combined result in Three's map. Only mixed faces need a second depth image. */
+/** Keep exact input revisions, not references to retired model or texture owners. */
 export class ShadowFace {
   readonly fixed = new Members();
   readonly moving = new Members();
-  private base?: RenderTarget;
+  private readonly projection = new Matrix4();
   private footprint?: Box3;
-  private allocation?: number;
+  private tile?: ShadowTile;
+  /** Mixed depth without room for a saved tile needs a fresh static render on movement. */
+  private base?: { depth: ShadowDepth; tile: ShadowTile } | "uncached";
 
-  constructor(private readonly ledger?: PhysicalResourceLedger) {}
+  release(layout: ShadowLayout) {
+    if (this.base && this.base !== "uncached") layout.release(this.base.tile);
+    this.base = undefined;
+  }
 
   select(members: readonly Caster[], bounds: CasterFrustum): Dirty {
     this.fixed.casters.length = this.moving.casters.length = 0;
     for (const caster of members) {
-      const { mesh } = caster;
-      if (mesh.frustumCulled && !mesh.intersectsFrustum(bounds)) continue;
-      (caster.stationary ? this.fixed : this.moving).add(caster);
+      (caster.stationary ? this.fixed : this.moving).add(caster, bounds);
     }
     const fixed = this.fixed.finish();
     const moving = this.moving.finish();
     return fixed ? "static" : moving ? "dynamic" : "reuse";
   }
 
-  get bytes() {
-    return this.base ? this.base.width * this.base.height * (4 + this.base.textures.length) : 0;
-  }
-
   render(
     pass: ShadowPass,
-    camera: PerspectiveCamera,
-    target: RenderTarget,
-    index: number,
-    action: "uncached" | "static" | "dynamic",
+    atlas: ViewAtlas,
+    tile: ShadowTile,
+    camera: Camera3D,
+    dirty: Dirty,
+    cache: boolean,
   ) {
-    const { renderer } = pass;
-    const { width: size } = target;
     const fixed = this.fixed.casters;
     const moving = this.moving.casters;
-    if (action === "uncached" || !fixed.length) {
-      if (this.base) this.release();
-      pass.draw(camera, target, index, true, fixed, moving);
-      return 0;
+    const reason = this.reason(tile, dirty, cache);
+    if (!reason) return { reason, copied: 0, redraw: false };
+    if (reason === "target") this.release(atlas.slots);
+    const previous = this.base === "uncached" ? undefined : this.base;
+    const mixed = cache && fixed.length > 0 && moving.length > 0;
+    const base = mixed ? (previous ?? atlas.base(tile)) : undefined;
+    const active = atlas.active;
+    let copied: number;
+    const redraw = reason !== "dynamic casters" || this.base === "uncached" || !(previous || base);
+    if (redraw) {
+      // r188 clears an attachment on its first render even after a native depth
+      // copy. Seed the active tile by drawing it, then save the pristine depth.
+      pass.draw(camera, active, tile, true, fixed, base ? undefined : moving);
+      copied = base ? pass.copy(active, tile, base.depth, base.tile) : 0;
+    } else if (previous) {
+      copied = pass.copy(previous.depth, previous.tile, active, tile, this.footprint);
+    } else {
+      // The first moving caster enters a tile that still holds only static depth.
+      copied = pass.copy(active, tile, base!.depth, base!.tile);
     }
-
-    let copied = 0;
-    if (action === "static") pass.draw(camera, target, index, true, fixed);
-    else if (this.base) copied = copyDepth(renderer, this.base, 0, target, index, this.footprint);
-
-    if (!moving.length) {
-      if (this.base) this.release();
-      return copied;
+    if (base) {
+      casterFootprint((this.footprint ??= new Box3()), moving, camera, shadowExtent(tile));
+      pass.draw(camera, active, tile, false, moving);
     }
-
-    // On first entry the combined map still holds pristine stationary depth.
-    if (action === "static" || !this.base) {
-      if (this.base && this.base.width !== size) this.release();
-      if (!this.base) {
-        const depthTexture = new DepthTexture(size, size, target.depthTexture!.type);
-        this.base =
-          renderer instanceof WebGLRenderer
-            ? new WebGLRenderTarget(size, size, { format: RedFormat, depthTexture })
-            : new RenderTarget(size, size, { count: 0, depthTexture });
-        this.track();
-      }
-      copied = copyDepth(renderer, target, index, this.base, 0);
-    }
-    if (renderer instanceof WebGLRenderer)
-      casterFootprint((this.footprint ??= new Box3()), moving, camera, size);
-    pass.draw(camera, target, index, false, moving);
-    return copied;
+    this.projection.copy(viewProjection);
+    this.tile = cache ? tile : undefined;
+    if (previous && !base) this.release(atlas.slots);
+    this.base = mixed ? (base ?? "uncached") : undefined;
+    return { reason, copied, redraw };
   }
 
-  track() {
-    const { ledger } = this;
-    if (this.base && ledger?.tracking && !ledger.isLive(this.allocation))
-      this.allocation = ledger.create({
-        resourceClass: "target",
-        owner: "spatial.shadow.static",
-        pass: "world3D",
-        bytes: this.bytes,
-      });
-  }
-
-  release() {
-    if (this.allocation !== undefined) this.ledger?.release(this.allocation);
-    this.allocation = undefined;
-    this.base?.dispose();
-    this.base = undefined;
-    this.footprint = undefined;
-  }
-}
-
-const copyRegion = new Box3(new Vector3(), new Vector3());
-const copyOrigin = new Vector3();
-
-/** A depth copy must cover a whole WebGPU subresource. WebGL's texture copy only supports 2D targets. */
-export function copyDepth(
-  renderer: Device,
-  from: RenderTarget,
-  layer: number,
-  to: RenderTarget,
-  targetLayer: number,
-  pixels?: Box3,
-) {
-  const { width, height } = from;
-  if (renderer instanceof WebGLRenderer) {
-    if (pixels?.isEmpty()) return 0;
-    const x = pixels?.min.x ?? 0;
-    const y = pixels?.min.y ?? 0;
-    const right = pixels?.max.x ?? width;
-    const top = pixels?.max.y ?? height;
-    const gl = renderer.getContext() as WebGL2RenderingContext;
-    const { state } = renderer;
-    renderer.setRenderTarget(from as WebGLRenderTarget, layer);
-    const source = state.getBoundFramebuffer(gl.DRAW_FRAMEBUFFER);
-    renderer.setRenderTarget(to as WebGLRenderTarget, targetLayer);
-    const read = state.getBoundFramebuffer(gl.READ_FRAMEBUFFER);
-    state.bindFramebuffer(gl.READ_FRAMEBUFFER, source);
-    try {
-      gl.blitFramebuffer(x, y, right, top, x, y, right, top, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
-    } finally {
-      state.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
-    }
-    return (right - x) * (top - y) * 4;
-  } else {
-    copyRegion.min.z = layer;
-    copyRegion.max.set(width, height, layer + 1);
-    copyOrigin.z = targetLayer;
-    renderer.copyTextureToTexture(from.depthTexture!, to.depthTexture!, copyRegion, copyOrigin);
-    return width * height * 4;
+  private reason(tile: ShadowTile, dirty: Dirty, cache: boolean) {
+    if (!cache) return "disabled";
+    const previous = this.tile;
+    if (!previous) return "cold";
+    if (
+      previous.x !== tile.x ||
+      previous.y !== tile.y ||
+      previous.size !== tile.size ||
+      previous.guard !== tile.guard
+    )
+      return "target";
+    if (!this.projection.equals(viewProjection)) return "projection";
+    if (dirty !== "reuse") return dirty + " casters";
+    return undefined;
   }
 }
 
 const viewProjection = new Matrix4();
 const look = new Vector3();
 
-// Match the cube convention of WebGLShadowMap and PointShadowNode, including the two pole faces.
-function project(light: Local, index: number) {
-  const { camera, matrix } = light.shadow;
+// All backends use +X, -X, +Y, -Y, +Z, -Z, with the same up vector at each pole.
+function project(light: ShadowLight, index: number, camera: Camera3D) {
   if (light instanceof PointLight) {
-    const gpu = camera.coordinateSystem === WebGPUCoordinateSystem;
-    const up = gpu ? 1 : -1;
     const axis = index >> 1;
     const sign = index % 2 === 0 ? 1 : -1;
     camera.position.setFromMatrixPosition(light.matrixWorld);
-    camera.up.set(0, axis === 1 ? 0 : up, axis === 1 ? -sign * up : 0);
-    look.set(0, 0, 0).setComponent(axis, gpu && axis === 0 ? -sign : sign);
+    camera.up.set(0, axis === 1 ? 0 : 1, axis === 1 ? -sign : 0);
+    look.set(0, 0, 0).setComponent(axis, sign);
     camera.lookAt(look.add(camera.position));
     camera.updateMatrixWorld();
-    matrix.makeTranslation(-camera.position.x, -camera.position.y, -camera.position.z);
-  } else {
-    light.shadow.updateMatrices(light);
+    light.shadow.matrix.makeTranslation(-camera.position.x, -camera.position.y, -camera.position.z);
   }
-  return casterFrustum(light).setFromProjectionMatrix(
-    viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+  viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  const bounds =
+    light.shadow instanceof CascadedShadow ? light.shadow.getFrustum(index) : casterFrustum(light);
+  return bounds.setFromProjectionMatrix(
+    viewProjection,
     camera.coordinateSystem,
     camera.reversedDepth,
   );
 }
 
-export interface LocalProjection {
-  readonly light: Local;
-  readonly domain: number;
-  readonly entity: number;
-}
-
-class ShadowMap {
-  readonly faces: ShadowFace[];
-  private readonly projection = new Matrix4();
-  private target?: RenderTarget;
-  private resident?: RenderTarget;
-  private allocation?: number;
-  private size = 0;
+class ViewAtlas {
+  readonly active: ShadowDepth;
+  staticDepth?: ShadowDepth;
+  readonly slots = new ShadowLayout();
+  private readonly lights = new Map<ShadowLight, ShadowFace[]>();
+  private readonly gpu: boolean;
 
   constructor(
-    readonly source: LocalProjection,
+    readonly camera: Camera,
+    layout: ShadowLayout,
+    mobile: boolean,
     private readonly ledger?: PhysicalResourceLedger,
   ) {
-    this.faces = Array.from(
-      { length: source.light instanceof PointLight ? 6 : 1 },
-      () => new ShadowFace(ledger),
+    this.gpu = camera.coordinateSystem === WebGPUCoordinateSystem;
+    this.slots.reset(mobile ? Math.min(2048, layout.side) : layout.side, layout.guard);
+    this.active = new ShadowDepth(
+      layout.side,
+      this.gpu,
+      camera.reversedDepth,
+      "spatial.shadow.atlas",
+      ledger,
     );
   }
 
-  private readonly releaseTarget = () => {
-    this.resident?.removeEventListener("dispose", this.releaseTarget);
-    this.resident = undefined;
-    if (this.allocation !== undefined) this.ledger?.release(this.allocation);
-    this.allocation = undefined;
-    this.target = undefined;
-  };
-
-  track() {
-    const target = this.source.light.shadow.map;
-    if (!target) return 0;
-    if (this.resident !== target) {
-      this.releaseTarget();
-      this.resident = target;
-      target.addEventListener("dispose", this.releaseTarget);
-    }
-    const bytes =
-      this.faces.length * target.width * target.height * (4 + target.textures.length * 4);
-    if (this.ledger?.tracking && !this.ledger.isLive(this.allocation))
-      this.allocation = this.ledger.create({
-        resourceClass: "target",
-        owner: "spatial.shadow.local",
-        pass: "world3D",
-        bytes,
-      });
-    return bytes;
+  base(tile: ShadowTile) {
+    // A static-only cascade can occupy an entire quadrant of the active atlas.
+    // Pack mixed projections independently so local lights can use the compact mobile cache.
+    const saved = this.slots.claim(tile.size);
+    if (!saved) return;
+    this.staticDepth ??= new ShadowDepth(
+      this.slots.side,
+      this.gpu,
+      this.camera.reversedDepth,
+      "spatial.shadow.static",
+      this.ledger,
+    );
+    return { depth: this.staticDepth, tile: saved };
   }
 
-  dispose() {
-    this.releaseTarget();
-    for (const face of this.faces) face.release();
+  begin(sources: readonly ShadowProjection[]) {
+    for (const [light, faces] of this.lights) {
+      const source = sources.find((value) => value.light === light);
+      if (source?.tiles.length === faces.length) continue;
+      for (const face of faces) face.release(this.slots);
+      if (!source) this.detach(light);
+      this.lights.delete(light);
+    }
+    for (const { light, tiles } of sources) {
+      if (this.lights.get(light)?.length !== tiles.length)
+        this.lights.set(
+          light,
+          tiles.map(() => new ShadowFace()),
+        );
+      shadowSample(light).atlas = this.active;
+    }
   }
 
   render(
-    renderer: Device,
+    source: ShadowProjection,
     pass: ShadowPass,
     inputs: CasterInputs,
-    view: Camera,
     cache: boolean,
     diagnostic?: SpatialLightingCapture,
-    scene?: Scene,
   ) {
-    const { light, domain, entity } = this.source;
+    const { light, domain, entity, tiles } = source;
     const { shadow } = light;
     const { camera } = shadow;
-    const size = shadow.mapSize.x;
-    const target = shadow.map!;
-    target.setSize(size, size);
+    const view = this.camera;
     if (
       camera.coordinateSystem !== view.coordinateSystem ||
       camera.reversedDepth !== view.reversedDepth
     )
       prepareSpatialCamera(camera, view);
     light.updateMatrixWorld();
-    const bounds = project(light, 0);
-    const reason = !cache
-      ? "disabled"
-      : !this.target
-        ? "cold"
-        : this.target !== target || this.size !== size
-          ? "target"
-          : !this.projection.equals(viewProjection)
-            ? "projection"
-            : undefined;
-    // A failed or partial render must force a fresh projection on the next visit.
-    this.target = undefined;
-    this.projection.copy(viewProjection);
-    this.size = size;
+    if (!(light instanceof PointLight)) shadow.updateMatrices(light);
+    const sample = shadowSample(light);
+    const faces = this.lights.get(light)!;
     let staticRedrawn = false;
     let dynamicRedrawn = false;
     const stationary = diagnostic && new CasterOwners();
     const movingOwners = diagnostic && new CasterOwners();
+    const updates: SpatialShadowTileDiagnostic[] | undefined = diagnostic && [];
     let copies = 0;
     let copiedBytes = 0;
-    let change: Dirty = "reuse";
-    let bytes = this.track();
-    pass.begin(renderer, scene, !!diagnostic, view);
-    try {
-      for (let i = 0; i < this.faces.length; i++) {
-        const face = this.faces[i]!;
-        if (i) project(light, i);
-        const dirty = face.select(inputs.members, bounds);
-        const fixed = face.fixed.casters.length;
-        const moving = face.moving.casters.length;
-        stationary?.add(face.fixed.casters);
-        movingOwners?.add(face.moving.casters);
-        const action = !cache ? "uncached" : reason ? "static" : dirty;
-        if (action !== "reuse") {
-          if (dirty === "static" || change === "reuse") change = dirty;
-          if (action === "static" && fixed) staticRedrawn = true;
-          if (moving) dynamicRedrawn = true;
-          const copied = face.render(pass, camera, target, i, action);
-          copiedBytes += copied;
-          if (copied) copies++;
-        }
-        bytes += face.bytes;
-        // Retain revisions across views, never retired model hierarchies or texture owners.
-        face.fixed.casters.length = face.moving.casters.length = 0;
+    let reason: string | undefined;
+    for (const [index, tile] of tiles.entries()) {
+      const face = faces[index]!;
+      const lens = shadow instanceof CascadedShadow ? shadow.getCamera(index) : camera;
+      const bounds = project(light, index, lens);
+      if (!(light instanceof PointLight) || !index) {
+        const depth = sample.depth[index]!;
+        depth.set(
+          lens.near,
+          lens.far,
+          sample.radius * lens.projectionMatrix.elements[0] * 0.5,
+          depth.w,
+        );
       }
-    } finally {
-      pass.end();
+      const dirty = face.select(inputs.members, bounds);
+      const fixed = face.fixed.casters;
+      const moving = face.moving.casters;
+      stationary?.add(fixed, bounds);
+      movingOwners?.add(moving, bounds);
+      // Directional dynamic-only batches retain their per-frame submission contract.
+      const changed =
+        light instanceof DirectionalLight && !fixed.length && moving.length && dirty === "reuse"
+          ? "dynamic"
+          : dirty;
+      const before = pass.draws;
+      const work = face.render(pass, this, tile, lens, changed, cache);
+      if (work.reason) {
+        if (!reason || work.redraw) reason = work.reason;
+        if (work.redraw && fixed.length) staticRedrawn = true;
+        if (moving.length) dynamicRedrawn = true;
+        copiedBytes += work.copied;
+        if (work.copied) copies++;
+      }
+      updates?.push({
+        x: tile.x,
+        y: tile.y,
+        size: tile.size,
+        guard: tile.guard,
+        reason: work.reason,
+        draws: pass.draws - before,
+        copiedBytes: work.copied,
+      });
+      fixed.length = moving.length = 0;
     }
-    if (cache) this.target = target;
     if (!diagnostic) return;
     const fixedCount = stationary!.size;
     const movingCount = movingOwners!.size;
     diagnostic.shadow({
       domain,
       entity,
-      size,
-      faces: this.faces.length,
+      size: tiles[0]!.size,
+      faces: tiles.length,
+      tiles: updates,
       near: camera.near,
       far: camera.far,
       static: !fixedCount ? "empty" : !cache ? "uncached" : staticRedrawn ? "redrawn" : "reused",
       dynamic: !movingCount ? "empty" : !cache ? "uncached" : dynamicRedrawn ? "redrawn" : "reused",
-      reason:
-        reason ??
-        (change === "static"
-          ? "static casters"
-          : change === "dynamic"
-            ? "dynamic casters"
-            : undefined),
+      reason,
       draws: pass.draws,
       composites: copies,
-      bytes,
+      bytes: tiles.length * tiles[0]!.size ** 2 * 4,
       staticCasters: fixedCount,
       dynamicCasters: movingCount,
     });
@@ -391,35 +363,65 @@ class ShadowMap {
     cost.shadowDraws = (cost.shadowDraws ?? 0) + pass.draws;
     cost.shadowTriangles = (cost.shadowTriangles ?? 0) + pass.triangles;
     cost.compositeBytes = (cost.compositeBytes ?? 0) + copiedBytes;
-    cost.shadowBytes = (cost.shadowBytes ?? 0) + bytes;
+  }
+
+  end() {
+    if (this.slots.used) return;
+    this.staticDepth?.dispose();
+    this.staticDepth = undefined;
+  }
+
+  private detach(light: ShadowLight) {
+    const sample = shadowSample(light);
+    if (sample.atlas !== this.active) return;
+    sample.atlas = undefined;
+    // r188's LightsNode keys receiver bindings by the shadow node version.
+    // Invalidate the retired depth view while retaining prepared materials.
+    if (light.shadow.shadowNode) light.shadow.shadowNode.needsUpdate = true;
+  }
+
+  dispose() {
+    this.active.dispose();
+    this.staticDepth?.dispose();
+    for (const light of this.lights.keys()) this.detach(light);
+    this.lights.clear();
   }
 }
 
-/** One native final map per admitted light. Views can share only identical submitted coverage. */
+/** Each camera owns a separate atlas so split views never invalidate one another. */
 export class ShadowCache {
-  session?: DiagnosticSession;
-  private readonly maps = new Map<Local, ShadowMap>();
+  private readonly views = new Map<Camera, ViewAtlas>();
   private readonly inputs = new CasterInputs();
   private readonly pass = new ShadowPass();
-  private readonly used = new Set<Local>();
-  private readonly active: ShadowMap[] = [];
+  private readonly used = new Set<Camera>();
+  private sources: readonly ShadowProjection[] = [];
   private cache = true;
-  private view?: Camera;
+  private view?: ViewAtlas;
   private diagnostic?: SpatialLightingCapture;
+  pcss = false;
 
-  constructor(private readonly ledger?: PhysicalResourceLedger) {}
+  constructor(
+    private readonly ledger?: PhysicalResourceLedger,
+    private readonly mobile = false,
+  ) {}
+
+  get active() {
+    return this.view!.active;
+  }
 
   begin() {
     this.used.clear();
     this.view = undefined;
-    this.active.length = this.inputs.members.length = 0;
+    this.sources = [];
+    this.inputs.members.length = 0;
     this.diagnostic = undefined;
   }
 
   select(
-    sources: readonly LocalProjection[],
+    sources: readonly ShadowProjection[],
+    layout: ShadowLayout,
     draws: readonly Drawable[],
-    view: Camera,
+    camera: Camera,
     width: number,
     height: number,
     cache: boolean,
@@ -427,54 +429,74 @@ export class ShadowCache {
   ) {
     this.cache = cache;
     this.pass.size.set(width, height);
-    this.view = view;
+    this.used.add(camera);
     this.diagnostic = diagnostic;
-    this.active.length = 0;
-    for (const source of sources) {
-      const { light } = source;
-      this.used.add(light);
-      let map = this.maps.get(light);
-      if (!map) this.maps.set(light, (map = new ShadowMap(source, this.ledger)));
-      this.active.push(map);
+    this.sources = sources;
+    let atlas = this.views.get(camera);
+    if (!atlas || atlas.active.side !== layout.side || atlas.slots.guard !== layout.guard) {
+      atlas?.dispose();
+      atlas = new ViewAtlas(camera, layout, this.mobile, this.ledger);
+      this.views.set(camera, atlas);
     }
-    this.inputs.collect(draws, view, width, height);
+    this.view = atlas;
+    atlas.begin(sources);
+    if (diagnostic)
+      diagnostic.report.atlas = {
+        size: layout.side,
+        usedTexels: layout.used,
+        guard: layout.guard,
+        samplers: this.pcss && camera.coordinateSystem !== WebGPUCoordinateSystem ? 2 : 1,
+      };
+    this.inputs.collect(draws, camera, width, height);
   }
 
-  renderGL(renderer: WebGLRenderer) {
-    for (const map of this.active) {
-      const { light } = map.source;
-      this.pass.prepareGL(renderer, light);
-      map.render(renderer, this.pass, this.inputs, this.view!, this.cache, this.diagnostic);
+  render(renderer: Device, blit?: ShadowBlit) {
+    const view = this.view!;
+    this.pass.begin(renderer, !!this.diagnostic, view.camera, blit);
+    try {
+      try {
+        for (const source of this.sources) {
+          this.pass.use(source.light);
+          view.render(source, this.pass, this.inputs, this.cache, this.diagnostic);
+        }
+      } finally {
+        this.pass.end();
+      }
+      view.end();
+      if (this.diagnostic)
+        this.diagnostic.cost.shadowBytes = view.active.bytes + (view.staticDepth?.bytes ?? 0);
+    } catch (error) {
+      // No revision may survive a partially submitted atlas.
+      this.views.delete(view.camera);
+      view.dispose();
+      throw error;
     }
   }
 
-  renderGPU(renderer: Renderer, scene: Scene, light: Local) {
-    const start = this.session?.timestampSlot();
-    this.maps
-      .get(light)!
-      .render(renderer, this.pass, this.inputs, this.view!, this.cache, this.diagnostic, scene);
-    if (start !== undefined && this.diagnostic)
-      this.session!.recordShadow(start, this.diagnostic.cost);
-  }
-
-  get bytes() {
+  get activeBytes() {
     let bytes = 0;
-    for (const map of this.maps.values()) for (const face of map.faces) bytes += face.bytes;
+    for (const view of this.views.values()) bytes += view.active.bytes;
+    return bytes;
+  }
+
+  get cachedBytes() {
+    let bytes = 0;
+    for (const view of this.views.values()) bytes += view.staticDepth?.bytes ?? 0;
     return bytes;
   }
 
   backfillResources() {
-    for (const map of this.maps.values()) {
-      map.track();
-      for (const face of map.faces) face.track();
+    for (const view of this.views.values()) {
+      view.active.track();
+      view.staticDepth?.track();
     }
   }
 
   end() {
-    for (const [light, map] of this.maps) {
-      if (this.used.has(light)) continue;
-      map.dispose();
-      this.maps.delete(light);
+    for (const [camera, view] of this.views) {
+      if (this.used.has(camera)) continue;
+      view.dispose();
+      this.views.delete(camera);
     }
   }
 

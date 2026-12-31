@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { assetsPlugin } from "@takten/assets";
+import { Camera2D, cameraPlugin } from "@takten/camera";
 import { buildApp, createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { AmbientLight2D, light2dPlugin, PointLight2D, SpriteNormal } from "@takten/light2d";
@@ -11,6 +12,7 @@ import {
   Crt,
   DEFAULT_LAYERS,
   headlessRender,
+  Pixelate,
   planPost,
   Render,
   Tonemap,
@@ -46,14 +48,17 @@ import {
 
 import { PixiRender } from "./backend";
 import { Compositor } from "./compositor";
+import { createMockDiagnosticWebGPU } from "./diagnosticHarness";
 import { DrawList } from "./drawList";
-import { NormalPass } from "./normals";
+import { createSpriteSync } from "./sprites";
 import { graphAttachmentBytes, TargetPool } from "./pool";
 import { PostRenderer } from "./post";
+import { loadWebGPU } from "./programs";
 import { BLOOM_PREFILTER, stageFragment } from "./postShaders";
 import { BLOOM_PREFILTER_WGSL } from "@takten/render/optics";
 import { stageWgsl } from "./postShaders.wgsl";
-import { spatialDevice } from "./three/device";
+import { spatialDevice, type ViewColor } from "./three/device";
+import { planeGL } from "./three/waterGL";
 import {
   createMockOpenWebGPU,
   createMockWebGPUPlatform,
@@ -74,6 +79,65 @@ function measureTexturesBytes(textures: Iterable<RenderTexture>): number {
 }
 
 describe("TargetPool physical lifetime aliasing & CanvasGroup safety", () => {
+  test.each(["canvas", "viewport"] as const)(
+    "a continuous %s resize retires superseded post targets before late diagnostics",
+    async (source) => {
+      await loadWebGPU();
+      await withHeadlessDomAdapter(async () => {
+        const mock = createMockDiagnosticWebGPU({ viewport: { width: 1920, height: 1080 } });
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const app = yield* buildApp(
+                createApp({ maxEntities: 16 })
+                  .use(transformPlugin)
+                  .use(assetsPlugin)
+                  .use(spritePlugin)
+                  .use(cameraPlugin)
+                  .use(
+                    makePixiRenderPlugin({
+                      platform: mock.platform,
+                      withFrame: true,
+                      open: async () => mock.opened,
+                    }),
+                  ),
+              );
+              const render = app.get(Render);
+              const camera = app.world.spawn();
+              addTransform(app.world, camera, { x: 0, y: 0 });
+              app.world.add(camera, Camera2D);
+              app.world.add(camera, Pixelate, { size: 4 });
+              app.world.flush();
+              app.step();
+              render.setQuality("high");
+              const resize = (width: number, ratio: number) => {
+                if (source === "canvas") render.resize(width, 1080, ratio);
+                else {
+                  render.resize(1920, 1080, ratio);
+                  app.world.setField(camera, Camera2D, "viewportWidth", width / 1920);
+                  app.step();
+                }
+              };
+              for (let width = 1920; width > 1861; width--) {
+                resize(width, 2);
+                app.frame(0);
+              }
+              for (const dpr of [2, 1, 1]) {
+                resize(1861, dpr);
+                render.requestFrameDiagnostic();
+                app.frame(0);
+                const { views, targets } = render.consumeFrameDiagnostic()!.resources!;
+                expect(views[0]!.physicalWidth).toBe(1861 * dpr);
+                expect(targets.live).toBe(1);
+                expect(targets.estimatedBytes).toBe(1861 * 1080 * dpr * dpr * 8);
+              }
+            }),
+          ),
+        );
+      });
+    },
+  );
+
   test("aliases non-overlapping graph textures to reduce peak targetBytes by >= 25% with lighting + post + pixelGrid", () => {
     withHeadlessDomAdapter(() => {
       // Simulate lighting (2 groups + normals) + pixelGrid + multi-stage post + bloom at 640x360 Tier 2
@@ -286,9 +350,17 @@ describe("TargetPool physical lifetime aliasing & CanvasGroup safety", () => {
       expect(graphTextures2[1]).toBe(picTex);
       expect(pool.borrowedCount).toBe(2);
 
+      pool.endFrame();
+      pool.resized();
+      pool.endFrame();
+      expect(picTex.destroyed).toBe(true);
+      expect(cgInner.destroyed).toBe(false);
+      expect(cgOuter.destroyed).toBe(false);
       pool.release(cgInner);
       pool.release(cgOuter);
       expect(pool.borrowedCount).toBe(0);
+      pool.endFrame();
+      expect(pool.pooledTransientCount).toBe(0);
       pool.dispose();
     });
   });
@@ -346,7 +418,7 @@ describe("Compositor RenderGraph, dead pass culling & steady-state zero recompil
       world.add(lamp, PointLight2D, { range: 120, color: 0xffaa44 });
     }
 
-    return { app, world, compositor, features, renderCalls, fakeRenderer };
+    return { app, world, compositor, features, renderCalls, fakeRenderer, drawList, containers };
   }
 
   test("culls dead feature passes, executes active hooks in order, and makes zero extra FBO switches when features are inactive", () => {
@@ -476,12 +548,23 @@ describe("Compositor RenderGraph, dead pass culling & steady-state zero recompil
 
   test("MF-5: NormalPass skips normalTarget completely when SpriteNormal entities exist only on unlit or hidden layers", () => {
     withHeadlessDomAdapter(() => {
-      const { app, world, compositor, renderCalls } = setupCompositor({ withLights: true });
-
-      // Put a SpriteNormal entity on layer 3 (layer 0 light pass never renders layer 3).
+      const { app, world, compositor, renderCalls, drawList, containers } = setupCompositor({
+        withLights: true,
+      });
+      const sprites = createSpriteSync({
+        app,
+        drawList,
+        layers: containers,
+        textureOf: () => Texture.WHITE,
+        shaderOf: () => undefined,
+        renderer: () => undefined,
+      });
+      const receiver = world.spawn();
+      addTransform(world, receiver);
+      world.add(receiver, SpriteComp, { texture: 1, layer: 0 });
       const normalOwner = world.spawn();
-      addTransform(world, normalOwner, { x: 100, y: 100 });
-      world.add(normalOwner, SpriteComp, { texture: 1, layer: 3 });
+      addTransform(world, normalOwner, { x: 60, y: 60 });
+      world.add(normalOwner, SpriteComp, { texture: 1, layer: DEFAULT_LAYERS.index("ui") });
       world.add(normalOwner, SpriteNormal, { texture: 2, strength: 1, specular: 0.5 });
 
       const cam = world.spawn();
@@ -495,17 +578,31 @@ describe("Compositor RenderGraph, dead pass culling & steady-state zero recompil
         clearColor: 0,
       });
 
-      app.step();
-      compositor.update(1, "high");
-      renderCalls.length = 0;
-      compositor.draw(view, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
-
-      // Without drawn normal-mapped sprites in layer 0, normal pass must be culled:
-      // only world -> lightDraw -> lightComposite execute (3 calls, 0 normal clear [0.5, 0.5, 0, 1]).
-      expect(
-        new NormalPass(app, () => Texture.WHITE, compositor["options"].drawList).hasNormals([0]),
-      ).toBe(false);
+      app.get(Render).setViews([view]);
+      const draw = () => {
+        app.step();
+        drawList.begin(1);
+        sprites.update(1);
+        drawList.finish();
+        drawList.beforeView(view);
+        compositor.update(1, "high");
+        renderCalls.length = 0;
+        compositor.draw(view, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+        return compositor.lastGraph!.passes.map((pass) => pass.name);
+      };
+      const passes = draw();
+      expect(drawList.drawn).toBe(2);
+      expect(passes).toContain("lightDraw0");
+      expect(passes).toContain("lightComposite0");
+      expect(passes).not.toContain("normalPass0");
+      expect(compositor.lastGraph!.textures.some((t) => t.debugName.startsWith("normal"))).toBe(
+        false,
+      );
       expect(renderCalls).toHaveLength(3);
+      world.set(normalOwner, SpriteComp, { layer: 0 });
+      expect(draw()).toContain("normalPass0");
+      expect(renderCalls).toHaveLength(4);
+      sprites.dispose();
       compositor.dispose();
     });
   });
@@ -667,16 +764,96 @@ describe("Compositor RenderGraph, dead pass culling & steady-state zero recompil
     });
   });
 
+  test.each(["afterWorld", "afterUI"] as const)(
+    "%s publishes only successful feature recordings",
+    async (hook) => {
+      await loadWebGPU();
+      await withHeadlessDomAdapter(async () => {
+        const mock = createMockDiagnosticWebGPU();
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const app = yield* buildApp(
+                createApp({ maxEntities: 8 })
+                  .use(transformPlugin)
+                  .use(assetsPlugin)
+                  .use(spritePlugin)
+                  .use(
+                    makePixiRenderPlugin({
+                      platform: mock.platform,
+                      withFrame: true,
+                      open: async () => mock.opened,
+                    }),
+                  ),
+              );
+              const render = app.get(Render);
+              const events: string[] = [];
+              for (const name of ["first", "replacement"]) {
+                let broken = true;
+                render.addFeature({
+                  id: "overlay",
+                  hook,
+                  isActive: () => true,
+                  record(builder, context) {
+                    if (broken) throw new Error("invalid overlay");
+                    events.push("record " + name);
+                    builder.declarePass({
+                      name,
+                      reads: [context.colorTarget],
+                      writes: [context.colorTarget],
+                      execute: () => events.push("draw " + name),
+                    });
+                  },
+                  dispose() {
+                    events.push("dispose " + name);
+                    if (name === "replacement") throw new Error("cleanup failed");
+                  },
+                });
+                expect(() => app.frame(0)).toThrow("invalid overlay");
+                broken = false;
+                app.frame(0);
+                app.frame(0);
+              }
+              expect(() =>
+                render.addFeature({
+                  id: "overlay",
+                  hook,
+                  isActive: () => true,
+                  record() {
+                    events.push("record final");
+                  },
+                }),
+              ).toThrow("cleanup failed");
+              app.frame(0);
+              expect(events).toEqual([
+                "record first",
+                "draw first",
+                "draw first",
+                "dispose first",
+                "record replacement",
+                "draw replacement",
+                "draw replacement",
+                "dispose replacement",
+                "record final",
+              ]);
+            }),
+          ),
+        );
+      });
+    },
+  );
+
   test("PixiRender addFeature/removeFeature invokes afterUI hook after stage UI render", async () => {
     await withHeadlessDomAdapter(async () => {
       const { platform } = createMockWebGPUPlatform({ viewport: { width: 128, height: 128 } });
       const events: string[] = [];
+      let disposals = 0;
       const fake = createMockOpenWebGPU({
         uid: 99,
         render: (opts) => events.push(`render:${opts.container?.label || "stage"}`),
       });
 
-      await Effect.runPromise(
+      const removeAfterClose = await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
             let render!: PixiRender;
@@ -720,9 +897,21 @@ describe("Compositor RenderGraph, dead pass culling & steady-state zero recompil
             remove();
             render.frame(1, 1 / 60);
             expect(events).not.toContain("feature:afterUI");
+            return render.addFeature({
+              id: "ui-hud-post",
+              hook: "afterUI",
+              isActive: () => false,
+              record() {},
+              dispose() {
+                disposals++;
+              },
+            });
           }),
         ),
       );
+      expect(disposals).toBe(1);
+      removeAfterClose();
+      expect(disposals).toBe(1);
     });
   });
 });
@@ -761,6 +950,7 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
         },
       } as unknown as Renderer;
 
+      let halfFloat = true;
       const compositor = new Compositor(fakeRenderer, {
         app,
         layers: DEFAULT_LAYERS,
@@ -769,7 +959,9 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
         drawList,
         textureOf: () => Texture.WHITE,
         shaderOf: () => undefined,
-        halfFloat: true,
+        get halfFloat() {
+          return halfFloat;
+        },
         antialias: false,
       });
 
@@ -833,15 +1025,30 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
       expect(renderedUniforms.some((u) => u.uInputMode === 1)).toBe(true);
       expect(renderedUniforms.some((u) => u.uDither === 0)).toBe(true);
 
+      // Changing contexts can change attachment support without changing the tier.
+      for (halfFloat of [false, true]) {
+        renderedUniforms.length = 0;
+        compositor.update(1, "high");
+        compositor.draw(view, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+        const attachments = compositor.lastGraph!.textures;
+        for (const name of ["picture", "light", "bloom"]) {
+          const target = attachments.find((t) => t.debugName.startsWith(name));
+          expect(target?.desc.format).toBe(halfFloat ? "rgba16float" : "rgba8unorm");
+        }
+        expect(renderedUniforms.some((u) => u.uInputMode === 1)).toBe(halfFloat);
+      }
+
       compositor.dispose();
     });
   });
 
-  test("Tier 2 linear HDR pipeline decodes sRGB->Linear once, skips redundant pow(2.2) in ColorAdjust, and encodes Linear->sRGB once", () => {
+  test("Tier 2 HDR decodes sRGB only on entry, grades linear light and encodes only on exit", () => {
     const stages = planPost([
       {
         kind: "bloom",
         threshold: 0.8,
+        ldrThreshold: -1,
+        requireHdr: false,
         knee: 0.2,
         intensity: 1.2,
         spread: 0.6,
@@ -896,21 +1103,6 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
     expect(stage1Gl).toMatch(startRe);
     expect(stageSingleGl).toMatch(startRe);
 
-    // Stage 0 ("hdr-in"): decodes sRGB->Linear in source(), does NOT re-apply pow(2.2) before tonemaps inside color(), does NOT encode 1/2.2 at exit.
-    expect(stage0Gl).toContain("pow(max(s.rgb / a, 0.0), vec3(2.2))");
-    expect(stage0Gl).not.toContain("pow(max(rgb, 0.0), vec3(1.0 / 2.2))");
-    // In linear mode, Reinhard/ACES/Filmic inside color() must NOT apply pow(c, 2.2) on c!
-    expect(stage0Gl).not.toContain("c = pow(max(c, 0.0), vec3(2.2));");
-
-    // Stage 1 ("hdr-out"): does NOT decode input again, encodes Linear->sRGB once at output.
-    expect(stage1Gl).not.toContain("pow(max(s.rgb / a, 0.0), vec3(2.2))");
-    expect(stage1Gl).toContain("pow(max(rgb, 0.0), vec3(1.0 / 2.2))");
-
-    // Single stage ("hdr-io"): decodes once at source(), encodes once at exit.
-    expect(stageSingleGl).toContain("pow(max(s.rgb / a, 0.0), vec3(2.2))");
-    expect(stageSingleGl).toContain("pow(max(rgb, 0.0), vec3(1.0 / 2.2))");
-
-    // WGSL parity check
     const stage0Wgsl = stageWgsl(
       stages[0]!.reader?.kind,
       stages[0]!.colors.map((c) => c.kind),
@@ -923,9 +1115,19 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
       undefined,
       "hdr-out",
     );
-    expect(stage0Wgsl).toContain("pow(max(s.rgb / a, vec3<f32>(0.0)), vec3<f32>(2.2))");
-    expect(stage0Wgsl).not.toContain("pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2))");
-    expect(stage1Wgsl).toContain("pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2))");
+    const stageSingleWgsl = stageWgsl("bloom", ["color"], undefined, "hdr-io");
+    for (const [first, last, single] of [
+      [stage0Gl, stage1Gl, stageSingleGl],
+      [stage0Wgsl, stage1Wgsl, stageSingleWgsl],
+    ] as const) {
+      expect(first).toContain("tkDecode(max(s.rgb / a,");
+      expect(first).toContain("c = tkTone(c,");
+      expect(first).not.toContain("rgb = tkEncode(rgb)");
+      expect(last).not.toContain("tkDecode(max(s.rgb / a,");
+      expect(last).toContain("rgb = tkEncode(rgb)");
+      expect(single).toContain("tkDecode(max(s.rgb / a,");
+      expect(single).toContain("rgb = tkEncode(rgb)");
+    }
 
     // Verify PostRenderer UBO layout matches bit-for-bit across GL and GPU UboSystems in Tier 2.
     withHeadlessDomAdapter(() => {
@@ -944,7 +1146,7 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
         pool,
         () => Texture.WHITE,
         () => undefined,
-        true,
+        () => true,
       );
       post.run(fakeRenderer, stages, Texture.WHITE, Texture.WHITE, {
         width: 320,
@@ -967,11 +1169,13 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
     });
   });
 
-  test("SF-2: linear contrast pivot matches pow(0.5, 2.2), bloom prefilter un-premultiplies sRGB->Linear and preserves 64.0 HDR range, and LDR dither clamps", () => {
+  test("linear contrast pivots on sRGB 0.5, Bloom preserves premultiplied HDR up to 64 and LDR dither clamps", () => {
     const colorGl = stageFragment(undefined, ["color"], undefined, "hdr-io");
     const colorWgslSrc = stageWgsl(undefined, ["color"], undefined, "hdr-io");
-    expect(colorGl).not.toContain("c = (c - 0.5) * uContrast + 0.5;");
-    expect(colorWgslSrc).not.toContain("c = (c - 0.5) * u.uContrast + 0.5;");
+    for (const shader of [colorGl, colorWgslSrc]) {
+      expect(shader).toContain("pivot = 0.21404114");
+      expect(shader).toContain("tkDecode(lut(tkEncode(c)))");
+    }
 
     // LDR dither clamps output to [0, 1]
     const ditherGl = stageFragment(undefined, [], undefined, "ldr");
@@ -981,12 +1185,11 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
 
     // Bloom prefilter GLSL & WGSL: premultiplied sRGB decode + 64.0 HDR ceiling (including already-linear Tier 2 inputs)
     expect(BLOOM_PREFILTER).toMatch(/^(#version 300 es\n)?precision highp float;/);
-    expect(BLOOM_PREFILTER).toContain("pow(max(s.rgb / a, 0.0), vec3(2.2)) * s.a");
-    expect(BLOOM_PREFILTER).toContain("64.0");
-    expect(BLOOM_PREFILTER_WGSL).toContain(
-      "pow(max(s.rgb / a, vec3<f32>(0.0)), vec3<f32>(2.2)) * s.a",
-    );
-    expect(BLOOM_PREFILTER_WGSL).toContain("64.0");
+    for (const shader of [BLOOM_PREFILTER, BLOOM_PREFILTER_WGSL]) {
+      expect(shader).toContain("tkDecode(max(s.rgb / a,");
+      expect(shader).toContain("* s.a,");
+      expect(shader).toContain("64.0");
+    }
   });
 });
 
@@ -1023,7 +1226,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
   test("display effects receive linear color at the selected precision and release the target when idle", () => {
     withHeadlessDomAdapter(() => {
       // 1. spatialDevice allocates HalfFloatType display when linearOutput && profile.linearHdr, and UnsignedByteType otherwise.
-      const encodeCalls: Array<{ linearOutput?: boolean; filmic: boolean; exposure: number }> = [];
+      const encodeCalls: Pick<ViewColor, "linearOutput" | "toneMapping" | "exposure">[] = [];
       const publishedDisplayTypes: number[] = [];
       const fakeRenderer = {
         name: "webgl",
@@ -1040,20 +1243,44 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         renderer: fakeThree,
         pixi: fakeRenderer,
         Target: WebGLRenderTarget,
+        createPlane: planeGL,
+        createRipples() {
+          throw new Error("unexpected water pass");
+        },
         createOptics() {
           throw new Error("unexpected optical pass");
         },
         createSurface() {
           throw new Error("unexpected spatial prepass");
         },
+        createDepthReducer() {
+          throw new Error("unexpected depth pyramid");
+        },
+        createScattering() {
+          throw new Error("unexpected subsurface pass");
+        },
         createSnapshot() {
           throw new Error("unexpected spatial snapshot");
+        },
+        createDestination() {
+          throw new Error("unexpected destination reader");
+        },
+        renderSplit() {
+          throw new Error("unexpected split color pass");
         },
         createProgram: (() => ({})) as never,
         createFilter: (() => ({ fromEquirectangular: () => ({}), dispose() {} })) as never,
         caps: () => ({
           mobile: false,
-          reversedDepth: false,
+          reversedZ: false,
+          maxTextureImageUnits: 16,
+          maxTextureSize: 8192,
+          float32Filterable: false,
+          timestampQuery: false,
+          parallelShaderCompile: false,
+          multiDraw: false,
+          drawBuffersIndexed: false,
+          depthStencilTexture: true,
           halfFloatTargets: true,
           maxAnisotropy: 16,
           limits: { maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 },
@@ -1073,7 +1300,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         encode(_source, opts) {
           encodeCalls.push({
             linearOutput: opts.linearOutput,
-            filmic: opts.filmic,
+            toneMapping: opts.toneMapping,
             exposure: opts.exposure,
           });
         },
@@ -1091,11 +1318,15 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         clearColor: 0,
         clearAlpha: 1,
         exposure: 1,
-        filmic: false,
+        toneMapping: "linear",
         linearOutput: true,
       });
       expect(publishedDisplayTypes.at(-1)).toBe(HalfFloatType);
-      expect(encodeCalls.at(-1)).toEqual({ linearOutput: true, filmic: false, exposure: 1 });
+      expect(encodeCalls.at(-1)).toEqual({
+        linearOutput: true,
+        toneMapping: "linear",
+        exposure: 1,
+      });
       // HalfFloat display doubles display byte cost relative to RGBA8.
       const infoHdr = dev.viewTargetInfo!(keyHdr)!;
       expect(infoHdr.hdr).toBe(true);
@@ -1106,11 +1337,15 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         clearColor: 0,
         clearAlpha: 1,
         exposure: 1,
-        filmic: false,
+        toneMapping: "linear",
         linearOutput: false,
       });
       expect(publishedDisplayTypes.at(-1)).toBe(UnsignedByteType);
-      expect(encodeCalls.at(-1)).toEqual({ linearOutput: false, filmic: false, exposure: 1 });
+      expect(encodeCalls.at(-1)).toEqual({
+        linearOutput: false,
+        toneMapping: "linear",
+        exposure: 1,
+      });
       const infoLdr = dev.viewTargetInfo!(keyLdr)!;
       expect(infoHdr.bytes - infoLdr.bytes).toBe(64 * 64 * 4);
 
@@ -1122,7 +1357,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         clearColor: 0,
         clearAlpha: 1,
         exposure: 1,
-        filmic: false,
+        toneMapping: "linear",
         linearOutput: true,
       });
       expect(publishedDisplayTypes.at(-1)).toBe(UnsignedByteType);
@@ -1160,11 +1395,16 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         antialias: true,
         features: () => features,
         drawSpatial: (_v, _out, target, linear) => {
-          spatialCalls.push({
-            linear,
-            format: target.source.format,
-            antialias: target.source.antialias,
-          });
+          if ("publish" in target) {
+            target.publish(Texture.WHITE);
+            spatialCalls.push({ linear, format: "external", antialias: false });
+          } else {
+            spatialCalls.push({
+              linear,
+              format: target.source.format,
+              antialias: target.source.antialias,
+            });
+          }
         },
       });
 
@@ -1181,28 +1421,90 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
 
       app.step();
       compositor.update(1, "high");
-      compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+      const output = {
+        target: Texture.WHITE,
+        clear: [0, 0, 0, 1] as [number, number, number, number],
+        pixelRatio: 2,
+        worldWidth: 400,
+        worldHeight: 225,
+      };
+      compositor.draw(v3d, output);
 
       expect(spatialCalls.at(-1)).toEqual({
         linear: true,
-        format: "rgba16float",
+        format: "external",
         antialias: false,
       });
+      const baseline = graphAttachmentBytes(compositor.lastGraph);
+      let records = 0;
+      let draws = 0;
+      features.push(
+        {
+          id: "discarded",
+          hook: "beforeWorld",
+          isActive: () => true,
+          record(builder, ctx) {
+            records++;
+            builder.declarePass({
+              name: "discarded",
+              reads: [],
+              writes: [ctx.colorTarget],
+              execute() {
+                throw new Error("overwritten pass ran");
+              },
+            });
+          },
+        },
+        {
+          id: "overlay",
+          hook: "afterPost",
+          isActive: () => true,
+          record(builder, ctx) {
+            records++;
+            builder.declarePass({
+              name: "overlay",
+              reads: [ctx.outputTarget],
+              writes: [ctx.outputTarget],
+              execute() {
+                draws++;
+              },
+            });
+          },
+        },
+      );
+      compositor.draw(v3d, output);
+      compositor.draw(v3d, output);
+      expect([records, draws]).toEqual([2, 2]);
+      expect(compositor.lastGraph?.culledPassCount).toBe(1);
+      expect(graphAttachmentBytes(compositor.lastGraph)).toBe(baseline);
+      expect(
+        compositor.lastGraph?.textures.find((t) => t.debugName === "picture")?.desc,
+      ).toMatchObject({
+        external: true,
+        width: 400,
+        height: 225,
+        resolution: 1,
+      });
+      expect(spatialCalls.at(-1)?.format).toBe("external");
       features.push({
         id: "geometry",
         hook: "afterOpaque",
         isActive: () => true,
         record(builder, ctx) {
           builder.declarePass({
-            name: "geometry",
+            name: "world3D",
             reads: [ctx.colorTarget],
             writes: [ctx.colorTarget],
-            execute() {},
+            execute(pass) {
+              const source = pass.texture<Texture>(ctx.colorTarget).source;
+              expect([source.pixelWidth, source.pixelHeight]).toEqual([640, 360]);
+            },
           });
         },
       });
-      compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+      compositor.draw(v3d, output);
       expect(spatialCalls.at(-1)?.antialias).toBe(true);
+      expect(graphAttachmentBytes(compositor.lastGraph)).toBe(baseline + 640 * 360 * 8 * 5);
       features.length = 0;
       compositor.update(1, "low");
       const out = {
@@ -1213,7 +1515,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
       compositor.draw(v3d, out);
       expect(spatialCalls.at(-1)).toEqual({
         linear: true,
-        format: "rgba8unorm",
+        format: "external",
         antialias: false,
       });
 

@@ -37,6 +37,73 @@ const effect = {
 } as const;
 
 export const authoring = defineBuiltinAuthoring({
+  validateResolved(entities, _, report) {
+    for (const [id, entity] of entities) {
+      for (const side of ["game", "presentation"] as const) {
+        const components =
+          side === (entity.domain ?? "game")
+            ? entity.components
+            : side === "presentation"
+              ? entity.presentation
+              : undefined;
+        if (!components) continue;
+        const { PostShader: post, Environment3D: environment, ColorAdjust: color } = components;
+        if (
+          components.Camera3D &&
+          environment &&
+          environment.toneMapping !== "linear" &&
+          color &&
+          color.enabled !== false &&
+          color.tonemap &&
+          color.tonemap !== "none"
+        )
+          report(
+            id,
+            "ColorAdjust",
+            "tonemap",
+            "conflicts with Environment3D.toneMapping on camera " + id,
+            side,
+          );
+        const ldr = components.Bloom?.ldrThreshold;
+        if (typeof ldr === "number" && ldr !== -1 && !(ldr >= 0 && ldr < 1))
+          report(id, "Bloom", "ldrThreshold", "expected -1 or a threshold in [0, 1)", side);
+        if (!post) continue;
+        const camera = post.camera;
+        if (typeof camera !== "string") {
+          if (components.Camera2D && !components.Camera3D && post.stage === "scene")
+            report(id, "PostShader", "stage", "scene programs require Camera3D", side);
+          if (!components.Camera3D && !components.Camera2D)
+            report(
+              id,
+              "PostShader",
+              "camera",
+              "place the entry on its camera or reference a camera ancestor",
+              side,
+            );
+          continue;
+        }
+        const target = entities.get(camera);
+        const owner =
+          side === (target?.domain ?? "game")
+            ? target?.components
+            : side === "presentation"
+              ? target?.presentation
+              : undefined;
+        // The document resolver reports dangling and cross-World references.
+        if (!owner) continue;
+        let ancestor = entity.parent;
+        while (ancestor && ancestor !== camera) ancestor = entities.get(ancestor)?.parent ?? null;
+        if (!owner.Camera3D || ancestor !== camera)
+          report(
+            id,
+            "PostShader",
+            "camera",
+            "expected a Camera3D ancestor in the same World, got " + camera,
+            side,
+          );
+      }
+    }
+  },
   components: [
     [
       Material,
@@ -61,10 +128,21 @@ export const authoring = defineBuiltinAuthoring({
       RenderTarget2D,
       {
         title: { "zh-CN": "渲染到贴图", en: "Render to texture" },
+        version: 2,
+        migrations: { 1: (fields) => fields },
         fields: {
           texture,
           width: { min: 1, unit: "px" },
           height: { min: 1, unit: "px" },
+          samples: {
+            title: { en: "Spatial samples", "zh-CN": "三维采样数" },
+            enum: { one: 1, two: 2, four: 4 },
+            enumTitles: {
+              one: { en: "1×", "zh-CN": "1 倍" },
+              two: { en: "2×", "zh-CN": "2 倍" },
+              four: { en: "4×", "zh-CN": "4 倍" },
+            },
+          },
           clearAlpha: { ...fraction, title: { "zh-CN": "背景不透明度", en: "Background opacity" } },
           everyFrames: { title: { "zh-CN": "重绘间隔帧数", en: "Redraw every N frames" } },
         },
@@ -129,9 +207,18 @@ export const authoring = defineBuiltinAuthoring({
       Bloom,
       {
         title: { "zh-CN": "泛光" },
+        version: 2,
+        migrations: { 1: (fields) => fields },
         fields: {
           ...effect,
           threshold: { ...factor, title: { "zh-CN": "亮度阈值", en: "Brightness threshold" } },
+          ldrThreshold: {
+            min: -1,
+            max: 1,
+            advanced: true,
+            title: { "zh-CN": "低动态范围备用阈值", en: "LDR fallback threshold" },
+          },
+          requireHdr: { advanced: true, title: { "zh-CN": "强制高动态范围", en: "Require HDR" } },
           knee: {
             ...factor,
             advanced: true,
@@ -210,9 +297,25 @@ export const authoring = defineBuiltinAuthoring({
       PostShader,
       {
         title: { "zh-CN": "自定义后处理", en: "Custom post effect" },
+        version: 2,
+        migrations: { 1: (fields) => fields },
         fields: {
           ...effect,
           ...shader,
+          camera: { title: { en: "Camera", "zh-CN": "相机" } },
+          stage: {
+            title: { en: "Stage", "zh-CN": "处理阶段" },
+            enumTitles: {
+              scene: { en: "Scene", "zh-CN": "场景" },
+              display: { en: "Display", "zh-CN": "显示" },
+            },
+          },
+          scale: {
+            min: 0.001,
+            max: 1,
+            step: 0.05,
+            title: { en: "Resolution scale", "zh-CN": "分辨率缩放" },
+          },
         },
       },
     ],

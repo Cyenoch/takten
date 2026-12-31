@@ -177,7 +177,7 @@ async function draw(kind: string, fill: Fill, normals: boolean, backend: GpuBack
 }
 
 /** The largest difference, where it is, and how many pixels differ by more than `TOLERANCE`. */
-function difference(a: Uint8ClampedArray, b: Uint8ClampedArray) {
+function difference(a: Uint8ClampedArray, b: Uint8ClampedArray, width = WIDTH * DPR) {
   let [largest, at, over] = [0, 0, 0];
   for (let i = 0; i < a.length; i += 4) {
     let d = 0;
@@ -189,8 +189,8 @@ function difference(a: Uint8ClampedArray, b: Uint8ClampedArray) {
   return {
     largest,
     over,
-    x: pixel % (WIDTH * DPR),
-    y: Math.floor(pixel / (WIDTH * DPR)),
+    x: pixel % width,
+    y: Math.floor(pixel / width),
     webgl2: Array.from(a.subarray(at, at + 4)),
     webgpu: Array.from(b.subarray(at, at + 4)),
   };
@@ -285,6 +285,36 @@ async function mixed(backend: GpuBackend, edges: boolean) {
 export const BACKEND_SUITES: Record<string, () => Promise<unknown>> = Object.fromEntries(
   Object.entries(KINDS).map(([kind, fill]) => [`compare-${kind}`, () => compare(kind, fill)]),
 );
+
+async function compareFrames(
+  width: number,
+  draw: (backend: GpuBackend) => Promise<Map<string, Uint8ClampedArray>>,
+) {
+  const gl = await draw("webgl2");
+  const gpu = await draw("webgpu");
+  if (!gl.size || gl.size !== gpu.size) throw new Error("Mismatched or empty frame sets");
+  for (const [label, pixels] of gl) {
+    const reference = gpu.get(label);
+    if (!pixels.length || reference?.length !== pixels.length)
+      throw new Error("Missing or mismatched WebGPU frame for " + label);
+    const delta = difference(pixels, reference, width);
+    check(
+      label + " maximum channel difference " + delta.largest,
+      delta.largest <= TOLERANCE,
+      delta,
+    );
+  }
+}
+
+BACKEND_SUITES["compare-spatial-radiance"] = async () => {
+  const { radiance, width } = await import("./radiance");
+  await compareFrames(width, radiance);
+};
+
+BACKEND_SUITES["compare-spatial-volume-texture"] = async () => {
+  const { volumeTexture, width } = await import("./volumeTexture");
+  await compareFrames(width, volumeTexture);
+};
 
 BACKEND_SUITES["compare-spatial-lighting"] = async () => {
   const { distribute, field } = await import("./lightingClusters");

@@ -3,11 +3,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { readAstc } from "@takten/assets";
 import { withAssetPaths, withCompressedTextures } from "@takten/build/runtime";
 import { headlessForTests } from "@takten/platform/testing";
 import { Effect } from "effect";
 import sharp from "sharp";
 
+import { varianceMips } from "../src/textures/variance";
 import { testProjects } from "./project";
 
 const newProject = testProjects();
@@ -129,7 +131,145 @@ test("a game without such textures does not contain the code that unpacks them",
   expect(await unpacks(none)).toBe(false);
 });
 
+test("remote ASTC images satisfy their rule along with the original fallback", async () => {
+  const plugin = {
+    use: "@takten/media/textures",
+    config: { astc: [{ include: ["island/egg.png"] }] },
+  };
+  const { run } = await newProject("remote-textures", plugin, {
+    "assets/island/egg.png": EGG,
+    "takten.json": JSON.stringify({
+      name: "remote-textures",
+      plugins: [plugin],
+      remoteUrl: "https://cdn.example.com/game/",
+      subpackages: { island: { assets: ["island/**"], remote: true } },
+    }),
+  });
+  const out = await run("wechat");
+  const images = out.remote.filter((file) => file.asset === "island/egg.png");
+  expect(images.map((file) => file.name.split(".").at(-1)).sort()).toEqual(["bin", "png"]);
+});
+
+test("native images retain the source without packing an unused ASTC variant", async () => {
+  const {
+    assets,
+    project: opened,
+    root,
+  } = await project("native-textures", [{ include: ["egg.png"] }]);
+  const { published } = await assets.publish(opened, "native", join(root, "out"), {
+    hashNames: false,
+  });
+  expect(published.files["egg.png"]).toBeDefined();
+  expect(published.files["egg.png.astc"]).toBeUndefined();
+});
+
 test("a pattern that matches no image fails, so that a renamed image is noticed", async () => {
   const { run } = await project("typo", [{ include: ["egg.png", "eggs/*.png"] }]);
   await expect(run("web")).rejects.toThrow('no image of the build matches "eggs/*.png"');
+});
+
+test("NPOT color chains are linear-light, deterministic and validated before upload", async () => {
+  const raster = Buffer.alloc(300 * 180 * 4, 255);
+  for (let i = 0; i < raster.length; i += 8) raster.fill(0, i, i + 3);
+  const png = await sharp(raster, { raw: { width: 300, height: 180, channels: 4 } })
+    .png()
+    .toBuffer();
+  async function build(name: string) {
+    const { assets, project, root } = await newProject(
+      name,
+      {
+        use: "@takten/media/textures",
+        config: { astc: [{ include: ["floor.png"], block: "8x8", mipmaps: true }] },
+      },
+      { "assets/floor.png": png },
+    );
+    const out = join(root, "out");
+    const { published } = await assets.publish(project, "wechat", out, { hashNames: false });
+    const platform = withCompressedTextures(
+      withAssetPaths(
+        headlessForTests({ readFile: (path) => Bun.file(join(out, path)).bytes() }),
+        published,
+      ),
+      published.compressed!,
+    );
+    expect(await Effect.runPromise(platform.fetchBytes("floor.png"))).toEqual(new Uint8Array(png));
+    return Effect.runPromise(platform.compressedTexture!("floor.png")!);
+  }
+  const bytes = await build("chain-a");
+  expect(await build("chain-b")).toEqual(bytes);
+  const { levels, transfer } = readAstc(bytes, "floor.png");
+  expect(transfer).toBe("srgb");
+  expect(levels.map((m) => [m.width, m.height])).toEqual([
+    [300, 180],
+    [150, 90],
+    [75, 45],
+    [37, 22],
+    [18, 11],
+    [9, 5],
+    [4, 2],
+    [2, 1],
+    [1, 1],
+  ]);
+  const mip = await decode(
+    Uint8Array.from([19, 171, 161, 92, 8, 8, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, ...levels.at(-1)!.data]),
+  );
+  expect(Math.abs(mip[0]! - 188)).toBeLessThan(3);
+  expect(() => readAstc(bytes.subarray(0, -1), "floor.png")).toThrow(/floor.png/);
+  bytes[20] = bytes[20]! ^ 1;
+  expect(() => readAstc(bytes, "floor.png")).toThrow(/floor.png.*checksum/);
+});
+
+test("a shipping mini-game accounts for every ASTC block without a runtime transcoder", async () => {
+  const png = await sharp({
+    create: { width: 1024, height: 1024, channels: 4, background: "green" },
+  })
+    .png()
+    .toBuffer();
+  const { run } = await newProject(
+    "chain-audit",
+    {
+      use: "@takten/media/textures",
+      config: { astc: [{ include: ["floor.png"], block: "8x8", mipmaps: true }] },
+    },
+    { "assets/floor.png": png },
+  );
+  const output = await run("wechat");
+  expect(
+    output.modules.filter((path) =>
+      /basis_transcoder|basisu|ktx2loader|gpu-tex-enc|astcenc/i.test(path),
+    ),
+  ).toEqual([]);
+  const variant = output.files.find((file) => file.path.endsWith(".astc.bin"))!;
+  expect(variant.bytes).toBeGreaterThan(0);
+  const cost = output.budgetReport!.files.find((item) => item.path === variant.path)!;
+  expect(cost.variants).toContain("mipmaps");
+  expect(cost.gpuBytes).toBe((16384 + 4096 + 1024 + 256 + 64 + 16 + 4 + 1 + 1 + 1 + 1) * 16);
+  expect(cost.bytes).toBe(variant.bytes);
+});
+
+test("large blocks cannot be selected for numeric maps", async () => {
+  const { run } = await project("bad-normal", [
+    { include: ["egg.png"], block: "12x12", role: "data", mipmaps: true },
+  ]);
+  await expect(run("wechat")).rejects.toThrow(/egg.png.*data maps/);
+});
+
+test("paired mip chains carry unresolved normal variance through flat and checkerboard regions", () => {
+  const normal = { width: 32, height: 8, data: new Uint8Array(32 * 8 * 4) };
+  const roughness = { ...normal, data: new Uint8Array(normal.data.length) };
+  for (let y = 0; y < 8; y++)
+    for (let x = 0; x < 32; x++) {
+      const bump = x < 16 ? ((x + y) % 2 ? 45 : -45) : 0;
+      normal.data.set([128 + bump, 128, 240, 255], 4 * (y * 32 + x));
+      roughness.data.set([16, 26, 170, 255], 4 * (y * 32 + x));
+    }
+  const result = varianceMips(normal, roughness);
+  expect(result).toEqual(varianceMips(normal, roughness));
+  expect(result.roughness[0]!.data).toEqual(roughness.data);
+  const levels = result.roughness.slice(1, 5);
+  const green = levels.map((m) => m.data[1]!);
+  expect(green[0]).toBeGreaterThan(26);
+  expect(green).toEqual(green.toSorted((a, b) => a - b));
+  for (const level of levels) expect(level.data.slice(-4)).toEqual(Uint8Array.of(16, 26, 170, 255));
+  expect(result.normals[1]!.data[2]).toBe(255);
 });

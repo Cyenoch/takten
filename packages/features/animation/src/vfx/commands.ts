@@ -308,7 +308,8 @@ function edit(doc: Owner, change: VfxChange, file: string): Owner {
     });
   }
   if (change.kind === "emitter") {
-    if (before && before.kind !== "emitter") return fail("expected emitter " + id);
+    if (before && (before.kind !== "emitter" || before.recipe))
+      return fail("expected emitter " + id);
     const { transform, ...settings } = change.settings;
     const emitter = {
       capacity: 128,
@@ -340,7 +341,7 @@ function edit(doc: Owner, change: VfxChange, file: string): Owner {
         : { ...def, nodes: replace(def.nodes, change.node, change.value) },
     );
   }
-  if (def.kind !== "emitter") return fail("expected emitter " + id);
+  if (def.kind !== "emitter" || def.recipe) return fail("expected emitter stack " + id);
   switch (change.kind) {
     case "profile":
       return store({ ...def, profiles: { ...def.profiles, [change.quality]: change.rateScale } });

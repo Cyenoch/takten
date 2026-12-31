@@ -13,6 +13,7 @@ import {
   BuildServiceKey,
   buildTools,
   compileSpatialShaderSource,
+  compilePlanarShaderSource,
   compileProjectShaders,
   totalBytes,
 } from "@takten/build";
@@ -35,10 +36,12 @@ const { values: options, positionals } = parseArgs({
     webgpu: { type: "boolean", default: false },
     compare: { type: "boolean", default: false },
     out: { type: "string" },
+    "particle-fixture": { type: "string" },
     "parity-size": { type: "string", default: "768x512" },
   },
 });
 const print = (line: string) => process.stdout.write(`${line}\n`);
+const fixtureTexture = options["particle-fixture"];
 const selected = (name: string) => !options.compare && name.includes(positionals[0] ?? "");
 const measureEffects = options.perf && "spatial-perf-vfx".includes(positionals[0] ?? "");
 const encounter = options.perf && "spatial-perf-encounter".includes(positionals[0] ?? "");
@@ -57,24 +60,70 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
   const fox =
     !astc &&
     (selected("spatial-pick-model-fox") ||
+      selected("spatial-batching-skin") ||
+      selected("spatial-batching-vat") ||
       selected("spatial-lighting-skin") ||
+      selected("spatial-lighting-probes") ||
       selected("spatial-outlines"));
-  const vfx = !astc && measureEffects;
-  const landscape = !astc && selected("spatial-landscape");
+  const vfx = !astc && (measureEffects || selected("spatial-particles"));
+  const gate = !astc && selected("spatial-occlusion");
+  const streaming = !astc && selected("spatial-streaming");
+  const landscape =
+    streaming || (!astc && (selected("spatial-landscape") || selected("spatial-perf-stream")));
+  const optics = !astc && selected("spatial-optics");
+  const panoramas =
+    !astc &&
+    (selected("spatial-environment") ||
+      selected("spatial-reflection-probes") ||
+      selected("spatial-water"));
+  const pbr = !astc && (selected("spatial-pbr") || selected("spatial-lighting-probes"));
+  const transmission = !astc && selected("spatial-transparency");
+  const sheet = !astc && selected("spatial-astc");
   const plugins = [
     {
       use: "@takten/build/atlas",
-      ...(vfx && {
+      ...((vfx || pbr || sheet) && {
         config: { groups: { main: { include: PACKED.map((name) => `${name}.png`) } } },
       }),
     },
-    ...(fox || vfx || landscape || (!astc && masks) ? [{ use: "@takten/media/models" }] : []),
+    ...(optics ? [{ use: "@takten/media/luts" }] : []),
+    ...(fox || gate || vfx || landscape || panoramas || pbr || transmission || (!astc && masks)
+      ? [{ use: "@takten/media/models" }]
+      : []),
+    ...(sheet
+      ? [
+          {
+            use: "@takten/media/textures",
+            config: { astc: [{ include: ["sheet.png"], block: "8x8", mipmaps: true }] },
+          },
+        ]
+      : []),
     ...(astc
       ? [{ use: "@takten/media/textures", config: { astc: [{ include: ["atlas/**"] }] } }]
       : []),
   ];
   await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "pixels", plugins }));
   await Bun.write(join(root, "src/main.ts"), "");
+  if (sheet) {
+    const data = new Uint8Array(16 * 16 * 4);
+    const colors = [
+      [192, 0, 0, 128],
+      [0, 255, 0, 0],
+      [0, 0, 255, 255],
+      [255, 255, 255, 255],
+    ];
+    for (let y = 0; y < 16; y++)
+      for (let x = 0; x < 16; x++) data.set(colors[(y >> 3) * 2 + (x >> 3)]!, (y * 16 + x) * 4);
+    const png = await sharp(data, { raw: { width: 16, height: 16, channels: 4 } })
+      .png()
+      .toBuffer();
+    await Bun.write(join(root, "assets/sheet.png"), png);
+    await Bun.write(join(root, "assets/plain-sheet.png"), png);
+  }
+  if (sheet || (!astc && selected("spatial-ground"))) {
+    const { groundImages } = await import("./groundImages");
+    await groundImages(join(root, "assets"));
+  }
   if (!astc && "spatial-indoor".includes(positionals[0] ?? "")) {
     const { bakeDirectionalShadow } = await import("@takten/media/model-bake");
     const roof = {
@@ -87,7 +136,7 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
   }
   if (
     !astc &&
-    ["spatial-layers", "spatial-srgba", "spatial-landscape"].some((suite) =>
+    ["spatial-layers", "spatial-srgba", "spatial-landscape", "spatial-ground"].some((suite) =>
       suite.includes(positionals[0] ?? ""),
     )
   ) {
@@ -122,6 +171,17 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
     await Bun.write(join(root, "assets/tall.layers.png"), tall);
     await Bun.write(join(root, "assets/tall.srgba.png"), tall);
   }
+  if (!astc && selected("spatial-particles")) {
+    if (fixtureTexture)
+      await Bun.write(join(root, "assets", basename(fixtureTexture)), Bun.file(fixtureTexture));
+    await Bun.write(
+      join(root, "assets/gangway.glb"),
+      Bun.file(join(import.meta.dir, "../../../tools/media/tests/fixtures/gangway.glb")),
+    );
+    const { width, height, data } = IMAGES.quad();
+    const sheet = sharp(data, { raw: { width, height, channels: 4 } }).png();
+    await Bun.write(join(root, "assets/particle-sheet.png"), await sheet.toBuffer());
+  }
   if (vfx) {
     const source = join(import.meta.dir, "fixtures/vfx");
     for (const file of [
@@ -142,6 +202,66 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
       Bun.file(join(import.meta.dir, "../../../tools/media/tests/fixtures/Fox.glb")),
     );
   }
+  if (panoramas) {
+    const { DataTexture, FloatType, RGBAFormat } = await import("three");
+    const { EXRExporter } = await import("three/addons/exporters/EXRExporter.js");
+    const scanline = [2, 2, 0, 8, 136, 128, 136, 64, 136, 32, 136, 131];
+    const header = new TextEncoder().encode("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n");
+    const hdr = new Uint8Array([...header, ...Array(4).fill(scanline).flat()]);
+    await Bun.write(join(root, "assets/sun.hdr"), hdr);
+    const rgba = Float32Array.from({ length: 8 * 4 * 4 }, (_, i) => [1, 2, 4, 1][i % 4]!);
+    const texture = new DataTexture(rgba, 8, 4, RGBAFormat, FloatType);
+    try {
+      await Bun.write(join(root, "assets/room.exr"), await new EXRExporter().parse(texture));
+    } finally {
+      texture.dispose();
+    }
+    const walls = Buffer.alloc(128 * 64 * 3);
+    for (let i = 0; i < 128 * 64; i++) {
+      const u = ((i % 128) + 0.5) / 128;
+      walls.set(u > 0.72 && u < 0.78 ? [255, 0, 0] : [0, 64, 255], i * 3);
+    }
+    await Bun.write(
+      join(root, "assets/walls.png"),
+      await sharp(walls, { raw: { width: 128, height: 64, channels: 3 } })
+        .png()
+        .toBuffer(),
+    );
+    // A linear term and a quadratic term with known cosine-convolved irradiance.
+    const bands = new Float32Array(128 * 64 * 4);
+    for (let y = 0; y < 64; y++) {
+      const latitude = ((y + 0.5) / 64 - 0.5) * Math.PI;
+      for (let x = 0; x < 128; x++) {
+        const z = Math.cos(latitude) * Math.sin(((x + 0.5) / 128 - 0.5) * 2 * Math.PI);
+        bands.set(
+          [1 + 0.6 * z, 1 + 0.6 * (3 * z * z - 1), 1 + 0.6 * Math.sin(latitude), 1],
+          (y * 128 + x) * 4,
+        );
+      }
+    }
+    const field = new DataTexture(bands, 128, 64, RGBAFormat, FloatType);
+    try {
+      await Bun.write(join(root, "assets/bands.exr"), await new EXRExporter().parse(field));
+    } finally {
+      field.dispose();
+    }
+  }
+  if (optics) {
+    for (const size of [16, 32]) {
+      const rows = ["LUT_3D_SIZE " + size];
+      for (let blue = 0; blue < size; blue++)
+        for (let green = 0; green < size; green++)
+          for (let red = 0; red < size; red++) {
+            const rgb = size === 16 ? [red, green, blue] : [blue, red, green];
+            rows.push(rgb.map((c) => c / (size - 1)).join(" "));
+          }
+      await Bun.write(join(root, "assets/grade" + size + ".cube"), rows.join("\n"));
+    }
+  }
+  if (gate) {
+    const { slidingGate } = await import("../../../tools/media/tests/gridFixture");
+    await Bun.write(join(root, "assets/gate.glb"), await slidingGate());
+  }
   if (landscape) {
     const { grove } = await import("../../../tools/media/tests/levelFixture");
     await Bun.write(join(root, "assets/grove.glb"), await grove());
@@ -149,6 +269,35 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
       join(root, "assets/grove.lod"),
       JSON.stringify({ source: "grove.glb", scene: "Bank", error: 0.01 }),
     );
+  }
+  if (streaming) {
+    for (const [name, background] of [
+      ["bank", "red"],
+      ["next-bank", "lime"],
+    ] as const) {
+      const sheet = sharp({ create: { width: 4, height: 4, channels: 4, background } });
+      await Bun.write(join(root, "assets", name + ".srgba.png"), await sheet.png().toBuffer());
+    }
+  }
+  if (transmission) {
+    const { transmissionGrid } = await import("../../../tools/media/tests/transmissionFixture");
+    await Bun.write(join(root, "assets/glass.glb"), await transmissionGrid());
+  }
+  if (pbr) {
+    const { physicalGrid } = await import("../../../tools/media/tests/pbrFixture");
+    await Bun.write(join(root, "assets/film.glb"), await physicalGrid(32));
+    await Bun.write(join(root, "assets/film-small.glb"), await physicalGrid(2));
+    const row = async (name: string, rgb: number[]) => {
+      const bytes = await sharp(Buffer.from(rgb), {
+        raw: { width: rgb.length / 3, height: 1, channels: 3 },
+      })
+        .png()
+        .toBuffer();
+      await Bun.write(join(root, "assets", name + ".png"), bytes);
+    };
+    await row("material-rgb", [128, 151, 78]);
+    await row("material-black", [0, 0, 0]);
+    await row("two-lights", [48, 96, 240, 240, 64, 32]);
   }
   if (!astc && masks) {
     for (const test of masks.maskCases)
@@ -166,6 +315,22 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
         yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
         const project = yield* host.project.open(root);
         const assets = yield* host.service(AssetsServiceKey);
+        if (gate) {
+          yield* Effect.promise(async () => {
+            const { bakeVertexAnimation3D } = await import("@takten/media/model-bake");
+            const { file } = await assets.convert(
+              "gate.glb",
+              Bun.file(join(root, "assets/gate.glb")),
+              {
+                project,
+                target: "web",
+                readModelAnimation: true,
+              },
+            );
+            const bake = await bakeVertexAnimation3D(file, { clips: ["Open"], fps: 2 });
+            await Bun.write(join(temp, "gate.vat"), bake);
+          });
+        }
         if (fox) {
           const { file } = yield* Effect.promise(() =>
             assets.convert("Fox.glb", Bun.file(join(root, "assets/Fox.glb")), {
@@ -177,6 +342,17 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
           yield* Effect.promise(() =>
             Bun.write(join(temp, "fox-pose.json"), JSON.stringify(file.modelAnimation)),
           );
+          if (selected("spatial-batching-vat")) {
+            yield* Effect.promise(async () => {
+              const { bakeVertexAnimation3D } = await import("@takten/media/model-bake");
+              const bake = await bakeVertexAnimation3D(file, {
+                clips: ["Walk", "Run"],
+                fps: 48,
+                maxTextureSize: 1024,
+              });
+              await Bun.write(join(temp, "fox.vat"), bake);
+            });
+          }
         }
         return yield* Effect.promise(() =>
           assets.publish(project, "web", out, { hashNames: false }),
@@ -188,7 +364,26 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
     if (!published.regions[`${name}.png`])
       throw new Error(`"${name}" did not end up on an atlas page`);
   }
-  return published;
+  const damagePanoramas = panoramas && selected("spatial-environment");
+  if (!streaming && !damagePanoramas) return published;
+  // Corrupt delivered copies only after the compiler has validated the originals.
+  // A combined run needs all selected groups in the same manifest.
+  const files = { ...published.files };
+  if (streaming) {
+    const source = await Bun.file(join(out, files["bank.srgba.png"]!)).bytes();
+    const broken = "bad-bank.srgba.png";
+    await Bun.write(join(out, broken), source.subarray(0, -1));
+    files[broken] = broken;
+  }
+  if (damagePanoramas) {
+    for (const name of ["sun.hdr", "room.exr"]) {
+      const path = "damaged-" + name;
+      const encoded = await Bun.file(join(out, files[name]!)).bytes();
+      files[path] = path + ".bin";
+      await Bun.write(join(out, files[path]), encoded.subarray(0, -1));
+    }
+  }
+  return { ...published, files };
 }
 
 await using folder = await temporaryFolder("engine-pixels-");
@@ -206,11 +401,84 @@ const { promise: report, resolve } = Promise.withResolvers<Report>();
 const release = encounter || options.compare || positionals[0]?.startsWith("spatial") === true;
 async function spatialFixtures(): Promise<Record<string, string>> {
   const fixtures: Record<string, string> = {};
+  if (selected("spatial-landscape")) {
+    fixtures.TEST_VEIN = JSON.stringify(
+      compileSpatialShaderSource(
+        `// @spatial opaque
+// @uniform gap: f32
+fn effect(uv: vec2f) -> vec4f {
+  let texel = map(uv);
+  if (uv.x < gap) { discard; }
+  return texel * vec4f(1.0, 0.0, 0.0, 1.0);
+}`,
+        "scratch/vein.shader.wgsl",
+      ),
+    );
+    const names = Array.from({ length: 22 }, (_, i) => "band" + i);
+    const fields = names.map((name) => "// @uniform " + name + ": f32").join("\n");
+    const program = [
+      "// @post scene",
+      fields,
+      "fn effect(uv: vec2f) -> vec4f {",
+      "  let weight = (" + names.join(" + ") + ") / 22.0;",
+      "  return vec4f(weight, 1.0 - weight, 0.0, 1.0);",
+      "}",
+    ].join("\n");
+    fixtures.TEST_BANDS = JSON.stringify(
+      compilePlanarShaderSource(program, "scratch/bands.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-astc")) {
+    fixtures.TEST_POST_MAP = JSON.stringify(
+      compilePlanarShaderSource(
+        `// @post scene
+fn effect(uv: vec2f) -> vec4f {
+  let a = map(uv);
+  let b = textureSampleLevel(uMap, uMapSampler, uv, 1.0);
+  return vec4f(a.r, b.r, a.g, 1.0);
+}`,
+        "scratch/associated.shader.wgsl",
+      ),
+    );
+  }
+  if (selected("spatial-optics")) {
+    fixtures.TEST_SCENE_FILTER = JSON.stringify(
+      compilePlanarShaderSource(
+        `// @post scene
+// @uniform gain: f32
+// @uniform bias: vec3f
+fn effect(uv: vec2f) -> vec4f {
+  let c = source(uv);
+  return vec4f(c.rgb * gain + bias * c.a, c.a);
+}`,
+        "scratch/grade.shader.wgsl",
+      ),
+    );
+    fixtures.TEST_SCENE_ROOF = JSON.stringify(
+      compilePlanarShaderSource(
+        `// @post scene
+fn sampleRoof(uv: vec2f) -> DepthInput { return worldPosition(uv); }
+fn effect(uv: vec2f) -> vec4f {
+  let roof = sampleRoof(uv);
+  if (!roof.valid) { return vec4f(0.0,0.0,1.0,1.0); }
+  let reprojection = vec2f(roof.world.x,-roof.world.y) * 0.5 + 0.5;
+  let delta = abs((reprojection - uv) * uSize);
+  return vec4f(select(0.0,1.0,max(delta.x,delta.y) < 0.5),select(0.0,1.0, abs(roof.world.z) < 0.001),0.0,1.0);
+}`,
+        "scratch/roof.shader.wgsl",
+      ),
+    );
+  }
   if (masks)
     fixtures.TEST_LIGHTING_MASKS = JSON.stringify(
       masks.maskCases.map(({ name, covered }) => ({ name, covered })),
     );
-  if (selected("spatial-lighting-room") || selected("spatial-outlines")) {
+  if (
+    selected("spatial-lighting-room") ||
+    selected("spatial-outlines") ||
+    selected("spatial-pick-batch") ||
+    selected("spatial-landscape")
+  ) {
     const shutter = (mode: "pbr" | "opaque") => `// @spatial ${mode}
 // @uniform gap: f32
 fn effect(uv: vec2<f32>) -> vec4<f32> {
@@ -262,6 +530,18 @@ fn terrainWeights(paint: vec3f, elevation: f32, slope: f32) -> vec4f {
 }`;
     fixtures.TEST_GROUND = JSON.stringify(
       compileSpatialShaderSource(material, "scratch/ground.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-ground")) {
+    fixtures.TEST_BANK = JSON.stringify(
+      compileSpatialShaderSource(
+        `// @spatial terrain
+fn terrainWeights(paint: vec3f, elevation: f32, slope: f32) -> vec4f {
+  let wear = smoothstep(0.06, 0.34, paint.r);
+  return vec4f(wear, 1.0 - wear, slope, max(elevation, 0.0));
+}`,
+        "scratch/bank.shader.wgsl",
+      ),
     );
   }
   if (selected("spatial-shores")) {
@@ -383,6 +663,7 @@ fn emission(uv: vec2<f32>) -> vec3<f32> {
     selected("spatial-lighting-clusters") ||
     selected("spatial-shadows-cascades") ||
     selected("spatial-contact") ||
+    selected("spatial-scattering") ||
     selected("spatial-blends") ||
     selected("spatial-startup") ||
     selected("spatial-scene-atmosphere")
@@ -393,6 +674,20 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
 }`;
     fixtures.TEST_SHADOW_RECEIVER = JSON.stringify(
       compileSpatialShaderSource(receiver, "scratch/shadow-receiver.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-shading") || selected("spatial-scattering")) {
+    fixtures.TEST_SHADING = JSON.stringify(
+      compileSpatialShaderSource(
+        `// @spatial pbr
+fn effect(uv:vec2<f32>)->vec4<f32>{return vec4<f32>(0.8,0.8,0.8,1.0);}
+fn materialFactors(uv:vec2<f32>)->vec2<f32>{return vec2<f32>(0.08,1.0);}
+fn tangentNormal(uv:vec2<f32>)->vec3<f32>{
+  let p=uv*vec2<f32>(512.0,256.0);
+  return vec3<f32>(0.18*sin(p.x*0.72)*cos(p.y*0.6),0.0,1.0);
+}`,
+        "scratch/shading.shader.wgsl",
+      ),
     );
   }
   if (selected("spatial-device")) {
@@ -492,6 +787,19 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
     );
     fixtures.TEST_FOOTPRINT = JSON.stringify(
       compileSpatialShaderSource(footprint, "scratch/footprint.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-transparency")) {
+    fixtures.TEST_FROST = JSON.stringify(
+      compileSpatialShaderSource(
+        `// @spatial opaque
+// @uniform lod: f32
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let gap = sourceGap(screenUv);
+  return sceneColorLod(screenUv, lod) * clamp(gap * 2.0, 0.0, 1.0);
+}`,
+        "scratch/frost.shader.wgsl",
+      ),
     );
   }
   if (selected("spatial-blends")) {
@@ -629,7 +937,22 @@ const built = await Bun.build({
   entrypoints: [join(import.meta.dir, "page.ts")],
   target: "browser",
   define: {
+    TEST_PARTICLE_RECIPE: fixtureTexture
+      ? JSON.stringify(JSON.parse(await Bun.stdin.text()))
+      : "undefined",
     TEST_PARITY_SIZE: JSON.stringify(paritySize),
+    TEST_FRAME_HOST: JSON.stringify(
+      options.perf
+        ? {
+            ...hostInfo(),
+            arch: process.arch,
+            revision: Bun.spawnSync(["git", "rev-parse", "HEAD"]).stdout.toString().trim(),
+            lockfileHash: new Bun.CryptoHasher("sha256")
+              .update(await Bun.file(join(import.meta.dir, "../../../../bun.lock")).bytes())
+              .digest("hex"),
+          }
+        : {},
+    ),
     ...(await spatialFixtures()),
     TEST_ENCOUNTER: JSON.stringify(encounter),
     "import.meta.env.PLATFORM": JSON.stringify("web"),
@@ -666,11 +989,13 @@ if (
   lighting ||
   probeChecks ||
   selected("spatial-lighting-views") ||
-  selected("spatial-lighting-room")
+  selected("spatial-lighting-room") ||
+  selected("spatial-batching-static")
 ) {
-  const { bakePanel, bakeWall } = await import("./lightingBake");
+  const { bakePanel, bakeWall, signedProbe } = await import("./lightingBake");
   await Bun.write(join(temp, "files/red.probes"), bakePanel(0xff2010, true));
   if (probeChecks) {
+    await Bun.write(join(temp, "files/signed.probes"), signedProbe());
     await Bun.write(join(temp, "files/wall.probes"), bakeWall());
     await Bun.write(join(temp, "files/open.probes"), bakePanel(0xff2010, false));
     await Bun.write(join(temp, "files/blue.probes"), bakePanel(0x1020ff, true));
@@ -684,7 +1009,7 @@ using server = Bun.serve({
     "/": new Response(`<!doctype html><body><script type="module" src="/page.js"></script>`, {
       headers: {
         "content-type": "text/html",
-        ...((measureEffects || encounter || lighting) && {
+        ...(options.perf && {
           "Cross-Origin-Opener-Policy": "same-origin",
           "Cross-Origin-Embedder-Policy": "require-corp",
         }),
@@ -700,6 +1025,8 @@ using server = Bun.serve({
     "/published.json": Response.json(published),
     "/atlas-plan.json": Response.json(atlasPlan ?? null),
     "/fox-pose.json": () => new Response(Bun.file(join(temp, "fox-pose.json"))),
+    "/fox.vat": () => new Response(Bun.file(join(temp, "fox.vat"))),
+    "/gate.vat": () => new Response(Bun.file(join(temp, "gate.vat"))),
     "/encounter.json": Response.json(fixture ?? null),
     "/astc.json": Response.json({
       ...astc,
@@ -744,9 +1071,13 @@ for (const { ok, name, detail } of result.checks) {
 for (const error of result.errors) print(`FAIL  ${error}`);
 const reportName = encounter
   ? "encounter"
-  : lighting || positionals[0]?.includes("lighting")
-    ? "lighting"
-    : undefined;
+  : positionals[0] === "spatial-streaming"
+    ? "streaming"
+    : lighting ||
+        positionals[0]?.includes("lighting") ||
+        positionals[0]?.startsWith("spatial-shadows")
+      ? "lighting"
+      : undefined;
 if (result.perf && (!reportName || options.out === undefined))
   print(JSON.stringify(result.perf, undefined, 1));
 if (options.out !== undefined) {
@@ -755,9 +1086,9 @@ if (options.out !== undefined) {
   if (reportName) {
     const { checks, errors, perf } = result;
     const path = join(options.out, reportName + ".json");
-    const host = reportName === "lighting" ? hostInfo() : undefined;
+    const host = encounter ? undefined : hostInfo();
     await Bun.write(path, JSON.stringify({ host, checks, errors, perf }, null, 2));
-    print(`${encounter ? "Performance" : "Lighting"} report written to ${path}`);
+    print(`${reportName} report written to ${path}`);
   }
   for (const [name, png] of Object.entries(result.shots)) {
     await Bun.write(join(options.out, `${name}.png`), await (await fetch(png)).bytes());

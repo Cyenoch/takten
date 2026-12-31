@@ -71,11 +71,10 @@ export function createControl(
     0,
     ...Object.values(definitions).map((event) => Object.keys(event.fields).length),
   );
-  const maxEvents = Math.min(512, Math.floor(budget.bytes / 2 / (512 + maxFields * 64)));
-  const maxHistory = Math.min(
-    budget.samples,
-    Math.floor(budget.bytes / 2 / (256 + doc.layers.length * 64 + Object.keys(fields).length * 64)),
-  );
+  const eventBytes = 512 + maxFields * 64;
+  const checkpointBytes = 256 + doc.layers.length * 64 + Object.keys(fields).length * 64;
+  const maxEvents = Math.min(512, Math.floor(budget.bytes / 2 / eventBytes));
+  const maxHistory = Math.min(budget.samples, Math.floor(budget.bytes / 2 / checkpointBytes));
   const target = options.anchor === undefined ? undefined : { ...options.anchor };
   if (target) {
     const r = new DataReader(target, file + " play.anchor").only(
@@ -189,6 +188,7 @@ export function createControl(
   function capture() {
     if (state === "retired") return;
     const checkpoint = {
+      estimatedHistoryBytes: 0,
       age,
       real,
       scaled,
@@ -211,6 +211,8 @@ export function createControl(
     history.push(checkpoint);
     while (history.length > maxHistory || age - history[0]!.age > budget.seconds) history.shift();
     while (events.length && reached(history[0]!.age, events[0]!.time + maxDuration)) events.shift();
+    checkpoint.estimatedHistoryBytes =
+      history.length * checkpointBytes + events.length * eventBytes;
   }
   capture();
   function at(seconds: number) {

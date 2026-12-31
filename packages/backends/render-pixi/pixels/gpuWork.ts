@@ -1,6 +1,4 @@
-import { BufferUsage } from "pixi.js";
-
-import { gpuDurationMs } from "../src/gpuStats";
+import type { RenderApi, FrameDiagnosticHandle } from "@takten/render";
 import { BACKEND, type Scene } from "./scene";
 
 type Method = (this: unknown, ...args: never[]) => unknown;
@@ -166,67 +164,23 @@ export class GpuWorkCounter {
   }
 }
 
-const MAX_PASSES = 64;
-/** `GPUMapMode.READ`, which the types of the API leave out. */
-const MAP_READ = 1;
-
-/**
- * GPU time of a WebGPU frame: every render pass says when it began and ended. Passes overlap on the GPUs of phones and
- * Macs, so it is the time in which at least one ran. The device needs `timestamp-query`.
- */
-export class GpuTimer {
-  private readonly set: GPUQuerySet;
-  private readonly resolved: GPUBuffer;
-  private readonly read: GPUBuffer;
-  private readonly original = GPUCommandEncoder.prototype.beginRenderPass;
-  private passes = 0;
-
-  constructor(private readonly device: GPUDevice) {
-    const size = MAX_PASSES * 2 * 8;
-    this.set = device.createQuerySet({ type: "timestamp", count: MAX_PASSES * 2 });
-    this.resolved = device.createBuffer({
-      size,
-      usage: BufferUsage.QUERY_RESOLVE | BufferUsage.COPY_SRC,
-    });
-    this.read = device.createBuffer({
-      size,
-      usage: BufferUsage.MAP_READ | BufferUsage.COPY_DST,
-    });
-    const { set, original } = this;
-    const next = () => this.passes++;
-    GPUCommandEncoder.prototype.beginRenderPass = function (descriptor) {
-      const at = next() * 2;
-      if (at >= MAX_PASSES * 2) throw new Error(`[pixels] more than ${MAX_PASSES} passes`);
-      const timestampWrites = {
-        querySet: set,
-        beginningOfPassWriteIndex: at,
-        endOfPassWriteIndex: at + 1,
-      };
-      return original.call(this, { ...descriptor, timestampWrites });
-    };
-  }
-
-  /** Milliseconds of the passes since the last call. */
-  async take(): Promise<number> {
-    const { device, passes } = this;
-    this.passes = 0;
-    const encoder = device.createCommandEncoder();
-    encoder.resolveQuerySet(this.set, 0, passes * 2, this.resolved, 0);
-    encoder.copyBufferToBuffer(this.resolved, 0, this.read, 0, passes * 16);
-    device.queue.submit([encoder.finish()]);
-    await this.read.mapAsync(MAP_READ, 0, passes * 16);
-    try {
-      return gpuDurationMs(new BigUint64Array(this.read.getMappedRange(0, passes * 16)));
-    } finally {
-      this.read.unmap();
+/** Read the same issued sample as the frame debugger without submitting another frame. */
+export async function measuredFrame(render: RenderApi, handle: FrameDiagnosticHandle) {
+  try {
+    const report = handle.consume();
+    if (!report) throw new Error("The measured frame was not submitted");
+    if (report.gpuUnavailable === "pending") {
+      await new Promise<void>((resolve) => {
+        const stop = render.onGpuTiming(() => {
+          if (report.gpuUnavailable === "pending") return;
+          stop();
+          resolve();
+        });
+      });
     }
-  }
-
-  stop(): void {
-    GPUCommandEncoder.prototype.beginRenderPass = this.original;
-    this.set.destroy();
-    this.resolved.destroy();
-    this.read.destroy();
+    return report;
+  } finally {
+    handle.cancel();
   }
 }
 

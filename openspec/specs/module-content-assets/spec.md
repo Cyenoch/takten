@@ -841,6 +841,25 @@ The target report SHALL show the cold download size of each remote subpackage an
 - **THEN** their individual cold downloads are 50 KiB and 60 KiB, the combined download is 70 KiB and the texture points to both groups
 - **AND** a separately shipped local copy counts once toward its local package even when its contents match the remote file
 
+### Requirement: Linear HDR Environment Asset Pipeline
+
+`@takten/assets`, `@takten/media`, and the 3D renderer MUST support `.hdr` (Radiance RGBE) and `.exr` linear high-dynamic-range environment assets with structural validation, linear float decoding, and explicit memory budget accounting.
+
+#### Scenario: HDR environment preserves luminance above unity
+
+- **WHEN** a project loads a `.hdr` or `.exr` environment asset into `Environment3D.image` or `Sky3D.image` on a host with `halfFloatTargets`
+- **THEN** the renderer uploads linear half-float (`RGBA16F`) texels preserving radiances above `1.0` for PMREM prefiltering and sky display, and records exact GPU bytes in the resource ledger
+
+#### Scenario: Malformed HDR or EXR asset fails explicitly with file context
+
+- **WHEN** build compilation or runtime loading encounters a truncated, unsupported compression, or non-finite `.hdr`/`.exr` payload
+- **THEN** the loader fails explicitly with the asset path and diagnostic reason rather than substituting silent black data
+
+#### Scenario: Hosts without half-float render targets use deterministic LDR fallback
+
+- **WHEN** a target device reports `halfFloatTargets === false`
+- **THEN** the renderer converts the HDR environment using a deterministic bounded exposure/RGBM-compatible range into `UnsignedByteType` targets so IBL remains finite and leak-free
+
 ### Requirement: Directional sprite frames
 
 Authors SHALL be able to derive a set of frames from selected model actions and an ordered list of headings. The set SHALL share an orthographic scale, ground pivot, canvas and padding across actions, headings and batches. Each frame SHALL identify its source revision, action, heading, sample time, duration and logical anchor.
@@ -872,3 +891,213 @@ A bake SHALL produce ordinary sprite textures and timed clips with a traceable r
 - **WHEN** an artist replaces an earlier export with fewer headings
 - **THEN** only obsolete files owned by the prior generation retire after successful publication
 - **AND** a write failure, edited output or changed source preserves the previous complete generation and identifies the conflict
+
+### Requirement: Quantized and Meshopt-Compressed Model Assets
+
+`@takten/media` and `@takten/assets` MUST support offline `KHR_mesh_quantization` and `EXT_meshopt_compression` with vertex-cache optimization during model compilation, recording both compressed transfer size and decoded GPU buffer size in `ModelDescriptor3D`.
+
+#### Scenario: Compiled model shrinks delivery bytes while preserving bounded vertex precision
+
+- **WHEN** `compileModel` compiles a rigid or skinned GLB with compression enabled
+- **THEN** vertex attributes are quantized within configured position/normal/UV tolerances, reordered for post-transform vertex cache locality, compressed with `EXT_meshopt_compression`, and validated by `gltf-validator`
+
+#### Scenario: Model descriptor tracks decoded device bytes accurately
+
+- **WHEN** a Meshopt-compressed model is loaded at runtime
+- **THEN** `ModelBudget` reserves transfer bytes from the compressed buffer size and GPU device bytes from the uncompressed accessor byte size declared in the descriptor
+
+### Requirement: Deterministic Offline MikkTSpace Tangent Generation
+
+Model compilation MUST generate deterministic `TANGENT` attributes using MikkTSpace for normal-mapped triangle primitives that supply `POSITION`, `NORMAL`, and `TEXCOORD_0` without an authored `TANGENT` attribute.
+
+#### Scenario: Normal-mapped mesh without tangents receives MikkTSpace tangents at build time
+
+- **WHEN** `compileModel` processes a normal-mapped primitive lacking `TANGENT`
+- **THEN** the compiled primitive includes a validated unit `VEC4` `TANGENT` attribute (with handedness in `.w`) identical across repeated builds
+
+#### Scenario: Existing authored tangents are preserved intact
+
+- **WHEN** an input GLB primitive already provides valid `TANGENT` data
+- **THEN** `compileModel` preserves the authored tangents without overwriting them
+
+### Requirement: Expanded glTF 2.0 PBR Material Profile
+
+The model profile (`packages/tools/media/src/models/profile.ts`) MUST accept `KHR_materials_ior`, `KHR_materials_specular`, `KHR_materials_sheen`, `KHR_materials_iridescence`, `KHR_materials_anisotropy`, `KHR_materials_transmission`, and `KHR_materials_volume`, while splitting shared textures whose color and linear-data roles conflict.
+
+#### Scenario: Shared texture across sRGB and linear PBR extension slots is split automatically
+
+- **WHEN** a glTF material references the same texture index in both an sRGB slot (such as `sheenColorTexture` or `specularColorTexture`) and a linear data slot (such as `sheenRoughnessTexture` or `anisotropyTexture`)
+- **THEN** `splitTextureRoles` assigns distinct texture indices so runtime color-space bindings never conflict
+
+#### Scenario: Unsupported or external-URI extensions continue to fail explicitly
+
+- **WHEN** an input model declares an unapproved glTF extension or an extension with external URIs
+- **THEN** `checkProfile` rejects the model with the exact JSON pointer and extension name
+
+### Requirement: Voxel PBR Swatches and Offline Baked Corner AO
+
+The `.voxel` schema and GLB exporter MUST support optional per-swatch PBR properties (`roughness`, `metalness`, `emissive`, `emissiveIntensity`) and opt-in deterministic 8-neighbor corner ambient occlusion with anisotropy-free quad triangulation.
+
+#### Scenario: Matte-only voxel assets preserve existing single-atlas output
+
+- **WHEN** a `.voxel` document uses only plain `#rrggbb` hex palette entries and disables baked corner AO
+- **THEN** `encodeVoxel` emits a single albedo PNG atlas without extra metallic-roughness or emissive textures
+
+#### Scenario: Metallic and emissive voxel swatches pack compact PBR maps
+
+- **WHEN** a `.voxel` palette specifies non-default `roughness`, `metalness`, or `emissive` on one or more swatches
+- **THEN** `encodeVoxel` emits matching packed `metallicRoughnessTexture` (G=roughness, B=metalness) and/or `emissiveTexture` atlases with `KHR_materials_emissive_strength` when `emissiveIntensity > 1`
+
+#### Scenario: Baked voxel corner AO flips quad diagonals to prevent shading anisotropy
+
+- **WHEN** baked corner AO is enabled during voxel meshing
+- **THEN** each face corner evaluates deterministic 8-neighbor occlusion (`side1 && side2 ? 0 : 3 - (side1 + side2 + corner)`), greedy merging merges only AO-compatible cells, and each quad splits along the diagonal minimizing occlusion anisotropy
+
+### Requirement: Offline normal-variance roughness mipmap prefiltering
+
+When `@takten/media` prepares 3D textures or glTF model materials with pre-baked mipmaps that pair a tangent-space normal map with a metallic-roughness map, the pipeline SHALL support deterministic offline variance prefiltering that measures each normal mip level's sub-texel mean vector length before renormalization and folds the lost normal variance into the paired roughness mip levels. Color mipmap chains SHALL downsample in linear light before transfer encoding.
+
+#### Scenario: Paired high-frequency normal and smooth roughness maps across mip levels
+
+- **WHEN** a 3D material pairs a high-frequency checkerboard-bump normal map with a uniform low-roughness (`0.1`) metallic-roughness map and enables mipmap variance prefiltering across two repeated builds
+- **THEN** both builds emit identical deterministic bytes, base level `0` preserves the authored `0.1` roughness, coarser mip levels increase roughness monotonically according to sub-texel normal dispersion, and flat normal regions keep their original roughness unchanged
+
+### Requirement: Pre-baked multi-mip compressed textures for 3D delivery
+
+`@takten/media/textures` and `@takten/media/models` SHALL support deterministic offline multi-mip ASTC encoding (`4x4` through `12x12`) for 3D color textures with linear-light mip downsampling and conventional image fallbacks. Loaders SHALL reject corrupt or truncated containers with the asset path before GPU upload, and residency accounting SHALL report actual compressed mip-chain bytes.
+
+#### Scenario: Build and validate a multi-mip NPOT 3D ASTC asset
+
+- **WHEN** a project configures `@takten/media/textures` with `mipmaps: true` and `block: "8x8"` for a 300×180 terrain texture and a glTF model color image, then builds twice
+- **THEN** both builds emit identical deterministic multi-mip compressed payloads covering every NPOT level down to `1x1` alongside their fallback images, a truncated payload fails load with the offending path, and numeric data maps reject large-block lossy compression rules
+
+### Requirement: Generated rigid model levels
+
+A project SHALL be able to derive a cheaper display model from a rigid GLB at build time. Development, checks and releases SHALL use the selected target's model bytes and the declared reduction settings. A recipe MAY select a single scene. The generated model SHALL preserve the selected nodes, placement pivots, material selectors, part selections, instance order and transforms. Collision, navigation, authoring and exact inspection SHALL continue to use the original geometry.
+
+#### Scenario: A tree and a selectable prop share a model
+
+- **WHEN** a scene requests a reduced level for a repeated tree beside a merged prop with named triangle ranges
+- **THEN** the base uses fewer submitted triangles, preserves every instance and exposes the same selectable parts and material slots
+- **AND** the selected near geometry, transformed simulation surfaces and source document retain their original values
+
+#### Scenario: A source or recipe changes
+
+- **WHEN** a source, an effective target override or a reduction setting changes during development
+- **THEN** the next successful build publishes the matching descriptor and private buffers together and rechecks the selected pair
+- **AND** a failed replacement keeps the previous complete generation available
+
+### Requirement: Coverage and error of generated levels
+
+A generated level SHALL preserve the UV mapping, alpha cutoff, vertex alpha and geometry of masked cutouts, the complete geometry of blended surfaces and the local heights of foliage anchors. The build SHALL certify geometric deviation in both directions for the selected surfaces in model metres, including instance scale. Invalid selectors, unsupported deformation and failed certification SHALL identify the relevant asset and binding before publication.
+
+#### Scenario: Cutouts share a batch with solid branches
+
+- **WHEN** a subtree with folded leaf cards, solid branches, normalized colors, instanced transforms and a separate translucent slot is reduced
+- **THEN** the cards retain their texture samples and holes, translucent triangles stay in source order and surviving vertices retain their original attributes
+- **AND** a branch outside the declared error bound in either direction cannot be published as a valid reduction
+
+#### Scenario: Nearby copies overlap
+
+- **WHEN** an instanced primitive in a generated model exceeds the distance bound but a different instance covers that location
+- **THEN** verification fails for the offending instance and identifies its scene binding
+
+#### Scenario: A source cannot provide the requested level
+
+- **WHEN** a recipe names an unavailable source, a deforming mesh or a model with no eligible reduction
+- **THEN** the build reports the model and reason and leaves the original source intact
+
+### Requirement: Bake lighting from resolved scene inputs
+
+Authors SHALL be able to produce a directional shadow field or a diffuse probe field from explicit stationary inputs in one scene revision. The bake SHALL honor selected model scenes, placements, applicable surface settings and emitter transforms. A selected input the baker cannot represent SHALL be identified before publication.
+
+#### Scenario: Two occurrences of one model
+
+- **WHEN** two differently transformed instances share a model and one overrides a material, and the author selects both for a probe centered in a rotated room
+- **THEN** the result matches an offline bake of both effective surfaces and lights in the volume's local frame, including the override
+- **AND** changing only lamp intensity reuses the surface capture while updating the irradiance
+
+#### Scenario: Check a directional field
+
+- **WHEN** an author bakes a roof and a doorway for a directional light from a scene with unsaved placement changes
+- **THEN** the shadow field uses those world placements and agrees with the selected light direction, texel size and height unit across the doorway
+- **AND** repeating the bake after saving the same inputs yields equivalent field samples
+
+### Requirement: Model load admission
+
+Model loads SHALL wait for available concurrency without a limit on the number of queued groups. A waiting request SHALL consume neither an active load permit nor a model byte reservation.
+
+#### Scenario: Request a large model catalog
+
+- **WHEN** a scene and a preparation scope request overlapping sets of models that fit the byte budgets and exceed the available load permits
+- **THEN** each distinct model revision loads once, at most `maxLoads` models load at a time and all retained requests complete as permits become available
+
+#### Scenario: Change scenes and supersede queued work
+
+- **WHEN** a scene releases its last interest in a waiting model or a newer revision supersedes a queued replacement
+- **THEN** the abandoned request performs no model I/O, surviving consumers keep their shared requests and the next scene can use the released capacity
+
+### Requirement: Scoped spatial prefetch and bounded residency
+
+The asset service SHALL combine visible, shadow, preparation and speculative demand by source revision. It SHALL bound concurrent loads, reserved and resident bytes and uploads per frame across consumers. Each request SHALL be cancellable independently. Eviction SHALL be restricted to unreferenced resources. Reports SHALL expose demand, actual usage, reservations, peaks, refusals and release reasons.
+
+#### Scenario: Prepare a large view over multiple transfer slices
+
+- **WHEN** required models, including multiple uses of one source, span many upload slices
+- **THEN** preparation SHALL share uploaded resources and resume pending transfers without resampling every visible actor for each slice
+- **AND** it SHALL check cancellation and device ownership after yielding and refresh the view from live components before compilation
+
+#### Scenario: Prepare after displaying a view
+
+- **WHEN** a temporary scene prepares several slices of models on the same device as a displayed scene
+- **THEN** both scenes reuse completed transfers, including those made before the temporary scene existed
+- **AND** the first live frame can publish all prepared models without paying for their transfers again
+- **AND** a live frame supersedes suspended preparation on the live scene while an independent temporary scene can continue
+
+#### Scenario: Retire a scene after its presentation has been released
+
+- **WHEN** the rollback window closes after the last presentation reader has released a source
+- **THEN** the scene manager identifies outgoing and retained handles without starting transfers
+- **AND** a later visit loads the mandatory base again while unused detail stays deferred
+
+#### Scenario: Cancel one of two readers
+
+- **WHEN** opposing cameras request the same deferred level, one turns away during decoding and a held target retains the previous version
+- **THEN** the shared dependency loads once, the remaining request completes, the held reader retains its version and removing the final consumer releases each owned resource once after outstanding reads retire
+
+#### Scenario: Leave before completion
+
+- **WHEN** the last requester cancels, exits its scene or closes its scope while a package, image or upload is pending
+- **THEN** queued work stops, cancellable work is interrupted and any late completion releases its resources without publishing, reviving an owner or disturbing an independent request
+
+#### Scenario: Fill the budget during refinement
+
+- **WHEN** two views, a preparation set and speculative neighbors compete under a constrained profile, including one payload larger than the frame upload allowance
+- **THEN** required coverage takes precedence, shared storage counts once and the recorded high-water marks including temporary and retiring versions stay within the configured limits
+- **AND** the large transfer spans bounded submissions or reports its required and available capacity, and a refused refinement can proceed after capacity returns
+
+### Requirement: Atomic spatial representation publication
+
+A level or replacement SHALL become selectable at a presentation boundary only with its complete, compatible dependency set and current device resources. While data is missing or rejected, each affected view SHALL retain valid coverage from a previous complete selection or a declared resident base. Missing mandatory coverage SHALL prevent initial publication with a located error.
+
+#### Scenario: Deliver connected levels out of order
+
+- **WHEN** geometry arrives before a required texture and the connecting terrain edge, and a replacement overtakes the request but fails validation
+- **THEN** live views retain complete surfaces without a gap, partial material or duplicate geometry, the failure identifies the affected version and the late request cannot replace it
+- **AND** the next successful revision becomes eligible for all refreshing views together while a held view keeps its published sample
+
+#### Scenario: Recreate the device during a swap
+
+- **WHEN** a graphics device is replaced while an upload is pending and a newer complete source is available
+- **THEN** old device work cannot publish, the first recovered picture uses compatible resources from the current revision or reports unavailable coverage, and simulation continues independently
+
+#### Scenario: Reject an incomplete base
+
+- **WHEN** a required base fails decoding or its smallest complete representation exceeds the available budget
+- **THEN** initial readiness fails with the group, dependency and cause or required and available bytes, and any earlier valid presentation remains usable
+
+#### Scenario: An editor vetoes a staged first load
+
+- **WHEN** a tool withdraws a candidate at the publication boundary and its cancellation callback throws
+- **THEN** the registry releases the candidate, records the failure and settles waiting readers with the asset path and cause
+- **AND** if the callback started a newer load or installed a value synchronously, the waiting readers follow that successor and the cleanup error cannot replace it

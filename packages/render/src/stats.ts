@@ -33,12 +33,12 @@ export interface RenderStats {
 
 export const emptyStats = (): RenderStats => ({
   draws: 0,
+  indirectDraws: 0,
   vertices: 0,
   passes: 0,
   targetSwitches: 0,
   maskSwitches: 0,
   uploadBytes: 0,
-  textureUploads: undefined,
   textureBytes: 0,
   targetBytes: 0,
   programsCompiled: 0,

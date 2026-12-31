@@ -153,8 +153,10 @@ export default definePlugin({
   name: "pending-model-refresh",
   layer: () => Layer.effectDiscard(Effect.gen(function* () {
     const hooks = globalThis.__modelRefresh;
-    hooks.entered();
-    yield* Effect.promise(() => hooks.wait);
+    if (hooks) {
+      hooks.entered();
+      yield* Effect.promise(() => hooks.wait);
+    }
     return yield* Effect.fail(new Error("Model plugin failed"));
   })),
 });`;
@@ -297,6 +299,12 @@ export default definePlugin({
 
     head.palette.crown = "#57A345";
     await Bun.write(source, JSON.stringify(head));
+    // A model save can arrive in its own watch batch while the plugin is still broken.
+    expect(await next()).toBe(RELOAD);
+    const blocked = await server.get("/");
+    expect(blocked.status).toBe(500);
+    expect(await blocked.text()).toContain("Model plugin failed");
+    expect(await asset(model)).toEqual(restored);
     await Bun.write(
       plugin,
       `import { definePlugin } from "@takten/tools-host";

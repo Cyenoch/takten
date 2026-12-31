@@ -220,6 +220,32 @@ Add `"shadowMap":true` alongside `"light"` to include 64 × 64 depth previews fo
 
 Use `--max-omitted-lights` for local light budget drops, `--max-suppressed-lights` for missing mandatory coverage, `--max-static-shadow-redraws` for local lights that redraw static casters and `--max-light-upload-bytes` for direct table transfers. Each limit applies to the sum across refreshed views at each step. MCP `audit_render` accepts `lighting`, `lightingPixel` as an object and the corresponding `maxLightVisibility`, `maxOmittedLights`, `maxSuppressedLights`, `maxStaticShadowRedraws` and `maxLightUploadBytes` fields.
 
+### Reviewing collision recipes
+
+Enable [`@takten/media/collision`](../media/README.md#taktenmediacollision). Save requests outside the game directory so editing them preserves the project revision. Use `{"file":"collision/column.collision.json"}` for a single saved placement. This `review.json` refreshes that placement and attaches a ramp to the same prefab.
+
+```json
+{
+  "recipes": [
+    { "file": "collision/column.collision.json" },
+    {
+      "file": "collision/gangway.collision.json",
+      "destination": { "file": "prefabs/dock.prefab", "body": "dock" }
+    }
+  ]
+}
+```
+
+```fish
+takten collision preview review.json ./game --source session --json
+takten collision inspect detail.json ./game --source session --json
+takten collision accept accept.json ./game --source session --json
+```
+
+MCP accepts the same objects through `collision.preview`, `collision.inspect` and `collision.accept`. For `detail.json`, add `"topic": "geometry"`, `"focus": "collision/column.collision.json"` and `"limit": 1` to the review. Pass `nextCursor` as `cursor` to continue. Geometry rows identify the recipe, part and offset. Use the full page in MCP `structuredContent`.
+
+For `accept.json`, add the preview's `revision` as `expectedRevision` and the entire `candidateHash` as `expectedCandidateHash` to the original review. Resolve issues and preview again if any input changes. Use `--source disk` throughout to review saved inputs. Session acceptance leaves one unsaved edit. Use `list` and `save` to save the reviewed files and any edited source models together.
+
 ### Inspecting 3D physics
 
 Use `takten query physics3d.inspect [dir]` or MCP `physics3d.inspect`. The default `shapes` query reads the selected document. Each collider includes its resolved prefab ID, nearest body, world pose, shape, geometry name and layer bits. A joint includes both resolved body IDs, local settings and world anchors. Check `diagnostics` for invalid overrides. Use `--scene` to select a file and `--expected-revision` to pin the project. Planar overlaps use `physics.overlaps`.

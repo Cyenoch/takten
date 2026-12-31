@@ -1,5 +1,6 @@
 import {
   type Camera,
+  DepthStencilFormat,
   DepthTexture,
   FloatType,
   type Material,
@@ -7,6 +8,7 @@ import {
   type OrthographicCamera,
   type PerspectiveCamera,
   UnsignedIntType,
+  UnsignedInt248Type,
   type WebGLRenderer,
   WebGLCoordinateSystem,
 } from "three";
@@ -58,7 +60,20 @@ export function fallbackDepthTexture(material: Material) {
   return depthTexture;
 }
 
-export function spatialDepthTexture(width: number, height: number, reversedDepth: boolean) {
+export const stencilBits = { cutaway: 0x0f, silhouette: 0x10, subsurface: 0x40 } as const;
+
+export function spatialDepthTexture(
+  width: number,
+  height: number,
+  reversedDepth: boolean,
+  stencil = false,
+) {
+  if (stencil) {
+    // Explicit D24S8 avoids requiring the optional WebGPU depth32float-stencil8 feature.
+    const texture = new DepthTexture(width, height, UnsignedInt248Type);
+    texture.format = DepthStencilFormat;
+    return texture;
+  }
   return new DepthTexture(width, height, reversedDepth ? FloatType : UnsignedIntType);
 }
 

@@ -1155,8 +1155,8 @@ const createBuildService = (
           isTable ||
           document !== null ||
           file.endsWith(".motion3d.json") ||
-          (inAssets &&
-            (isAnimationAsset(file) || existsSync(join(project.root, ".takten/presentation.ts"))));
+          (inAssets && isAnimationAsset(file)) ||
+          ((inAssets || isShader) && existsSync(join(project.root, ".takten/presentation.ts")));
         if (doc) {
           inputs.add("documents");
         }
@@ -1325,6 +1325,7 @@ const createBuildService = (
                 if (
                   !compiledDocuments ||
                   (!compiledDocuments.effects.size &&
+                    !compiledDocuments.preparationGroups?.length &&
                     !configured.includedEffects?.length &&
                     ![...compiledDocuments.effectFiles.keys()].some((path) =>
                       path.endsWith(VFX_LIBRARY_SUFFIX),

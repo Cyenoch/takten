@@ -11,6 +11,7 @@ import {
   FiberMap,
   FiberSet,
   Option,
+  Scheduler,
   Schema,
   Scope,
 } from "effect";
@@ -47,6 +48,16 @@ export interface MissingAsset {
   readonly path: string;
   /** "it is still loading", or the error. */
   readonly reason: string;
+}
+
+/** A refused transfer can be reconsidered when its owner actually has room. */
+export class AssetCapacityError extends Error {
+  constructor(
+    message: string,
+    readonly canAdmit: () => boolean,
+  ) {
+    super(message);
+  }
 }
 
 /** The App lacks the plugin for these files. Waiting for them would never end. */
@@ -142,13 +153,36 @@ export interface LoadFailure {
   readonly state: "retrying" | "stopped" | "broken";
 }
 
+/** A loader reads the strongest current reader when a transfer slot opens. */
+export interface AssetDemand {
+  readonly priority: "required" | "preparation" | "detail" | "speculative";
+  readonly excess?: number;
+}
+
+const required: AssetDemand = { priority: "required" };
+const speculative: AssetDemand = { priority: "speculative" };
+const priority = { required: 0, preparation: 1, detail: 2, speculative: 3 };
+
+export function compareAssetDemand(a: AssetDemand, b: AssetDemand) {
+  const order = priority[a.priority] - priority[b.priority];
+  // Unbounded projections both report Infinity and must tie for path ordering.
+  if (order || a.excess === b.excess) return order;
+  return (b.excess ?? 0) - (a.excess ?? 0);
+}
+
 /** How a backend turns a path into something it can use. `T` never leaves the backend. */
 export interface AssetLoader<T, E = unknown, K extends string = string> {
   /**
    * A file that names others asks for them within `needs`, e.g. `needs(() => parse(text))`: `whenLoaded(handles)` then
    * waits for them as well. Only what is asked for before `needs` returns counts, so nothing is awaited in it.
    */
-  load(path: string, needs: <R>(ask: () => R) => R): Effect.Effect<T, E>;
+  load(
+    path: string,
+    needs: <R>(ask: () => R) => R,
+    demand?: () => AssetDemand,
+  ): Effect.Effect<T, E>;
+  /** The value left the current revision. A pinned reader can delay unload. */
+  retire?(value: T): void;
   unload(value: T): void;
   /**
    * Having this method means that values may be freed while the game runs. Only for what is seen or heard: the
@@ -172,6 +206,11 @@ export interface AssetLoader<T, E = unknown, K extends string = string> {
   /** Interrupt superseded or released reloads when the loader owns cleanup of partial results.
    * Otherwise let them finish and unload any stale value. */
   readonly interruptibleReload?: boolean;
+  /** Capture the active device before I/O and stage its candidate privately. */
+  stageReplacement?(previous: T): {
+    current(): boolean;
+    prepare(value: T, current: () => boolean): Promise<void>;
+  };
   /** At the frame boundary, before publishing a reload. Throw to retain the current value. */
   validateReplacement?(handle: number, value: T, related?: AssetReplacement<K>["related"]): void;
   /** What values have in common and can only be freed together: the image of several regions. Default: nothing. */
@@ -199,6 +238,7 @@ export interface LoaderBinding<T> {
 export interface AssetGroup {
   readonly id: string;
   readonly revision: string;
+  readonly priority?: "preparation" | "speculative";
   readonly roots: readonly { readonly asset: string; readonly path: string }[];
 }
 
@@ -291,7 +331,7 @@ export interface AssetsApi {
    * Keeps these assets and their current dependencies resident, including across replacements.
    * Restarts released files. Call the returned function to release this hold, e.g. on scene exit.
    */
-  retain(handles: Iterable<number>, speculative?: boolean): () => void;
+  retain(handles: Iterable<number>, demand?: AssetDemand): () => void;
   /**
    * Frees these assets and what they need, e.g. of a scene that was left, after a whole frame in which nothing used them;
    * those that were used in it stay. So does `keep`, e.g. the next scene, with what it needs, used or not. If some of
@@ -341,8 +381,14 @@ export interface AssetReplacement<K extends string = string> {
   ready(): void;
   commit(): boolean;
   failed(error: Error): void;
-  /** The loader or handle was released, or another request superseded this one. */
+  /** A veto, release or newer request discarded the candidate. A thrown error
+   * fails a waiting first read unless another request has taken ownership. */
   cancelled?(): void;
+}
+
+/** Each loader validates only the related data registered for its own asset kind. */
+export interface AssetGroupReplacement extends Omit<AssetReplacement, "related"> {
+  readonly related?: Partial<AssetReplacementMap>;
 }
 
 /** What `createAssets` gives to whoever runs the frames: `assetsPlugin`. */
@@ -352,11 +398,25 @@ export interface AssetRegistry extends AssetsApi {
   /** At the start of every frame. */
   advance(realSeconds: number): void;
   /**
+   * Wait for a tool's publication before admitting ordinary reads to the loader.
+   * A pending first read keeps its waiters and gives up its loader slot. A staged
+   * replacement supplies its own bytes. The newest registration wins and its
+   * cleanup only affects future reads.
+   */
+  deferLoad(handle: number, until: Effect.Effect<unknown, unknown>): () => void;
+  /**
    * For tools: the file changed, so everything made of it loads again, all regions of an image too. The old value is used
    * until the new one is there, and stays if that fails. False if the loader cannot reload this file or there is
    * no active handle for the staged data. A staged first load keeps waiters pending until `advance`.
    */
   reload<K extends string>(kind: K, file: string, replacement?: AssetReplacement<K>): boolean;
+  /** Replace an installed group at one frame boundary. All roots and texture regions must be current. */
+  reloadGroup(group: AssetGroup, replacement?: AssetGroupReplacement): boolean;
+}
+
+interface AssetReader {
+  readonly demand: AssetDemand;
+  readonly dependencies: Set<AssetEntry>;
 }
 
 interface AssetEntry {
@@ -366,6 +426,7 @@ interface AssetEntry {
   status: AssetStatus;
   /** Waiters follow this handle across superseded loads until publication, failure or release. */
   settled: Deferred.Deferred<void> | undefined;
+  deferral?: { readonly until: Effect.Effect<unknown, unknown> };
   /** Wakes a paused retry immediately when `retry(handle)` is called. */
   wakePause: (() => void) | undefined;
   /** Of the loader; only while loaded. */
@@ -374,7 +435,8 @@ interface AssetEntry {
   load: number;
   revision: number;
   speculative: boolean;
-  replacement: AssetReplacement | undefined;
+  readers?: Set<AssetReader>;
+  replacement: ReplacementBatch | undefined;
   failure: LoadFailure | undefined;
   /** Handles it asked for while it loaded. */
   needs: ReadonlySet<number>;
@@ -408,19 +470,31 @@ const hashKey = (key: string): number => hashString(key) & 0x7fff_ffff || 1;
 
 interface Starter {
   readonly loader: AssetLoader<unknown>;
-  start(entry: AssetEntry): void;
+  start(entry: AssetEntry, resumeRead?: Effect.Effect<unknown, unknown>): void;
   /** Loads a new value next to the one in use. */
-  replace(entry: AssetEntry, replacement?: AssetReplacement): void;
+  replace(entry: AssetEntry, replacement: ReplacementBatch): void;
   release(): void;
 }
 
 /** A value that takes the place of the old one. */
 interface Swap {
   readonly entry: AssetEntry;
-  readonly load: number;
+  readonly current?: () => boolean;
   readonly value: unknown;
   readonly needs: ReadonlySet<number>;
   readonly loader: AssetLoader<unknown>;
+}
+
+interface ReplacementBatch {
+  readonly group?: { name: string; related?: Readonly<Record<string, unknown>> };
+  readonly entries: readonly AssetEntry[];
+  readonly observer?: AssetReplacement;
+  /** A staged first load owns this read even if the tool unregisters before the frame. */
+  firstRead?: Effect.Effect<unknown, unknown>;
+  readonly swaps: Swap[];
+  readonly dependencies: Map<AssetEntry, { revision: number; load: number }>;
+  /** A loader that must finish its I/O can still stop waiting for other files. */
+  cancelled?: Deferred.Deferred<void>;
 }
 
 /** A call of `release`. */
@@ -445,6 +519,12 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     const fiberMap = yield* FiberMap.make<number>();
     const runInMap = yield* FiberMap.runtime(fiberMap)<never>();
     const runSwap = yield* FiberSet.makeRuntime<never>();
+    // Dispatch all starts from a single request turn together. Separate root
+    // fibers otherwise each schedule their own host task before admission.
+    const starts = (yield* Scheduler.Scheduler).makeDispatcher();
+    const nextLoad = Effect.callback<void>((resume) =>
+      starts.scheduleTask(() => resume(Effect.void), 0),
+    );
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         closed = true;
@@ -459,17 +539,18 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     const holds = new Set<readonly number[]>();
     // Ordinary holds follow reloads. A prepared reader pins the exact installed value.
     const pins = new Map<AssetEntry, Map<number, { readers: number; retire?: () => void }>>();
-    const retire = (entry: AssetEntry, unload: () => void) => {
+    const retire = <T>(entry: AssetEntry, loader: AssetLoader<T>, prior: T) => {
+      loader.retire?.(prior);
       const pin = pins.get(entry)?.get(entry.revision - 1);
-      if (pin) pin.retire = unload;
-      else unload();
+      if (pin) pin.retire = () => loader.unload(prior);
+      else loader.unload(prior);
     };
     let signals: RetrySignals | undefined;
     let leaving: Leaving[] = [];
     /** For the start of the next frame: in between, the last one may be drawn again with the old values. */
-    let swaps: Swap[] = [];
+    const ready = new Set<ReplacementBatch>();
     /** Of the file that asks for others right now. */
-    let asking: { needs: Set<number>; speculative: boolean } | undefined;
+    let asking: { needs: Set<number>; owner?: AssetEntry } | undefined;
     let frame = 0;
     let now = 0;
 
@@ -518,18 +599,88 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     };
 
     /** Invalidate the load before interrupting it. Its successor owns any pending waiters. */
-    const abandon = (entry: AssetEntry): number => {
-      const next = ++entry.load;
+    const detach = (entry: AssetEntry, next?: ReplacementBatch) => {
+      const { replacement } = entry;
+      entry.replacement = next;
+      entry.load++;
       discardRequest(entry);
       entry.wakePause = undefined;
-      const { replacement } = entry;
-      entry.replacement = undefined;
       const running = FiberMap.getUnsafe(fiberMap, entry.handle);
       if (Option.isSome(running)) {
         running.value.interruptUnsafe();
       }
-      replacement?.cancelled?.();
-      return next;
+      return replacement;
+    };
+
+    const abandon = (entry: AssetEntry) => {
+      const replacement = detach(entry);
+      if (replacement) discardBatch(replacement, entry);
+    };
+
+    const notifyCancellation = (batch: ReplacementBatch) => {
+      try {
+        batch.observer?.cancelled?.();
+        return undefined;
+      } catch (cause) {
+        // Notification runs after detaching the batch. A cleanup error must
+        // neither strand its readers nor interrupt a successor's publication.
+        const error = singleAssetError(batch.entries[0]!, cause);
+        log.error("Replacement cancellation failed: {error}", { error });
+        return error;
+      }
+    };
+
+    const discardBatch = (batch: ReplacementBatch, initiating?: AssetEntry, failure?: Error) => {
+      ready.delete(batch);
+      for (const member of batch.entries) {
+        if (member.replacement !== batch) continue;
+        member.replacement = undefined;
+        if (member !== initiating) abandon(member);
+        else discardRequest(member);
+      }
+      if (batch.cancelled) Deferred.doneUnsafe(batch.cancelled, Effect.void);
+      const { observer } = batch;
+      try {
+        if (!failure) return notifyCancellation(batch);
+        const error = batch.group
+          ? new Error(batch.group.name + ": " + failure.message, { cause: failure })
+          : failure;
+        observer?.failed(error);
+        // One file can supply many regions. Report each retained path with
+        // the original cause, even when only one region failed validation.
+        if (!batch.group && batch.entries.length > 1) {
+          for (const { path } of batch.entries) {
+            log.error("Keeping {path} after a failed reload: {error}", { path, error });
+          }
+        } else log.error("{error}", { error });
+        return undefined;
+      } finally {
+        for (const { value, loader } of batch.swaps) loader.unload(value);
+        batch.swaps.length = 0;
+      }
+    };
+
+    const failFirstRead = (entry: AssetEntry, error: AssetLoadError) => {
+      fail(entry, error, "broken", clock.currentTimeMillisUnsafe());
+      entry.status = { state: "failed", error };
+      settle(entry);
+    };
+
+    const rejectBatch = (
+      batch: ReplacementBatch,
+      failed: AssetEntry | undefined,
+      cause: unknown,
+    ) => {
+      const entry = failed ?? batch.entries[0]!;
+      if (entry.replacement !== batch) return;
+      // A group observer validates shared data, independent of the last file to finish.
+      if (!failed && batch.group) {
+        discardBatch(batch, entry, cause instanceof Error ? cause : new Error(String(cause)));
+        return;
+      }
+      const error = singleAssetError(entry, cause);
+      if (entry.status === PENDING) failFirstRead(entry, error);
+      discardBatch(batch, entry, error);
     };
 
     const releaseEntry = (entry: AssetEntry) => {
@@ -541,14 +692,22 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       settle(entry);
     };
 
-    const startAgain = (entry: AssetEntry, replacement?: AssetReplacement) => {
-      abandon(entry);
-      entry.replacement = replacement;
+    const startAgain = (
+      entry: AssetEntry,
+      replacement?: ReplacementBatch,
+      resumeRead?: Effect.Effect<unknown, unknown>,
+    ) => {
+      const previous = detach(entry, replacement);
+      if (previous) {
+        const { load } = entry;
+        discardBatch(previous, entry);
+        if (entry.load !== load) return;
+      }
       if (entry.failure) {
         entry.failure = { ...entry.failure, state: "retrying" };
       }
       entry.status = PENDING;
-      starters.get(entry.kind)?.start(entry);
+      starters.get(entry.kind)?.start(entry, resumeRead);
     };
 
     const retry = (entry: AssetEntry, speculative = false) => {
@@ -559,14 +718,23 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     };
 
     /** Runs `ask` and adds the handles it asks for to `needs`. */
-    const collect = <R>(needs: Set<number>, ask: () => R, speculative = false): R => {
+    const collect = <R>(needs: Set<number>, ask: () => R, owner?: AssetEntry): R => {
       const outer = asking;
-      asking = { needs, speculative };
+      asking = { needs, owner };
       try {
         return ask();
       } finally {
         asking = outer;
       }
+    };
+
+    const demandOf = (entry: AssetEntry) => {
+      if (!entry.speculative) return required;
+      let best = speculative;
+      if (entry.readers)
+        for (const { demand } of entry.readers)
+          if (compareAssetDemand(demand, best) < 0) best = demand;
+      return best;
     };
 
     const request = <T, E>(
@@ -578,7 +746,11 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         const needs = new Set<number>();
         if (entry.load === load) entry.loadingNeeds = needs;
         return loader
-          .load(entry.path, (ask) => collect(needs, ask, entry.speculative))
+          .load(
+            entry.path,
+            (ask) => collect(needs, ask, entry),
+            () => demandOf(entry),
+          )
           .pipe(Effect.map((value) => ({ value, needs })));
       }).pipe(
         Effect.onError(() =>
@@ -723,7 +895,12 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     };
 
     /** A value and what it needs always come together. */
-    const install = (entry: AssetEntry, value: unknown, needs: ReadonlySet<number>) => {
+    const install = (
+      entry: AssetEntry,
+      value: unknown,
+      needs: ReadonlySet<number>,
+      detached?: number[],
+    ) => {
       const previous = entry.needs;
       entry.revision++;
       entry.value = value;
@@ -732,7 +909,10 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       entry.status = LOADED;
       entry.failure = undefined;
       failing.delete(entry);
-      if (previous.size) cancelUnused(previous);
+      if (previous.size) {
+        if (detached) for (const handle of previous) detached.push(handle);
+        else cancelUnused(previous);
+      }
     };
 
     const declare = (kind: string, path: string): number => {
@@ -745,7 +925,18 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       const handle = declare(kind, path);
       if (deferred) return handle;
       asking?.needs.add(handle);
-      use(entries.get(handle)!, asking?.speculative);
+      const entry = entries.get(handle)!;
+      const owner = asking?.owner;
+      if (owner?.speculative && owner.readers?.size) {
+        // A loader can discover a dependency after its callers acquired their
+        // holds. Promote shared queued work and detach it with the same hold.
+        for (const child of closure([handle], "all"))
+          for (const reader of owner.readers) {
+            reader.dependencies.add(child);
+            (child.readers ??= new Set()).add(reader);
+          }
+      }
+      use(entry, owner?.speculative);
       return handle;
     };
 
@@ -804,17 +995,123 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       }
     });
 
-    const hold = (handles: Iterable<number>, speculative = false) => {
+    const hold = (handles: Iterable<number>, demand: AssetDemand = required) => {
       const roots = [...handles];
       const dependencies = closure(roots, "all");
       holds.add(roots);
-      for (const entry of dependencies) use(entry, speculative);
+      const reader = demand.priority === "required" ? undefined : { demand, dependencies };
+      for (const entry of dependencies) {
+        if (reader) (entry.readers ??= new Set()).add(reader);
+        use(entry, !!reader);
+      }
       return () => {
         if (!holds.delete(roots)) return;
+        if (reader) for (const entry of dependencies) entry.readers?.delete(reader);
         cancelUnused(roots);
         leaving.push({ handles: roots, keep: [], since: frame });
       };
     };
+    const matching = (kind: string, file: string) =>
+      [...entries.values()].filter(
+        (entry) =>
+          entry.kind === kind &&
+          (kind === "texture" ? parseTexturePath(entry.path).url : entry.path) === file,
+      );
+
+    const replaceLoaded = (
+      members: AssetEntry[],
+      observer?: AssetReplacement,
+      group?: ReplacementBatch["group"],
+    ) => {
+      const batch: ReplacementBatch = {
+        entries: members,
+        observer,
+        group,
+        swaps: [],
+        dependencies: new Map(),
+      };
+      // A cancellation callback can request a newer group immediately. Install
+      // every owner before notifying observers or starting synchronous loaders.
+      const superseded = new Set<ReplacementBatch>();
+      for (const entry of members) {
+        const previous = detach(entry, batch);
+        if (previous) superseded.add(previous);
+        entry.speculative = false;
+      }
+      for (const previous of superseded) discardBatch(previous);
+      for (const entry of members) {
+        if (entry.replacement !== batch) return;
+        try {
+          starters.get(entry.kind)!.replace(entry, batch);
+        } catch (cause) {
+          rejectBatch(batch, entry, cause);
+          return;
+        }
+      }
+    };
+
+    const publish = (batch: ReplacementBatch) => {
+      const { entries: members, swaps, observer, dependencies } = batch;
+      const first = members[0]!;
+      let validating: AssetEntry | undefined;
+      let accepted: boolean;
+      try {
+        for (const [entry, { revision, load }] of dependencies) {
+          if (
+            entry.revision !== revision ||
+            entry.load !== load ||
+            entry.status !== LOADED ||
+            entry.replacement
+          ) {
+            discardBatch(batch, first);
+            return;
+          }
+        }
+        for (const { entry, value, loader, current } of swaps) {
+          validating = entry;
+          if (current && !current()) {
+            discardBatch(batch, entry);
+            return;
+          }
+          const related = batch.group ? batch.group.related?.[entry.kind] : observer?.related;
+          loader.validateReplacement?.(entry.handle, value, related);
+          if (entry.replacement !== batch) return;
+        }
+        validating = undefined;
+        accepted = !observer || observer.commit();
+      } catch (cause) {
+        rejectBatch(batch, validating, cause);
+        return;
+      }
+      if (first.replacement !== batch) return;
+      if (!accepted) {
+        const { load } = first;
+        const error = discardBatch(batch, first);
+        // Cancellation can synchronously reload, release or install a value.
+        if (first.load !== load || first.status !== PENDING) return;
+        if (error) failFirstRead(first, error);
+        else if (batch.firstRead) startAgain(first, undefined, batch.firstRead);
+        else releaseEntry(first);
+        return;
+      }
+      // No user code or retirement may observe a partly installed batch.
+      const prior = swaps.map(({ entry }) => ({ value: entry.value, status: entry.status }));
+      const detached: number[] = [];
+      for (const { entry, value, needs } of swaps) {
+        entry.replacement = undefined;
+        install(entry, value, needs, detached);
+      }
+      for (const [i, { entry, loader }] of swaps.entries()) {
+        const { value, status } = prior[i]!;
+        if (status === LOADED) retire(entry, loader, value);
+        else {
+          touch(entry);
+          settle(entry);
+        }
+      }
+      if (detached.length) cancelUnused(detached);
+    };
+
     return {
       declare,
       prefetch(group) {
@@ -824,14 +1121,34 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             const handles = group.roots.map(({ asset, path }) => declare(asset, path));
             const scope = yield* Effect.scope;
             yield* Effect.acquireRelease(
-              Effect.sync(() => hold(handles, true)),
+              Effect.sync(() => hold(handles, { priority: group.priority ?? "speculative" })),
               (release) => Effect.sync(release),
             );
-            const requested = handles.map((handle) => {
-              const entry = entries.get(handle)!;
-              return entry.revision + Number(entry.status !== LOADED);
-            });
-            yield* waitLoaded(handles, true);
+            const requested = [...closure(handles, "current")].map((entry) => ({
+              entry,
+              revision: entry.revision + Number(entry.status !== LOADED),
+              load: entry.status === PENDING ? entry.load : undefined,
+            }));
+            yield* waitLoaded(handles, true).pipe(
+              Effect.mapError((cause) => {
+                if (cause._tag === "AssetLoadError" && cause.cause instanceof AssetCapacityError)
+                  return new PreparationFailure({
+                    subject: group.id,
+                    reason: "capacity",
+                    detail: cause.message,
+                    cause,
+                  });
+                return cause;
+              }),
+            );
+            for (const { entry, revision, load } of requested) {
+              if (entry.revision !== revision || (load !== undefined && entry.load !== load))
+                return yield* new PreparationFailure({
+                  subject: group.id,
+                  reason: "invalidated",
+                  detail: entry.path + ": source replaced during loading",
+                });
+            }
             const versions = yield* Effect.acquireRelease(
               Effect.sync(() =>
                 [...closure(handles)].map((entry) => {
@@ -857,8 +1174,6 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             );
             return prepared(handles, () => {
               if (closed || scope.state._tag === "Closed") return group.id + ": scope closed";
-              if (handles.some((h, i) => entries.get(h)?.revision !== requested[i]))
-                return group.id + ": source replaced";
               for (const { entry, revision } of versions)
                 if (entry.status !== LOADED || entry.revision !== revision)
                   return entry.path + ": residency changed";
@@ -915,46 +1230,11 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       advance(realSeconds) {
         frame++;
         now += realSeconds;
-        const ready = swaps;
-        swaps = [];
-        for (const { entry, load, value, needs, loader } of ready) {
-          // It was released meanwhile, or changed once more.
-          if (entry.load !== load) {
-            loader.unload(value);
-            continue;
-          }
-          const { replacement, status, value: old } = entry;
-          entry.replacement = undefined;
-          let accepted = false;
-          try {
-            loader.validateReplacement?.(entry.handle, value, replacement?.related);
-            accepted = entry.load === load && (!replacement || replacement.commit());
-          } catch (cause) {
-            loader.unload(value);
-            if (entry.load !== load) continue;
-            const error = singleAssetError(entry, cause);
-            if (status === PENDING) {
-              fail(entry, error, "broken", clock.currentTimeMillisUnsafe());
-              entry.status = { state: "failed", error };
-              settle(entry);
-            }
-            replacement?.failed(error);
-            log.error("{error}", { error });
-            continue;
-          } finally {
-            if (entry.load === load && !accepted) discardRequest(entry);
-          }
-          if (!accepted || entry.load !== load) {
-            loader.unload(value);
-            if (entry.load === load && status === PENDING) releaseEntry(entry);
-            continue;
-          }
-          install(entry, value, needs);
-          if (status === LOADED) retire(entry, () => loader.unload(old));
-          if (status !== LOADED) {
-            touch(entry);
-            settle(entry);
-          }
+        if (ready.size) {
+          // A commit can supersede a later group or synchronously stage a new one.
+          // Only groups ready on entry are eligible for this frame.
+          const publishing = Array.from(ready);
+          for (const batch of publishing) if (ready.delete(batch)) publish(batch);
         }
         leaving = leaving.filter(({ handles, keep, since }) => {
           // The frame after the call has to be over.
@@ -977,29 +1257,62 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       retry(handle) {
         const entry = entries.get(handle);
         if (!entry) throw new Error(`[assets] handle ${handle} is not a loadable asset`);
-        retry(entry);
+        retry(entry, entry.speculative && !!entry.readers?.size);
+      },
+      deferLoad(handle, until) {
+        const entry = entries.get(handle);
+        if (!entry) throw new Error(`[assets] handle ${handle} is not a loadable asset`);
+        const deferral = { until };
+        entry.deferral = deferral;
+        if (entry.status === PENDING) startAgain(entry);
+        return () => {
+          if (entry.deferral === deferral) delete entry.deferral;
+        };
       },
       reload(kind, file, replacement) {
         const starter = starters.get(kind);
         if (!starter?.loader.fileChanged) return false;
-        const own = [...entries.values()].filter(
-          (entry) =>
-            entry.kind === kind &&
-            (kind === "texture" ? parseTexturePath(entry.path).url : entry.path) === file,
-        );
+        const own = matching(kind, file);
         if (own.length === 0) return false;
         if (replacement && own.length !== 1) {
           throw new Error(`[assets] ${file}: a staged replacement needs a single asset handle`);
         }
         starter.loader.fileChanged(file);
         if (replacement && own[0]!.status === RELEASED) return false;
-        for (const entry of own) {
-          if (entry.status === LOADED) {
-            // The replacement owns the dependencies it requests, even after prefetch ended.
-            entry.speculative = false;
-            starter.replace(entry, replacement);
-          } else if (entry.status !== RELEASED) startAgain(entry, replacement);
+        const active = own.filter((entry) => entry.status === LOADED);
+        if (active.length) replaceLoaded(active, replacement);
+        for (const entry of own)
+          if (entry.status !== LOADED && entry.status !== RELEASED)
+            startAgain(
+              entry,
+              replacement && {
+                entries: [entry],
+                observer: replacement,
+                swaps: [],
+                dependencies: new Map(),
+              },
+            );
+        return true;
+      },
+      reloadGroup({ id, revision, roots }, observer) {
+        if (!roots.length || !id.trim() || !revision.trim())
+          throw new Error("[assets] expected a named, versioned replacement group");
+        const members = new Set<AssetEntry>();
+        const changed = new Map<string, () => void>();
+        for (const { asset, path } of roots) {
+          const loader = starters.get(asset)?.loader;
+          if (!loader?.fileChanged) return false;
+          const file = asset === "texture" ? parseTexturePath(path).url : path;
+          const own = matching(asset, file).filter((entry) => entry.status !== RELEASED);
+          if (!own.length || own.some((entry) => entry.status !== LOADED)) return false;
+          for (const entry of own) members.add(entry);
+          changed.set(assetKey(asset, file), () => loader.fileChanged!(file));
         }
+        for (const invalidate of changed.values()) invalidate();
+        replaceLoaded([...members], observer, {
+          name: id + "@" + revision,
+          related: observer?.related,
+        });
         return true;
       },
       whenLoaded: (handles) => waitLoaded(handles, false),
@@ -1042,13 +1355,36 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         if (starters.has(kind)) throw new Error(`[assets] kind "${kind}" already has a loader`);
         let released = false;
 
-        const stage = (entry: AssetEntry, load: number, value: T, needs: ReadonlySet<number>) => {
-          swaps.push({ entry, load, value, needs, loader: loader as AssetLoader<unknown> });
-          entry.replacement?.ready();
+        const stage = (
+          entry: AssetEntry,
+          value: T,
+          needs: ReadonlySet<number>,
+          current?: () => boolean,
+        ) => {
+          const batch = entry.replacement!;
+          batch.swaps.push({
+            entry,
+            value,
+            needs,
+            current,
+            loader: loader as AssetLoader<unknown>,
+          });
+          if (batch.swaps.length !== batch.entries.length) return;
+          ready.add(batch);
+          try {
+            batch.observer?.ready();
+          } catch (cause) {
+            rejectBatch(batch, undefined, cause);
+          }
         };
 
-        const start = (entry: AssetEntry) => {
+        const start = (entry: AssetEntry, resumeRead?: Effect.Effect<unknown, unknown>) => {
           if (closed || released) return;
+          // A superseded editor may unregister its read in cancelled(). Capture
+          // the current one only after that callback, before admitting the load.
+          const publication = resumeRead ?? entry.deferral?.until;
+          const beforeLoad = entry.replacement ? undefined : publication;
+          if (entry.replacement) entry.replacement.firstRead = publication;
           const load = ++entry.load;
           entry.settled ??= Deferred.makeUnsafe<void>();
           const isCurrent = () => !released && load === entry.load;
@@ -1060,7 +1396,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
                   loader.unload(value);
                   return;
                 }
-                if (entry.replacement) return stage(entry, load, value, needs);
+                if (entry.replacement) return stage(entry, value, needs);
                 install(entry, value, needs);
                 // What waited for it, e.g. a loading screen, gets to use it first.
                 touch(entry);
@@ -1068,24 +1404,25 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             ),
           );
 
-          const task = Effect.yieldNow.pipe(
+          const task = nextLoad.pipe(
             Effect.andThen(
               Effect.gen(function* () {
+                const transfer = retryDownload(attemptLoad, {
+                  signals,
+                  onPause: (wake) => {
+                    if (isCurrent()) entry.wakePause = wake;
+                  },
+                  onFailure: (cause, failedAtMs) => {
+                    if (closed || !isCurrent()) return;
+                    const error = singleAssetError(entry, cause);
+                    if (!entry.failure) {
+                      log.warn("{path} is tried again", { path: entry.path, error });
+                    }
+                    fail(entry, error, "retrying", entry.failure?.since ?? failedAtMs);
+                  },
+                });
                 const exit = yield* Effect.exit(
-                  retryDownload(attemptLoad, {
-                    signals,
-                    onPause: (wake) => {
-                      if (isCurrent()) entry.wakePause = wake;
-                    },
-                    onFailure: (cause, failedAtMs) => {
-                      if (closed || !isCurrent()) return;
-                      const error = singleAssetError(entry, cause);
-                      if (!entry.failure) {
-                        log.warn("{path} is tried again", { path: entry.path, error });
-                      }
-                      fail(entry, error, "retrying", entry.failure?.since ?? failedAtMs);
-                    },
-                  }),
+                  beforeLoad ? Effect.andThen(beforeLoad, transfer) : transfer,
                 );
                 if (!isCurrent()) return;
                 entry.wakePause = undefined;
@@ -1102,7 +1439,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
                 entry.status = { state: "failed", error };
                 const { replacement } = entry;
                 entry.replacement = undefined;
-                replacement?.failed(error);
+                replacement?.observer?.failed(error);
                 // Assets requested mid-game are usually not awaited, so a failure would otherwise be invisible.
                 log.error("{error}", { error });
               }),
@@ -1121,25 +1458,66 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
           runInMap(entry.handle, task);
         };
 
-        const replace = (entry: AssetEntry, replacement?: AssetReplacement) => {
-          const load = abandon(entry);
-          entry.replacement = replacement;
+        const replace = (entry: AssetEntry, replacement: ReplacementBatch) => {
+          const { load } = entry;
+          const current = () =>
+            !released && entry.load === load && entry.replacement === replacement;
+          const device = replacement.group
+            ? loader.stageReplacement?.(entry.value as T)
+            : undefined;
+          const valid = () => current() && (!device || device.current());
           const task = request(loader, entry, load).pipe(
+            Effect.flatMap(({ value, needs }) => {
+              if (!replacement.group || !valid()) return Effect.succeed({ value, needs });
+              return Effect.gen(function* () {
+                if (needs.size) {
+                  const external = [...needs].filter(
+                    (handle) => !replacement.entries.includes(entries.get(handle)!),
+                  );
+                  if (external.length) {
+                    const cancelled = (replacement.cancelled ??= Deferred.makeUnsafe<void>());
+                    yield* Effect.raceFirst(waitLoaded(external, false), Deferred.await(cancelled));
+                  }
+                  for (const dependency of closure(external)) {
+                    if (
+                      !replacement.entries.includes(dependency) &&
+                      !replacement.dependencies.has(dependency)
+                    )
+                      replacement.dependencies.set(dependency, {
+                        revision: dependency.revision,
+                        load: dependency.load,
+                      });
+                  }
+                }
+                if (device && valid()) {
+                  // Submitted work still owns the candidate. The loader tests
+                  // valid() before issuing any more work after a cancellation.
+                  yield* Effect.tryPromise({
+                    try: () => device.prepare(value, valid),
+                    catch: (cause) => cause,
+                  }).pipe(Effect.uninterruptible);
+                }
+                return { value, needs };
+              }).pipe(Effect.onError(() => Effect.sync(() => loader.unload(value))));
+            }),
             Effect.matchCauseEffect({
               onSuccess: ({ value, needs }) =>
                 Effect.sync(() => {
-                  if (released || entry.load !== load) loader.unload(value);
-                  else stage(entry, load, value, needs);
+                  if (valid()) stage(entry, value, needs, device?.current);
+                  else {
+                    loader.unload(value);
+                    if (current()) discardBatch(replacement, entry);
+                  }
                 }),
               onFailure: (cause) =>
                 Effect.sync(() => {
                   if (Cause.hasInterruptsOnly(cause)) return;
-                  if (!released && load === entry.load) {
-                    const error = singleAssetError(entry, Cause.squash(cause));
-                    entry.replacement = undefined;
-                    replacement?.failed(error);
-                    log.error("{error}", { error });
-                  }
+                  if (current())
+                    discardBatch(
+                      replacement,
+                      entry,
+                      valid() ? singleAssetError(entry, Cause.squash(cause)) : undefined,
+                    );
                 }),
             }),
           );
@@ -1176,7 +1554,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             const { status, value: old } = entry;
             abandon(entry);
             install(entry, value, needs);
-            if (status === LOADED) retire(entry, () => loader.unload(old as T));
+            if (status === LOADED) retire(entry, loader, old as T);
             touch(entry);
             settle(entry);
             return handle;
@@ -1185,10 +1563,6 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             if (released) return;
             released = true;
             starters.delete(kind);
-            for (const swap of swaps) {
-              if (swap.entry.kind === kind) loader.unload(swap.value as T);
-            }
-            swaps = swaps.filter(({ entry }) => entry.kind !== kind);
             for (const entry of entries.values()) {
               if (entry.kind !== kind) continue;
               for (const pin of pins.get(entry)?.values() ?? []) {

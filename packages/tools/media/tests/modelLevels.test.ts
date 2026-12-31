@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { NodeIO, type GLTF } from "@gltf-transform/core";
+import { Document, NodeIO, type GLTF } from "@gltf-transform/core";
 import { EXTMeshGPUInstancing, type InstancedMesh } from "@gltf-transform/extensions";
 import { modelParts3D, readModelDescriptor3D } from "@takten/assets";
 import { loadAuthoring } from "@takten/build";
 import { ProjectDocuments } from "@takten/session";
+import { DoubleSide, Mesh, MeshBasicMaterial, Raycaster, Vector3 } from "three";
+import { collisionSurface } from "../../build/src/collisionSurface";
+import { compileServerDocuments } from "../../build/src/scenes";
 import { readNativeModel } from "../../../backends/render-native/src/spatialModelData";
 import { grove } from "./levelFixture";
 import { testProjects } from "./project";
@@ -27,6 +30,167 @@ const scene = JSON.stringify({
       VisibilityRange3D: { base, deviation: 0.05 },
     },
   },
+});
+
+test("a shared doorway stays clear even when the deviation bound could hide its loss", async () => {
+  const wall = (filled: boolean, z = 0.5, slot = "stone") => {
+    const doc = new Document();
+    const buffer = doc.createBuffer();
+    const vertices: number[] = [],
+      triangles: number[] = [];
+    const panel = (left: number, right: number) => {
+      const first = vertices.length / 3;
+      vertices.push(left, -0.5, z, right, -0.5, z, right, 0.5, z, left, 0.5, z);
+      triangles.push(first, first + 1, first + 2, first, first + 2, first + 3);
+    };
+    panel(-0.5, -0.125);
+    panel(0.125, 0.5);
+    if (filled) panel(-0.125, 0.125);
+    const primitive = doc
+      .createPrimitive()
+      .setAttribute(
+        "POSITION",
+        doc.createAccessor("", buffer).setType("VEC3").setArray(new Float32Array(vertices)),
+      )
+      .setIndices(
+        doc.createAccessor("", buffer).setType("SCALAR").setArray(new Uint16Array(triangles)),
+      )
+      .setMaterial(doc.createMaterial(slot));
+    const model = doc.createNode("wall").setMesh(doc.createMesh().addPrimitive(primitive));
+    doc.createScene("Facade").addChild(model);
+    return new NodeIO().writeBinary(doc);
+  };
+  const file = "scenes/main.scene";
+  const exact = "wall.glb",
+    coarse = "base.glb";
+  const entities = {
+    ground: {
+      Transform3D: {},
+      RigidBody3D: { type: "fixed" },
+      Collider3D: { shape: "heightfield", geometry: "slope" },
+    },
+    anchor: { Transform3D: { x: 2, scaleX: 3, scaleY: 2, qy: 0.6, qw: 0.8 } },
+    room: {
+      domain: "presentation",
+      parent: "anchor",
+      Transform3D: {},
+      Interior3D: { front: "wall" },
+    },
+    next: {
+      domain: "presentation",
+      parent: "anchor",
+      Transform3D: { z: 1 },
+      Interior3D: { back: "wall" },
+    },
+    wall: {
+      domain: "presentation",
+      parent: "room",
+      Transform3D: {},
+      Model3D: { source: exact, scene: "Facade" },
+      VisibilityRange3D: { base: coarse, chunk: "room", deviation: 0.75, minimumDistance: 12 },
+    },
+    door: {
+      domain: "presentation",
+      Opening3D: { from: "room", to: "next", face: "front", width: 0.25 },
+    },
+  };
+  const {
+    generate,
+    root,
+    project: opened,
+  } = await project(
+    "facade",
+    { use: "@takten/media/models", config: { compression: "none" } },
+    {
+      "src/authoring.ts": `
+      import { ComponentRegistry } from "@takten/scene";
+      import { authoring as transform } from "@takten/transform/authoring";
+      import { authoring as camera } from "@takten/camera/authoring";
+      import { authoring as graphics } from "@takten/graphics3d/authoring";
+      import { physics3dAuthoring } from "@takten/physics3d/authoring";
+      import { geometryCatalog3D } from "@takten/physics3d";
+      const catalog = geometryCatalog3D([{ name: "slope", kind: "heightfield",
+        columns: 2, rows: 1, width: 8, depth: 4, heights: [0,0,0.25,0.25,0.5,0.5] }]);
+      export const registry = new ComponentRegistry({ names: { layer: ["world"], physics3d: ["world"] } })
+        .use(transform, camera, graphics, physics3dAuthoring(catalog));
+      export const navigation3D = [{ scene: "scenes/main.scene",
+        profile: { cellSize: 0.2, cellHeight: 0.1, radius: 0.4, height: 1.8, climb: 0.3, slope: 45 } }];
+    `,
+      [file]: JSON.stringify({ entities }),
+      ["assets/" + exact]: await wall(false),
+      ["assets/" + coarse]: await wall(false),
+    },
+  );
+  const original = await generate();
+  const index = original.models.spatialIndex!;
+  expect(index.placements).toMatchObject([
+    {
+      file,
+      part: "wall",
+      chunk: "room",
+      scene: "Facade",
+      exact,
+      base: coarse,
+      minimumDistance: 12,
+      openings: ["door"],
+      certificate: {
+        bound: 0,
+        materials: ["stone"],
+        exact: { triangles: 4 },
+        base: { triangles: 4 },
+      },
+    },
+  ]);
+  expect(index.placements[0]!.bounds.min[0]).toBeCloseTo(2.06, 5);
+  expect(index.placements[0]!.bounds.max[0]).toBeCloseTo(2.9, 5);
+  expect(original.presentationModule).toContain(index.revision);
+  expect((await generate()).models.spatialIndex).toEqual(index);
+  const probe = (built: typeof original) => {
+    const fixed = built.fixedOccurrences3D!.get(file)![0]!;
+    const shape = collisionSurface(fixed.collider, fixed.geometry)!;
+    const material = new MeshBasicMaterial({ side: DoubleSide });
+    try {
+      const mesh = new Mesh(shape, material);
+      const ray = new Raycaster(new Vector3(2, 3, 0), new Vector3(0, -1, 0));
+      return ray.intersectObject(mesh)[0]!.point.y;
+    } finally {
+      shape.dispose();
+      material.dispose();
+    }
+  };
+  expect(probe(original)).toBeCloseTo(0.375, 6);
+  const replacement = join(root, "assets", coarse);
+  await Bun.write(replacement, await wall(true));
+  await expect(generate()).rejects.toThrow(/main.scene.*wall.*base.glb.*door/);
+  await Bun.write(replacement, await wall(false, 0.5, "glass"));
+  await expect(generate()).rejects.toThrow(/main.scene.*wall.*slot.*stone.*base.glb/);
+  await Bun.write(replacement, await wall(false, 0.55));
+  const updated = await generate();
+  const next = updated.models.spatialIndex!;
+  expect(next.revision).not.toBe(index.revision);
+  expect(next.resources[coarse]!.revision).not.toBe(index.resources[coarse]!.revision);
+  expect(next.resources[exact]).toEqual(index.resources[exact]);
+  expect(next.placements[0]!.certificate.bound).toBeGreaterThanOrEqual(0.05);
+  expect(next.placements[0]!.certificate.bound).toBeLessThanOrEqual(0.75);
+  expect(next.placements[0]!.bounds.max[0]).toBeCloseTo(2.948, 5);
+  const model = (built: typeof original) => built.models.assets.get(exact)!.file;
+  expect(await model(updated).content.bytes()).toEqual(await model(original).content.bytes());
+  expect(model(updated).siblings).toEqual(model(original).siblings);
+  expect(next.resources[exact]!.bytes).toBe(
+    model(updated).siblings!.reduce(
+      (size, part) => size + part.bytes.byteLength,
+      model(updated).content.size,
+    ),
+  );
+  expect(updated.geometry3D!.fingerprint).toBe(original.geometry3D!.fingerprint);
+  expect(updated.navigation3D![file]!.digest).toBe(original.navigation3D![file]!.digest);
+  expect(probe(updated)).toBe(probe(original));
+  await Bun.write(replacement, "incomplete upload");
+  await expect(generate()).rejects.toThrow(/base.glb/);
+  const server = await compileServerDocuments(opened, new Map());
+  expect(server.geometry3D!.fingerprint).toBe(original.geometry3D!.fingerprint);
+  expect(server.navigation3D![file]!.digest).toBe(original.navigation3D![file]!.digest);
+  expect(server.data[file]!.entities).toEqual(original.data[file]!.entities);
 });
 
 test("a generated base reduces solid triangles and keeps shared cutout, part and instance streams intact", async () => {
@@ -175,10 +339,12 @@ test("a single-scene level preserves binding names, normalized cutout coordinate
     });
     expect(await Bun.file(join(dir, build.published.files[base]!)).json()).toEqual(descriptor);
   }
-  const switched = JSON.parse(scene.replace("Grove", "Bank"));
-  switched.entities.trees.Surface3D = { slot: "material_4", alphaMode: "blend" };
-  await Bun.write(join(root, "scenes/main.scene"), JSON.stringify(switched));
-  await expect(generate()).rejects.toThrow(/trees.*material_4.*alpha override/);
+  for (const alphaMode of ["blend", "mask", "hash"]) {
+    const switched = JSON.parse(scene.replace("Grove", "Bank"));
+    switched.entities.trees.Surface3D = { slot: "material_4", alphaMode };
+    await Bun.write(join(root, "scenes/main.scene"), JSON.stringify(switched));
+    await expect(generate()).rejects.toThrow(/trees.*material_4.*alpha override/);
+  }
 });
 
 test("failed source replacements retain the previous model pair and block mismatched or deforming inputs", async () => {

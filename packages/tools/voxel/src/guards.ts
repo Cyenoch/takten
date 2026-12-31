@@ -62,7 +62,7 @@ function diff(a: VoxelGrid, b: VoxelGrid, guards: VoxelGuards, protect: Set<stri
   const equivalentColor = [
     0,
     ...a.swatches.map((id) =>
-      a.doc.palette[id] === b.doc.palette[id] ? b.swatches.indexOf(id) + 1 : -1,
+      same(a.doc.palette[id], b.doc.palette[id]) ? b.swatches.indexOf(id) + 1 : -1,
     ),
   ];
   const min: Vector = [...size],
@@ -170,7 +170,7 @@ export function checkTransition(
   const protect = new Set(guards.protectParts);
   let unlocked = false;
   for (const id of a.lockedSwatches ?? []) {
-    if (a.palette[id] !== own(b.palette, id))
+    if (!same(a.palette[id], own(b.palette, id)))
       invalid(file, "/palette/" + id, `locked swatch ${id}`);
     if (!b.lockedSwatches?.includes(id)) unlocked = true;
   }
@@ -205,7 +205,7 @@ export function checkTransition(
       )
         invalid(file, "/parts/" + id, `protected part ${id} changed recipe or resolved transform`);
       for (const op of original.ops)
-        if (op.color && a.palette[op.color] !== b.palette[op.color])
+        if (op.color && !same(a.palette[op.color], b.palette[op.color]))
           invalid(file, "/palette/" + op.color, `protected part ${id} uses ${op.color}`);
     }
   }

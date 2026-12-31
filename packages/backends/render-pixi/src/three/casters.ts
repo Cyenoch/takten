@@ -15,6 +15,7 @@ import {
   type DirectionalLight,
   Vector3,
 } from "three";
+import { crowds } from "./crowd";
 import { foliageMeshes } from "./landscape";
 
 const matrix = new Matrix4();
@@ -142,10 +143,6 @@ export class CasterFrustum extends Frustum {
     }
   }
 
-  clearReceivers() {
-    this.count = 0;
-  }
-
   override intersectsSphere(sphere: Sphere) {
     if (!super.intersectsSphere(sphere)) return false;
     for (let i = 0; i < this.count; i++) {
@@ -160,18 +157,20 @@ export class CasterFrustum extends Frustum {
     // Their union can span the entire map with no member near this light.
     if (
       !(object instanceof InstancedMesh) ||
+      crowds.has(object) ||
       !(object.userData.sourceGeometry instanceof BufferGeometry)
     )
       return true;
+    for (let i = 0; i < object.count; i++) if (this.intersectsInstance(object, i)) return true;
+    return false;
+  }
+
+  private intersectsInstance(object: InstancedMesh, index: number) {
     const sphere = object.geometry.boundingSphere;
     if (!sphere) return true;
-    const padding = foliageMeshes.get(object)?.profile.padding ?? 0;
-    for (let i = 0; i < object.count; i++) {
-      object.getMatrixAt(i, matrix);
-      member.copy(sphere).applyMatrix4(matrix).applyMatrix4(object.matrixWorld);
-      member.radius += padding;
-      if (this.intersectsSphere(member)) return true;
-    }
-    return false;
+    object.getMatrixAt(index, matrix);
+    member.copy(sphere).applyMatrix4(matrix).applyMatrix4(object.matrixWorld);
+    member.radius += foliageMeshes.get(object)?.profile.padding ?? 0;
+    return this.intersectsSphere(member);
   }
 }

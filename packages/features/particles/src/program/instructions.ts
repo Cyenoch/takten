@@ -1,3 +1,4 @@
+import { sampleCurve, type Curve } from "@takten/tween";
 import { roll } from "../kernel";
 import { bindMotion, type compileMotion } from "./motion";
 import type { Samples } from "./sources";
@@ -7,6 +8,7 @@ export type Stage = readonly Operation[];
 
 type Register = { index: number; width: number };
 export type Instruction =
+  | { op: "ageCurve"; keys: Curve; age: number; life: number; out: number }
   | { op: "motion"; force: ReturnType<typeof compileMotion>; dt: number }
   | { op: "constant"; out: number; value: number }
   | { op: "vector"; out: number; value: number[] }
@@ -34,6 +36,13 @@ export function bindStage(instructions: readonly Instruction[]): Stage {
       case "curve":
         return (v, _, samples) => {
           v[v.length + instruction.out] = samples.get(instruction.curve)(v.at(instruction.at)!);
+        };
+      case "ageCurve":
+        return (v) => {
+          v[v.length + instruction.out] = sampleCurve(
+            instruction.keys,
+            v[instruction.age]! / v[instruction.life]!,
+          );
         };
       case "random":
         return (v, seed) => {

@@ -794,7 +794,13 @@ export function hotPage(app: App, recorder: Recorder): HotPage {
       pictureVersion++;
       const assets = app.tryGet(Assets) as AssetRegistry | undefined;
       // What the registry does not know, the game may have loaded itself.
-      return assets !== undefined && files.every((file) => assets.reload("texture", file));
+      if (!assets || !files.length) return false;
+      if (files.length === 1) return assets.reload("texture", files[0]!);
+      return assets.reloadGroup({
+        id: "hot-pictures",
+        revision: String(pictureVersion),
+        roots: files.map((path) => ({ asset: "texture", path })),
+      });
     },
     swapUiModules(modules) {
       const result = pendingUiSwap.then(() => applyHotUiModules(modules));

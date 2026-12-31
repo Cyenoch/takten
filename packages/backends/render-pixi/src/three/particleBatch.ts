@@ -34,10 +34,12 @@ export interface ParticleRow {
 
 interface Span {
   mesh: InstancedMesh;
+  uploads: ReturnType<typeof uploadRange>[];
   color: InstancedBufferAttribute;
   velocity?: InstancedBufferAttribute;
   frame?: InstancedBufferAttribute;
   additionalSources?: Set<ParticleRows3D>;
+  draw: { root: InstancedMesh; layer: number; surface: SurfaceBinding };
   bytes: number;
   id?: number;
   draws: number;
@@ -57,11 +59,8 @@ function capacityFor(count: number) {
   return capacity;
 }
 
-function upload(attribute: InstancedBufferAttribute, count: number) {
-  // Each view rewrites every visible slot, including any pending upload from an earlier view.
-  attribute.clearUpdateRanges();
-  if (count < attribute.count) attribute.addUpdateRange(0, count * attribute.itemSize);
-  attribute.needsUpdate = true;
+function uploadRange(attribute: InstancedBufferAttribute) {
+  return { attribute, range: { start: 0, count: 0 } };
 }
 
 /** Bindings own their snapshots. A compatible run shares one binding's submission buffer. */
@@ -75,12 +74,26 @@ export class ParticleBatch implements Drawable {
   private velocities?: Float32Array;
   private frames?: Float32Array;
   private count = 0;
+  private visibleRows = 0;
+  private omittedRows = 0;
+
+  visibility() {
+    return {
+      emitter: this.binding.particles.emitter ?? this.binding.kind,
+      kind: this.binding.kind,
+      layer: this.layer,
+      admitted: this.count,
+      culled: this.count - this.visibleRows,
+      dropped: this.omittedRows,
+      ...(this.omittedRows ? { reason: "batches" as const } : {}),
+    };
+  }
   private used = 0;
 
   constructor(
     private readonly binding: Solid,
     private readonly scene: Scene,
-    private readonly geometry: BufferGeometry,
+    readonly geometry: BufferGeometry,
     public surface: SurfaceBinding,
     private readonly countBatch: (mesh: InstancedMesh) => void,
     private readonly ledger?: PhysicalResourceLedger,
@@ -132,6 +145,7 @@ export class ParticleBatch implements Drawable {
         : undefined;
       if (frame) geometry.setAttribute("tkParticleFrame", frame);
       const mesh = new InstancedMesh(geometry, this.surface.material, capacity);
+      mesh.receiveShadow = !!this.surface.particle?.smoke;
       mesh.userData.particles = this.binding.particles;
       mesh.instanceMatrix.setUsage(DynamicDrawUsage);
       mesh.boundingSphere = new Sphere();
@@ -142,8 +156,13 @@ export class ParticleBatch implements Drawable {
         color.array.byteLength +
         (velocity?.array.byteLength ?? 0) +
         (frame?.array.byteLength ?? 0);
+      const uploads = [uploadRange(mesh.instanceMatrix), uploadRange(color)];
+      if (velocity) uploads.push(uploadRange(velocity));
+      if (frame) uploads.push(uploadRange(frame));
       const created: Span = {
         mesh,
+        uploads,
+        draw: { root: mesh, layer: this.layer, surface: this.surface },
         color,
         velocity,
         frame,
@@ -238,7 +257,8 @@ export class ParticleBatch implements Drawable {
       );
       radius = 0.5 * Math.sqrt(elements[0] * elements[0] + height * height);
     } else if (this.binding.kind === "mesh") {
-      radius = this.geometry.boundingSphere!.radius * matrix.getMaxScaleOnAxis();
+      const bounds = this.geometry.boundingSphere!;
+      radius = (bounds.radius + bounds.center.length()) * matrix.getMaxScaleOnAxis();
     } else {
       radius =
         0.5 *
@@ -259,11 +279,18 @@ export class ParticleBatch implements Drawable {
   collect(camera: Camera, frustum: Frustum, ordered: { push(row: ParticleRow): void }) {
     const visible = this.root.visible;
     for (const span of this.spans) span.mesh.visible = false;
-    this.used = 0;
+    this.used = this.visibleRows = this.omittedRows = 0;
     if (!visible) return;
     const sheet = this.surface.particle?.flipbook;
     if (sheet) {
       const { width, height } = this.surface.material.map!;
+      const flow = this.surface.flow;
+      if (flow && (flow.width % sheet.cols || flow.height % sheet.rows)) {
+        const emitter = this.binding.particles.emitter ?? this.binding.kind;
+        throw new RangeError(
+          `[graphics3D] ${emitter}.flowMap grid must divide the ${flow.width}x${flow.height} texture`,
+        );
+      }
       if (width % sheet.cols || height % sheet.rows) {
         const field = width % sheet.cols ? "flipbookCols" : "flipbookRows";
         const emitter = this.binding.particles.emitter ?? this.binding.kind;
@@ -279,6 +306,7 @@ export class ParticleBatch implements Drawable {
       extent.radius = row.radius;
       if (!frustum.intersectsSphere(extent)) continue;
       row.depth = view[2] * center.x + view[6] * center.y + view[10] * center.z + view[14];
+      this.visibleRows++;
       ordered.push(row);
     }
   }
@@ -288,6 +316,7 @@ export class ParticleBatch implements Drawable {
     reflected: boolean,
     ordered: readonly (ParticleRow | { mesh: Mesh })[],
     draws: Drawable[],
+    accepted: boolean,
   ) {
     let ownerRow = this.rows[0]!;
     let end = first + 1;
@@ -304,6 +333,10 @@ export class ParticleBatch implements Drawable {
       // A reversed camera sees the opposite row first. Keep the same physical owner.
       if (next.entity < ownerRow.entity) ownerRow = next;
       end++;
+    }
+    if (!accepted) {
+      for (let i = first; i < end; i++) (ordered[i] as ParticleRow).batch.omittedRows++;
+      return end;
     }
     const count = end - first;
     const owner = ownerRow.batch;
@@ -361,11 +394,19 @@ export class ParticleBatch implements Drawable {
     const capacity = mesh.instanceMatrix.count;
     const written = span.initialized ? count : capacity;
     span.uploadedBytes = (span.bytes / capacity) * written;
-    upload(mesh.instanceMatrix, written);
-    upload(color, written);
-    if (span.velocity) upload(span.velocity, written);
-    if (span.frame) upload(span.frame, written);
-    if (mesh !== owner.root) draws.push({ root: mesh, layer: this.layer, surface: this.surface });
+    // Both r188 backends clear updateRanges on upload. Each camera replaces
+    // the whole visible prefix, so reuse a single range per attribute.
+    for (const { attribute, range } of span.uploads) {
+      if (written < capacity) {
+        range.count = written * attribute.itemSize;
+        attribute.updateRanges[0] = range;
+      } else attribute.clearUpdateRanges();
+      attribute.needsUpdate = true;
+    }
+    if (mesh !== owner.root) {
+      span.draw.surface = this.surface;
+      draws.push(span.draw);
+    }
     return end;
   }
 
@@ -377,6 +418,17 @@ export class ParticleBatch implements Drawable {
         capacity: mesh.instanceMatrix.count,
         instances: mesh.count,
         draws,
+        triangles:
+          draws *
+          mesh.count *
+          ((this.geometry.index?.count ?? this.geometry.getAttribute("position").count) / 3),
+        particleSources: [
+          this.binding.particles.emitter ?? this.binding.kind,
+          ...Array.from(
+            (mesh.userData.particleSources as Set<ParticleRows3D>) ?? [],
+            (row) => row.emitter ?? this.binding.kind,
+          ),
+        ],
         reallocations,
         uploadedBytes: draws ? uploadedBytes : 0,
       });

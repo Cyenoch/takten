@@ -1158,6 +1158,81 @@ vec4 effect(vec2 uv) {
     return Array.from({ length: vertices.length / stride }, (_, i) => vertices[i * stride]);
   }
 
+  test("ordinary sprite commands use each view's clip, including rotated edges and held targets", async () => {
+    const fake = makeFakeRenderBindings();
+    await runTest(
+      Effect.gen(function* () {
+        const app = yield* buildApp(
+          createApp({ maxEntities: 16 })
+            .layer(headlessPlatform())
+            .use(transformPlugin)
+            .use(assetsPlugin)
+            .use(spritePlugin)
+            .use(nativeRender()),
+        );
+        const render = app.get(Render);
+        render.resize(256, 128, 1);
+        const assets = app.get(Assets);
+        const texture = targetTexture(assets, "source");
+        const preview = targetTexture(assets, "preview");
+        yield* assets.whenLoaded();
+        const camera = (x: number, offset: number, rotation: number) =>
+          view2D({
+            x,
+            y: 0,
+            zoom: 1,
+            rotation,
+            clearColor: 0,
+            viewport: { x: offset, y: 0, width: 128, height: 128 },
+          });
+        const near = camera(0, 0, 0);
+        const far = camera(5000, 128, Math.PI / 2);
+        const source = {
+          texture,
+          view: { ...near, layerMask: 0, viewport: { x: 0, y: 0, width: 16, height: 16 } },
+          everyFrames: 0,
+          clearAlpha: 1,
+        };
+        const held = { texture: preview, view: camera(5000, 0, 0), everyFrames: 0, clearAlpha: 1 };
+        const actors = [];
+        for (const x of [0, 5000, 84, 9999]) {
+          const sprite = app.world.spawn();
+          actors.push(sprite);
+          const edge = x === 84;
+          addTransform(app.world, sprite, {
+            x,
+            rotation: edge ? Math.PI / 2 : 0,
+            scaleY: edge ? 4 : 1,
+          });
+          app.world.add(sprite, Sprite, { texture, flipX: edge, layer: x === 9999 ? 1 : 0 });
+        }
+        app.step();
+        render.setViews([near, far], [source, held]);
+        app.frame(0);
+        app.frame(0);
+        const split = fake.submits.at(-1)!;
+        const counts = [];
+        for (let i = 0; i < split.cmds.length; i += CMD_STRIDE_WORDS) {
+          if (split.cmds[i] === CMD_KIND_DRAW_INDEXED) counts.push(split.cmds[i + 4]);
+        }
+        expect(counts).toEqual([12, 6, 6]);
+        expect(quadLeftEdges(split.vtxF32)).toEqual([-8, 116, 4992, 9991]);
+        render.setViews([near], [source, held]);
+        render.requestFrameDiagnostic();
+        app.frame(0);
+        expect(quadLeftEdges(fake.submits.at(-1)!.vtxF32)).toEqual([-8, 116, 9991]);
+        expect(render.consumeFrameDiagnostic()!.stats).toMatchObject({ drawn: 3, culled: 1 });
+        expect(render.drawnParts().map((p) => p.entity)).toEqual([
+          actors[0]!,
+          actors[2]!,
+          actors[3]!,
+        ]);
+        expect(render.drawnPartsOf(actors[1]!)[0]?.matrix.tx).toBe(5000);
+      }),
+      nativePlatform({ bindings: fake.bindings }),
+    );
+  });
+
   test("tilemap keeps camera, frozen target and screen depth lists separate", async () => {
     const frames = await renderTiles(
       (maps, assets) => {

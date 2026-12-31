@@ -451,16 +451,16 @@ test("macosInfoPlist escapes XML, sets high-DPI metadata, and optionally emits C
 
 test.each(["web", "wechat", "douyin", "native"])("CLI checks --aot for %s", async (target) => {
   const cliMain = join(import.meta.dir, "../../cli/src/main.ts");
-  const project = await createMinimalProject({
-    "src/main.ts": `export function configure() {}\n`,
-  });
+  // An accepted flag reaches project loading. Invalid pairs must fail before that.
+  const dir = await makeTempDir("takten-native-option-");
   const proc = Bun.spawnSync(
-    [process.execPath, cliMain, "build", project.root, "--target", target, "--aot"],
+    [process.execPath, cliMain, "build", dir, "--target", target, "--aot"],
     { stdout: "pipe", stderr: "pipe" },
   );
   const stderr = proc.stderr.toString();
   if (target === "native") {
-    expect(stderr).not.toContain("--aot is only valid");
+    expect(proc.exitCode).toBe(1);
+    expect(stderr).toContain("takten.json does not exist");
   } else {
     expect(proc.exitCode).toBe(2);
     expect(stderr).toContain("--aot is only valid for server, api, game-server, or native targets");

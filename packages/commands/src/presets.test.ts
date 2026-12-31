@@ -107,3 +107,68 @@ test("every preset of every engine package can be created, compiled and undone",
     }
   }
 });
+
+test("resolved post entries preserve inline values and locate conflicting curves and invalid camera ancestors", async () => {
+  const { registry } = await engineRegistry();
+  const file = "camera.scene";
+  const entities = {
+    eye: {
+      Camera3D: {},
+      Transform3D: {},
+      Environment3D: { toneMapping: "aces" },
+      ColorAdjust: { tonemap: "reinhard" },
+      PostShader: { params: { gain: 0.25 } },
+    },
+    neutral: { Camera3D: {}, Transform3D: {}, Environment3D: {}, ColorAdjust: { tonemap: "aces" } },
+    agx: {
+      Camera3D: {},
+      Transform3D: {},
+      Environment3D: { toneMapping: "agx" },
+      ColorAdjust: { tonemap: "reinhard" },
+    },
+    linear: {
+      Camera3D: {},
+      Transform3D: {},
+      Environment3D: { toneMapping: "linear" },
+      ColorAdjust: { tonemap: "agx" },
+    },
+    valid: { parent: "eye", PostShader: { camera: "eye" } },
+    planar: { Transform2D: {}, Camera2D: {}, PostShader: { stage: "scene" } },
+    unrelated: { PostShader: { camera: "eye" } },
+    misplaced: { domain: "presentation", parent: "eye", PostShader: { camera: "eye" } },
+  };
+  const doc = parseDocument(
+    JSON.stringify({ entities, versions: { PostShader: 1, Environment3D: 2 } }),
+    file,
+    registry,
+  );
+  const session = new EditSession({ registry, documents: new Map([[file, doc]]) });
+  const result = session.resolve(file);
+  expect(result.entities.get("eye")!.components.PostShader).toMatchObject({
+    params: { gain: 0.25 },
+  });
+  const conflicts = result.diagnostics
+    .map((issue) => issue.path)
+    .filter((path) => path.endsWith("/ColorAdjust/tonemap"));
+  expect(conflicts.sort()).toEqual([
+    "/entities/agx/ColorAdjust/tonemap",
+    "/entities/eye/ColorAdjust/tonemap",
+    "/entities/neutral/ColorAdjust/tonemap",
+  ]);
+  expect(result.diagnostics.map((issue) => issue.path)).toContain(
+    "/entities/unrelated/PostShader/camera",
+  );
+  expect(result.diagnostics.map((issue) => issue.path)).toContain(
+    "/entities/planar/PostShader/stage",
+  );
+  expect(
+    result.diagnostics.some(
+      (issue) =>
+        issue.path === "/entities/misplaced/PostShader/camera" &&
+        issue.message.includes("another World"),
+    ),
+  ).toBe(true);
+  expect(result.diagnostics.filter((issue) => issue.path.startsWith("/entities/valid"))).toEqual(
+    [],
+  );
+});

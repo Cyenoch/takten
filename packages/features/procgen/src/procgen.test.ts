@@ -131,6 +131,16 @@ test("surface density, world cells and exact triangle normals survive a rebake",
   const north = scatter({ ...area, height: 6 });
   const south = scatter({ ...area, y: 0, height: 6 });
   expect(whole).toEqual([...north, ...south]);
+  const matrices = (rows: typeof whole) =>
+    new Float32Array(
+      rows.flatMap((pose) => Object.values(affine3D.fromTRS(affine3D.identity(), pose))),
+    );
+  const replay = scatterSurface(options);
+  const southFirst = replay({ ...area, y: 0, height: 6 });
+  const northSecond = replay({ ...area, height: 6 });
+  expect(new Uint8Array(matrices([...northSecond, ...southFirst]).buffer)).toEqual(
+    new Uint8Array(matrices(whole).buffer),
+  );
   const raised = scatterSurface({
     ...options,
     density: (_x, y, _z, slope) => Number(y > 0 && slope > 0.1),

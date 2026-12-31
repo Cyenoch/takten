@@ -90,7 +90,7 @@ const verify = Effect.gen(function* () {
   };
   const camera = create(0, 0, 10);
   world.add(camera, Camera3D);
-  world.add(camera, Environment3D, { shadows: false });
+  world.add(camera, Environment3D, { shadows: false, toneMapping: "linear" });
   world.add(create(0, 0, 0), Light3D, { kind: "ambient", intensity: 1.5 });
   const view = view3D({
     camera,

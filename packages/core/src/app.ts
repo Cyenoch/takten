@@ -2150,8 +2150,12 @@ export class App implements CapacityInspection {
   }
 
   /** Receives the elapsed real seconds before input sampling, simulation steps and event delivery. */
-  onFrameStart(fn: (realDt: number) => void): void {
+  onFrameStart(fn: (realDt: number) => void): () => void {
     this.frameStarts.push(fn);
+    return () => {
+      const index = this.frameStarts.indexOf(fn);
+      if (index >= 0) this.frameStarts.splice(index, 1);
+    };
   }
 
   /** Prepare derived state from the completed tick before any `beforeStep` hook writes new input. */

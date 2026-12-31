@@ -115,11 +115,9 @@ export interface StagedVersion {
   readonly after: string | null;
 }
 
-/** Keep one binary input from the same read that determines the project revision. */
-export interface BinarySelection {
-  readonly path: string;
-  result?: { bytes: Uint8Array; digest: string };
-}
+/** Keep selected inputs from the same reads that determine the project revision. */
+export type BinaryInput = { bytes: Uint8Array; digest: string };
+export type BinarySelection = Map<string, BinaryInput | undefined>;
 
 export interface DocumentRead {
   readonly text: string | null;
@@ -162,7 +160,7 @@ export class ProjectFiles {
       remaining.delete(file);
       const digest = sha256Hex(bytes);
       inputs.set(file, digest);
-      if (selected?.path === file) selected.result = { bytes, digest };
+      if (selected?.has(file)) selected.set(file, { bytes, digest });
     }
     for (const [file, { before, after }] of staged ?? []) {
       if ((inputs.get(file) ?? null) !== after) throw new FileChangedError(file);

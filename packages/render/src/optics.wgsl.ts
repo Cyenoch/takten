@@ -30,35 +30,70 @@ fn read(uv: vec2<f32>) -> vec4<f32> {
 }`,
 };
 
+/** Shared by camera transfer, display post and antialiasing. Input is premultiplied sRGB. */
+export const DEBAND_WGSL = `fn tkDeband(c: vec4f, p: vec2f, amount: f32) -> vec4f {
+  if (amount == 0.0) { return c; }
+  let seed = vec2f(0.06711, 0.00584);
+  let delta = fract(52.982 * fract(dot(p, seed))) - fract(52.982 * fract(dot(p.yx + vec2f(37.0, 17.0), seed)));
+  let filtered = clamp(c.rgb + delta * (c.a * amount), vec3f(0.0), vec3f(c.a));
+  let rgb = select(filtered, vec3f(0.0), c.rgb <= vec3f(0.0));
+  return vec4f(select(rgb, vec3f(c.a), c.rgb >= vec3f(c.a * 0.999999)), c.a);
+}`;
+
+export const SRGB_WGSL = `fn tkDecode(c: vec3f) -> vec3f {
+  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+fn tkEncode(color: vec3f) -> vec3f {
+  let c = saturate(color);
+  return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3f(0.0031308));
+}`;
+
 /** Full-screen entry points and Three.js use the same linear-light Bloom kernels. */
 export const BLOOM_PREFILTER_FN_WGSL = `fn tkBloomPrefilter(uv: vec2f, image: texture_2d<f32>, imageSampler: sampler,
                     texel: vec2f, threshold: vec2f, inputMode: f32) -> vec4f {
-  let o = vec4f(texel, -texel) * 0.5;
-  let offsets = array(o.xy, o.zy, o.xw, o.zw);
-  var sum = vec3f(0.0);
-  for (var i = 0; i < 4; i++) {
+  let x = vec2f(texel.x, 0.0);
+  let y = vec2f(0.0, texel.y);
+  let d = vec4f(texel, -texel) * 0.5;
+  let offsets = array(-x-y, -y, x-y, -x, vec2f(0.0), x, -x+y, y, x+y, d.xy, d.zy, d.xw, d.zw);
+  var taps: array<vec3f, 13>;
+  for (var i = 0; i < 13; i++) {
     let s = textureSampleLevel(image, imageSampler, uv + offsets[i], 0.0);
-    var c = min(s.rgb, vec3f(64.0));
+    var c = clamp(s.rgb, vec3f(0.0), vec3f(64.0));
     if (inputMode < 0.5) {
-      c = min(s.rgb, vec3f(8.0));
+      c = min(c, vec3f(8.0));
     } else if (inputMode < 1.5) {
       let a = max(s.a, 1e-4);
-      c = min(pow(max(s.rgb / a, vec3<f32>(0.0)), vec3<f32>(2.2)) * s.a, vec3f(64.0));
+      c = min(tkDecode(max(s.rgb / a, vec3f(0.0))) * s.a, vec3f(64.0));
     }
     let level = max(c.r, max(c.g, c.b));
-    sum += c * smoothstep(threshold.x - threshold.y, threshold.x + threshold.y + 1e-4, level);
+    taps[i] = c * smoothstep(threshold.x - threshold.y, threshold.x + threshold.y + 1e-4, level);
   }
-  return vec4f(sum * 0.25, 1.0);
-}`;
+  let inner = taps[9] + taps[10] + taps[11] + taps[12];
+  let total = tkKaris(taps[4] + taps[3] + taps[1] + taps[0])
+            + tkKaris(taps[4] + taps[5] + taps[1] + taps[2])
+            + tkKaris(taps[4] + taps[3] + taps[7] + taps[6])
+            + tkKaris(taps[4] + taps[5] + taps[7] + taps[8])
+            + 4.0 * tkKaris(inner);
+  return vec4f(mix(total.rgb / total.a, inner * 0.25, 0.5), 1.0);
+}
+fn tkKaris(sum: vec3f) -> vec4f {
+  let mean = sum * 0.25;
+  return vec4f(mean, 1.0) / (1.0 + dot(mean, vec3f(0.2126, 0.7152, 0.0722)));
+}
+${SRGB_WGSL}`;
 
 export const BLOOM_DOWN_FN_WGSL = `fn tkBloomDown(uv: vec2f, image: texture_2d<f32>, imageSampler: sampler) -> vec4f {
-  let o = 0.5 / vec2f(textureDimensions(image));
-  var c = textureSampleLevel(image, imageSampler, uv, 0.0) * 4.0;
-  c += textureSampleLevel(image, imageSampler, uv - o, 0.0);
-  c += textureSampleLevel(image, imageSampler, uv + o, 0.0);
-  c += textureSampleLevel(image, imageSampler, uv + vec2f(-o.x, o.y), 0.0);
-  c += textureSampleLevel(image, imageSampler, uv + vec2f(o.x, -o.y), 0.0);
-  return c / 8.0;
+  let texel = 1.0 / vec2f(textureDimensions(image));
+  let x = vec2f(2.0 * texel.x, 0.0);
+  let y = vec2f(0.0, 2.0 * texel.y);
+  let d = vec4f(texel, -texel);
+  let inner = textureSampleLevel(image, imageSampler, uv + d.xy, 0.0) + textureSampleLevel(image, imageSampler, uv + d.zy, 0.0)
+            + textureSampleLevel(image, imageSampler, uv + d.xw, 0.0) + textureSampleLevel(image, imageSampler, uv + d.zw, 0.0);
+  let edges = textureSampleLevel(image, imageSampler, uv - x, 0.0) + textureSampleLevel(image, imageSampler, uv + x, 0.0)
+            + textureSampleLevel(image, imageSampler, uv - y, 0.0) + textureSampleLevel(image, imageSampler, uv + y, 0.0);
+  let corners = textureSampleLevel(image, imageSampler, uv - x - y, 0.0) + textureSampleLevel(image, imageSampler, uv + x - y, 0.0)
+              + textureSampleLevel(image, imageSampler, uv - x + y, 0.0) + textureSampleLevel(image, imageSampler, uv + x + y, 0.0);
+  return (textureSampleLevel(image, imageSampler, uv, 0.0) + inner) * 0.125 + edges * 0.0625 + corners * 0.03125;
 }`;
 
 export const BLOOM_UP_FN_WGSL = `fn tkBloomUp(uv: vec2f, image: texture_2d<f32>, imageSampler: sampler, gain: f32) -> vec4f {
@@ -176,7 +211,7 @@ export const LUT_WGSL = `fn tkLut(source: texture_2d<f32>, encoded: vec3f, n: i3
   return mix(mix(row0, row1, blend.g), mix(row2, row3, blend.g), blend.b);
 }`;
 
-/** Straight linear input after exposure. AgX's polynomial produces an encoded result. */
+/** Straight linear input after exposure. AgX's 2.2 look precedes the final sRGB transfer. */
 export const TONE_WGSL = `fn tkTone(rgb: vec3f, curve: f32) -> vec3f {
   let c = max(rgb, vec3f(0.0));
   if (curve == 1.0) { return c * (1.0 + c / 16.0) / (1.0 + c); }
@@ -192,14 +227,16 @@ fn tkFilmic(x: vec3<f32>) -> vec3<f32> {
   let c = x * 2.0;
   return (c * (0.22 * c + 0.03) + 0.002) / (c * (0.22 * c + 0.3) + 0.06) - 1.0 / 30.0;
 }
-fn tkAgX(x: vec3<f32>) -> vec3<f32> {
-  var c = mat3x3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
-                      0.0784335999999992, 0.878468636469772, 0.0784336,
-                      0.0792237451477643, 0.0791661274605434, 0.879142973793104) * x;
-  c = clamp((log2(max(c, vec3<f32>(1e-8))) + 12.47393) / 16.5, vec3<f32>(0.0), vec3<f32>(1.0));
+fn tkAgXContrast(linear: vec3f) -> vec3f {
+  let c = saturate((log2(max(linear, vec3f(1e-10))) + 12.47393) / 16.5);
   let c2 = c * c;
   let c4 = c2 * c2;
-  c = 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c + 0.4298 * c2 + 0.1191 * c - 0.00232;
+  return 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c + 0.4298 * c2 + 0.1191 * c - 0.00232;
+}
+fn tkAgX(x: vec3<f32>) -> vec3<f32> {
+  let c = tkAgXContrast(mat3x3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                      0.0784335999999992, 0.878468636469772, 0.0784336,
+                      0.0792237451477643, 0.0791661274605434, 0.879142973793104) * x);
   return mat3x3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
                      -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
                      -0.0990297440797205, -0.0989611768448433, 1.15107367264116) * c;

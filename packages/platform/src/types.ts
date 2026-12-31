@@ -586,8 +586,8 @@ export interface PlatformApi {
    */
   texturePath?(path: string): string;
   /**
-   * A whole image, by its path without a region, as an `.astc` file: a header of 16 bytes, then the blocks. Linear,
-   * without mipmaps, with premultiplied alpha. For GPUs with `WEBGL_compressed_texture_astc`; all others use
+   * A whole image, by its path without a region, as a planar premultiplied `.astc` image
+   * or a versioned spatial ASTC mip chain with straight alpha. For GPUs with `WEBGL_compressed_texture_astc`; all others use
    * `loadImage`. Undefined if the build made none of this image, and missing if it made none at all.
    */
   compressedTexture?(

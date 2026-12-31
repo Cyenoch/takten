@@ -150,8 +150,8 @@ function poseVectors(
   }
 }
 
-export function decodeTexture(texture: Texture) {
-  return sharp(texture.getImage()!)
+export function decodeTexture(texture: Texture | Uint8Array) {
+  return sharp(texture instanceof Uint8Array ? texture : texture.getImage()!)
     .toColourspace("srgb")
     .ensureAlpha()
     .raw()

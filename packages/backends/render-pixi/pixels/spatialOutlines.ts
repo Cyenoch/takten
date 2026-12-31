@@ -443,7 +443,7 @@ async function portrait() {
       width: 64,
       height: 64,
       clearAlpha: 0,
-      everyFrames: 0,
+      everyFrames: 4,
     });
     const panel = world.spawn();
     addTransform3D(world, panel);
@@ -475,6 +475,15 @@ async function portrait() {
         held.report.spatial!.targetBytes === bill,
       { bill, held: held.report.spatial!.targetBytes },
     );
+    world.setField(eye, RenderTarget2D, "everyFrames", 0);
+    const frozen = await picture(s);
+    check(
+      "a permanently frozen portrait drops the mask and color targets after publishing",
+      first.pixels.every((value, i) => value === frozen.pixels[i]) &&
+        frozen.report.spatial!.views[0]!.draws === 0 &&
+        frozen.report.spatial!.targetBytes === 0,
+      { bill, frozen: frozen.report.spatial!.targetBytes },
+    );
     world.set(eye, RenderTarget2D, { width: 128 });
     const resize = await picture(s);
     const resized = [resize.pixel(49, 32), resize.pixel(113, 32)];
@@ -499,6 +508,8 @@ async function parts() {
   data.set(new Uint8Array(indices.buffer), positions.byteLength);
   const descriptor: ModelDescriptor3D = {
     version: 1,
+    bufferBytes: data.byteLength,
+    decodedBufferBytes: data.byteLength,
     scenes: ["Main"],
     defaultScene: "Main",
     materials: ["Paint"],
@@ -621,7 +632,7 @@ async function pose() {
     const eye = world.spawn();
     addTransform3D(world, eye, { z: 10 });
     world.add(eye, Camera3D, { projection: "orthographic", height: 4, far: 30, clearColor: 0 });
-    world.add(eye, Environment3D, { toneMapping: "neutral", shadows: false });
+    world.add(eye, Environment3D, { toneMapping: "linear", shadows: false });
     const lamp = world.spawn();
     addTransform3D(world, lamp);
     world.add(lamp, Light3D, { kind: "ambient", intensity: 2 });

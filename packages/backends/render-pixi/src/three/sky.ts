@@ -25,6 +25,16 @@ export function skyRotation(matrix: Matrix3, yaw: number) {
   return matrix.set(c, 0, -s, 0, 1, 0, s, 0, c);
 }
 
+/** Map normalized screen coordinates (Y up) onto world-space camera rays. */
+export function cameraRays(camera: Camera, direction: Matrix3, rays: Matrix3) {
+  const p = camera.projectionMatrix.elements;
+  if (camera instanceof PerspectiveCamera)
+    rays.set(1 / p[0], 0, p[8] / p[0], 0, 1 / p[5], p[9] / p[5], 0, 0, -1);
+  else rays.set(0, 0, 0, 0, 0, 0, 0, 0, -1);
+  camera.updateWorldMatrix(true, false);
+  return direction.setFromMatrix4(camera.matrixWorld).multiply(rays);
+}
+
 export const skyGLSL = `
 vec3 tkSkyDirection(vec3 ray) {
   vec3 d = normalize(ray);
@@ -61,7 +71,7 @@ void main() {
 }`,
     fragmentShader: `precision highp float;
 #include <common>
-uniform sampler2D panorama;
+uniform highp sampler2D panorama;
 uniform float intensity, mip;
 varying vec3 ray;
 ${skyGLSL}
@@ -97,12 +107,7 @@ export function createSky(createShader = createSkyGL) {
   mesh.material.allowOverride = false;
   return {
     attach(scene: Scene, camera: Camera, map: Texture, width: number, height: number) {
-      const p = camera.projectionMatrix.elements;
-      if (camera instanceof PerspectiveCamera)
-        rays.set(1 / p[0], 0, p[8] / p[0], 0, 1 / p[5], p[9] / p[5], 0, 0, -1);
-      else rays.set(0, 0, 0, 0, 0, 0, 0, 0, -1);
-      camera.updateWorldMatrix(true, false);
-      direction.setFromMatrix4(camera.matrixWorld).multiply(rays);
+      cameraRays(camera, direction, rays);
       direction.premultiply(skyRotation(rays, scene.backgroundRotation.y));
       shader.bind(map, scene.backgroundIntensity, skyMip(map, camera, width, height));
       scene.background = null;

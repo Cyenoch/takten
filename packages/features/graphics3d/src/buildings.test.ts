@@ -63,7 +63,7 @@ test("authored interior faces share the scene anchor, placement and local axis o
       Transform3D: { y: 1 },
       Interior3D: { skyVisibility: 0.25 },
     },
-    attic: { domain: "presentation", Transform3D: { y: 8 }, Interior3D: {} },
+    attic: { domain: "presentation", parent: "root", Transform3D: { y: 2 }, Interior3D: {} },
     trap: {
       domain: "presentation",
       Opening3D: { from: "loft", to: "attic", face: "top", width: 0.5 },

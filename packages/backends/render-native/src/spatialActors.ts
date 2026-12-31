@@ -4,6 +4,8 @@ import { entitySlot, Read, type EntityId, type World } from "@takten/ecs";
 import {
   Billboard3D,
   Cutaway3D,
+  casterCoverage3D,
+  casterFade3D,
   detailBlend3D,
   Foliage3D,
   foliageProfile3D,
@@ -19,6 +21,7 @@ import {
   Terrain3D,
   TerrainSurface3D,
   VisibilityRange3D,
+  validateVisibilityRange3D,
   sampleDrawable3D,
   sampleFoliage3D,
   sampleModelAnimation3D,
@@ -196,6 +199,19 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
     return current;
   }
 
+  function refinedPlacement(shape: ModelShape) {
+    // LoaderBinding.get starts deferred I/O and marks the asset used by either pass.
+    const full = model(shape.detail);
+    if (!full) return shape.base;
+    const prior = refined.get(shape);
+    const placement = place(full, shape.base.selector, prior);
+    if (placement !== prior) {
+      prior?.instance?.dispose();
+      refined.set(shape, placement);
+    }
+    return placement;
+  }
+
   function selectModel(
     actor: Actor,
     shape: ModelShape,
@@ -220,17 +236,9 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
           (prior && prior.age < range.residence);
     if (!exact) return shape.base;
 
-    // LoaderBinding.get both starts deferred I/O and marks the asset used.
-    // Keep drawing the resident base until a color view has a ready replacement.
-    const full = model(shape.detail);
-    if (!full) return shape.base;
     const priorPlacement = refined.get(shape);
-    const placement = place(full, shape.base.selector, priorPlacement);
-    if (placement !== priorPlacement) {
-      priorPlacement?.instance?.dispose();
-      refined.set(shape, placement);
-    }
-    if (blend === undefined)
+    const placement = refinedPlacement(shape);
+    if (blend === undefined && placement !== shape.base)
       next.set(shape, {
         age: prior && (!priorPlacement || placement === priorPlacement) ? prior.age + 1 : 1,
         revision: prior?.revision ?? transform3DRevision(world, actor.entity),
@@ -312,29 +320,13 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         prior.residence === columns.residence[row] &&
         prior.transition === columns.transition[row] &&
         prior.shadowOnly === !!columns.shadowOnly[row] &&
+        prior.shadowFade === columns.shadowFade[row] &&
+        prior.shadowTolerance === columns.shadowTolerance[row] &&
         prior.shadowFar === columns.shadowFar[row]
       )
         return prior;
       const range = world.get(entity, VisibilityRange3D);
-      if (!(
-        Number.isFinite(range.near) &&
-        Number.isFinite(range.far) &&
-        Number.isFinite(range.deviation) &&
-        Number.isFinite(range.tolerance) &&
-        Number.isFinite(range.minimumDistance) &&
-        Number.isFinite(range.shadowFar) &&
-        range.near >= 0 &&
-        (range.far === 0 || range.far > range.near) &&
-        range.hysteresis >= 0 &&
-        range.hysteresis < 1 &&
-        range.transition >= 0 &&
-        range.transition <= 1 &&
-        range.deviation >= 0 &&
-        range.tolerance > 0 &&
-        range.minimumDistance >= 0 &&
-        range.shadowFar >= 0
-      ))
-        throw new Error("[render-native] entity " + entity + " invalid VisibilityRange3D");
+      validateVisibilityRange3D(entity, range);
       return range;
     }
 
@@ -554,10 +546,13 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
       const { entity, bounds, range, shape, transform } = actor;
       // Projection also updates distance and depth for the shadow passes.
       const color = (!bounds || projection.visible(bounds, range)) && !range?.shadowOnly;
-      const eligible =
-        actor.cast && (!bounds || !range?.shadowFar || projection.distance < range.shadowFar);
+      const fade = range && bounds ? casterFade3D(range, projection.distance) : 1;
+      const eligible = actor.cast && fade > 0;
       const sun = eligible && shadow && (!bounds || shadow.visible(bounds));
-      const faces = eligible && local.faceCount ? local.mask(bounds) : 0;
+      const faces =
+        eligible && local.faceCount
+          ? local.mask(bounds, range?.shadowTolerance ? actor.error : 0)
+          : 0;
       if (!color && !sun && !faces) continue;
       let shadowFlags = (sun ? CAST_SUN : 0) | (color ? 0 : SHADOW_ONLY) | (faces << 8);
       const caster = faces ? entity | (presentation ? 1 << 30 : 0) : 0;
@@ -592,12 +587,24 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         const active = color
           ? selectModel(actor, shape, projection, previous, next, blend)
           : shape.base;
-        // A missing fine mesh leaves the base completely covered. Both passes
-        // use the same projected error and the same camera's selection.
+        // The culling lens includes a guard texel. Measure the unpadded light raster.
+        let shadowLevel: ModelPlacement | undefined;
+        if (shape.detail && range?.shadowTolerance && (sun || faces)) {
+          const directional = sun
+            ? shadow.projectedError(actor.error) * (1 + 1 / shadow.height)
+            : 0;
+          const texels = Math.max(directional, faces ? local.errorTexels : 0);
+          shadowLevel =
+            !bounds || texels > range.shadowTolerance ? refinedPlacement(shape) : shape.base;
+        }
         const fraction = active !== shape.base && blend && blend < 1 ? blend : 0;
-        for (let level = 0; level < (fraction ? 2 : 1); level++) {
-          const placement = level === 0 ? active : shape.base;
+        const second = fraction ? shape.base : shadowLevel !== active ? shadowLevel : undefined;
+        for (let level = 0; level < (second ? 2 : 1); level++) {
+          const placement = level === 0 ? active : second!;
           const coverage = level === 0 ? fraction : -fraction;
+          const visible = color && (level === 0 || !!fraction);
+          const casts = shadowFlags && (!shadowLevel || shadowLevel === placement);
+          if (!visible && !casts) continue;
           if (profile && placement !== shape.base) validateFoliage(placement, profile.slot, entity);
           if (
             outline?.part &&
@@ -611,7 +618,11 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
             placement.validatedPart = outline.part;
           }
           const parts = modelParts(actor, placement);
-          const flags = placement.instance ? shadowFlags & ~STATIC_CASTER : shadowFlags;
+          const flags = casts
+            ? placement.instance
+              ? shadowFlags & ~STATIC_CASTER
+              : shadowFlags
+            : 0;
           const overrides = resolveSurface(
             surfaces,
             render,
@@ -626,23 +637,29 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
             if (!part.triangles) continue;
             let material = clipped(overrides?.[i] ?? part.material, cut);
             // Generated levels share blended geometry. Submit it once with its original opacity.
-            if (coverage > 0 && material.alphaMode === "blend") continue;
+            const shared = coverage > 0 && material.alphaMode === "blend";
+            if (shared && !(casts && shadowLevel)) continue;
+            const show = visible && !shared;
+            const detail = material.alphaMode === "blend" ? 0 : coverage;
+            const mask = shadowLevel ? 0 : detail;
+            const shadowCoverage = fade < 1 ? casterCoverage3D(fade, mask) : mask;
             if (plant && (!profile.slot || profile.slot === part.slot))
               material = plantMaterial(plant, material);
             scene.draws.add(
               part.mesh,
               placement.transforms[i]!,
-              color && decals ? decals.apply(material, actor.layer, bounds) : material,
+              show && decals ? decals.apply(material, actor.layer, bounds) : material,
               depth,
               part.palette,
-              flags,
+              show ? flags : flags | SHADOW_ONLY,
               actor.receive,
               actor.edgeShadow,
               caster,
-              outline,
+              show ? outline : undefined,
               part.ranges,
               presentation,
-              material.alphaMode === "blend" ? 0 : coverage,
+              detail,
+              shadowCoverage,
             );
           }
         }
@@ -688,6 +705,8 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         shape.kind === "solid" ? outline : undefined,
         undefined,
         presentation,
+        0,
+        fade < 1 ? fade : 0,
       );
     }
   }

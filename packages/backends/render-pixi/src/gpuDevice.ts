@@ -42,9 +42,12 @@ async function openDevice(
     throw new Error(`the adapter reads fewer than ${MIN_TEXTURES} textures in a shader`);
   }
   const request = adapter.requestDevice({
-    requiredFeatures: (["texture-compression-astc", "timestamp-query"] as const).filter((f) =>
-      adapter.features.has(f),
-    ),
+    requiredFeatures: [
+      "texture-compression-astc",
+      "texture-compression-unaligned",
+      "timestamp-query",
+      "float32-filterable",
+    ].filter((feature): feature is GPUFeatureName => adapter.features.has(feature)),
     requiredLimits: { maxSampledTexturesPerShaderStage, maxSamplersPerShaderStage },
   });
   const device = await request.catch((cause: Error) => {

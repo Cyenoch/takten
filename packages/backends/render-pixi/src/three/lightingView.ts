@@ -1,10 +1,20 @@
 import type { Environment3D, LightProbeView3D } from "@takten/graphics3d";
 import type { ReadonlyCursor } from "@takten/ecs";
 import type { QualityTier, SpatialLightingCapture } from "@takten/render";
-import type { OrthographicCamera, PerspectiveCamera, PointLight, Scene, SpotLight } from "three";
+import type {
+  DirectionalLight,
+  OrthographicCamera,
+  PerspectiveCamera,
+  PointLight,
+  Scene,
+  SpotLight,
+} from "three";
+import type { DiagnosticSession } from "../diagnostics";
 import type { ShadowCache } from "./casterCache";
 
 export interface LightingView {
+  readonly sun?: DirectionalLight;
+  readonly areaLights?: number;
   readonly mode: ReadonlyCursor<typeof Environment3D.schema>["localLights"];
   /** Shared shader layout for all cameras. Each view still admits lights using its own mode. */
   readonly expanded?: boolean;
@@ -15,6 +25,7 @@ export interface LightingView {
   readonly indoor?: Float32Array;
   readonly shadows?: ShadowCache;
   diagnostic?: SpatialLightingCapture;
+  session?: DiagnosticSession;
 }
 
 // Staging, display and inspector replays can share materials, but never the active light table.

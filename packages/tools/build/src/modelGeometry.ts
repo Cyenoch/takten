@@ -1,5 +1,6 @@
 import {
   DataReader,
+  modelInput3D,
   modelPrimitive3D,
   readModelDescriptor3D,
   type ModelDescriptor3D,
@@ -54,5 +55,13 @@ export async function openModelGeometry(path: string, file: ImportedFile) {
       return texture;
     },
   }));
-  return { descriptor, gltf, loader, resource };
+  const binary = descriptor.meshoptDecodedBytes ? resource(0) : undefined;
+  if (binary) {
+    const { MeshoptDecoder } = await import("three/addons/libs/meshopt_decoder.module.js");
+    await MeshoptDecoder.ready;
+    loader.setMeshoptDecoder(MeshoptDecoder);
+  }
+  const parse = (input: Readonly<Record<string, unknown>>) =>
+    loader.parseAsync(modelInput3D(input, binary), "");
+  return { descriptor, gltf, parse, resource };
 }

@@ -276,7 +276,7 @@ export async function decalReceivers() {
       emissive: 0x000020,
     });
     world.add(eye, Sky3D, { image: sky });
-    world.add(eye, Environment3D, { image: sky, intensity: 0.2 });
+    world.add(eye, Environment3D, { image: sky, intensity: 0.2, toneMapping: "linear" });
     world.add(eye, Fog3D, { mode: "combined", density: 0.02 });
     await Effect.runPromise(assets.whenLoaded());
     const limits = s.devices.at(-1)?.limits;

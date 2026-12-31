@@ -1031,3 +1031,50 @@ In the 3D edit viewport, authors SHALL be able to solo the resolved visibility g
 - **WHEN** a member changes its group and the author undoes the edit
 - **THEN** viewport display and picking follow the effective membership in both directions
 - **AND** leaving isolation or removing the group restores the surviving manual visibility settings without a document edit or an extra undo step
+
+### Requirement: Paint and erase terrain foliage density
+
+The terrain tool SHALL let authors paint density toward a chosen value, erase toward zero and preview seed-based placement on the selected tile. A completed stroke SHALL write one reversible change to the shared terrain source. Density edits SHALL preserve heights and vertex colors.
+
+#### Scenario: Paint a cropped tile under a transformed parent
+
+- **WHEN** an author paints a strip on a rotated tile, crosses a gap and releases on the tile
+- **THEN** the preview respects the tile bounds and stroke breaks, and reopened placements match the preview for the same seed and spacing
+- **AND** other uses of the terrain reflect the same source samples in their own transforms
+
+#### Scenario: Erase and undo
+
+- **WHEN** the author erases a patch, undoes it, then cancels another stroke
+- **THEN** the original coverage returns, including across the shared edge, and only the committed stroke contributed to history
+- **AND** a stroke that changes no samples adds no edit or empty mask to the file
+
+### Requirement: Inspect a selection of spatial collision recipes
+
+The editor SHALL offer a combined review for selected spatial collision recipes. Authors SHALL be able to inspect each recipe's geometry, destination and conflicts, adjust its placement inputs and accept the resulting set as one history entry.
+
+#### Scenario: Correct one recipe before applying
+
+- **WHEN** an author selects two placed recipes and one new recipe, sets its destination and resolves a renamed part using the existing remap operation
+- **THEN** the updated review shows the affected bodies and the resulting geometry for each selection before any document changes
+- **AND** dismissing the review leaves the original placements intact and accepting it once produces one undoable change
+
+### Requirement: Review one lighting bake in the spatial viewport
+
+An author SHALL be able to choose stationary contributors for one directional light or probe volume, run a bake, compare the result with the current view and save the reviewed output. The editor SHALL disclose the affected target, inputs and output location. Preview and cancellation SHALL leave the project and running game intact.
+
+#### Scenario: Review and use the saved result
+
+- **WHEN** an author previews a baked field, toggles it off and on, accepts it and reopens the saved output
+- **THEN** the editor offers assignment of a saved directional field to the light, or shows the saved probe path and its registration name
+- **AND** using the saved bytes in the normal game reproduces the reviewed lighting for the same scene and view
+
+#### Scenario: Keep a field after undoing its assignment
+
+- **WHEN** an author saves a new directional field, assigns it to a light and undoes that assignment
+- **THEN** the original light binding returns and the newly saved field remains available as an asset
+
+#### Scenario: Cancel or supersede an attempt
+
+- **WHEN** a bake is cancelled, its scene closes, or a contributing model changes before acceptance
+- **THEN** a late result cannot replace the current preview or previously accepted output
+- **AND** if the author tries to save a stale review, the editor identifies the changed input and offers a fresh bake

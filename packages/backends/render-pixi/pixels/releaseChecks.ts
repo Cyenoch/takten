@@ -1,6 +1,7 @@
 import { memoryPlugin, type AssetRegistry, type MemoryWarnings } from "@takten/assets";
 import type { PublishedAssets } from "@takten/build/runtime";
 import { AmbientLight2D, PointLight2D, SpriteNormal } from "@takten/light2d";
+import { configureLogging, ringSink } from "@takten/log";
 import { ColorAdjust, defineShader, Material, shaderHandle } from "@takten/render";
 import { AfterImage2D } from "@takten/sprite";
 import { setText, Text2D, textPlugin } from "@takten/text";
@@ -460,15 +461,19 @@ async function changedFile() {
   const isShown = await change(() => ({ width: 64, height: 64, data: magenta }));
   const second = await look();
   const after = s.imageBytes();
-  const { error } = console;
-  const logged: string[] = [];
-  Object.assign(console, {
-    error: (...args: unknown[]) => void logged.push(args.map(String).join(" ")),
-  });
-  await change(() => {
-    throw new Error("half a file");
-  });
-  Object.assign(console, { error });
+  const errors = ringSink();
+  configureLogging({ level: "error", sinks: [errors] });
+  try {
+    await change(() => {
+      throw new Error("half a file");
+    });
+  } finally {
+    configureLogging({ level: "warning" });
+  }
+  const logged = errors.records().map(({ properties }) => ({
+    path: properties.path,
+    error: String(properties.error),
+  }));
   const third = await look();
   const MAGENTA = [255, 0, 255];
   const all = (color: number[]) => [color, color, color, color];
@@ -484,7 +489,9 @@ async function changedFile() {
     "a file that cannot be read leaves the last image, and the log says so for each path",
     close(third, all(MAGENTA)) &&
       logged.length === 2 &&
-      logged.every((line) => line.includes("half a file")),
+      logged.some((record) => record.path === "quad") &&
+      logged.some((record) => record.path === "quad#xywh=0,0,32,32") &&
+      logged.every((record) => record.error.includes("half a file")),
     { third, logged },
   );
   s.end();

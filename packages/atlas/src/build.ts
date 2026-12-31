@@ -16,7 +16,6 @@ import {
   formatExtension,
   sharpImageBackend,
   type TrimmedImage,
-  trimRgba,
 } from "./compositor";
 import type { ResolvedPackOptions } from "./config";
 import { defineOwn, formatAtlasFrameId } from "./manifest";
@@ -242,14 +241,40 @@ function prepareFrameImage(
   override: AtlasFrameTrimOverride | undefined,
 ): TrimmedImage {
   if (!options.trim || override === "skip") return untrimmedImage(decoded);
-  const candidate = override
-    ? cropRgba(decoded, override, relPath)
-    : trimRgba(decoded, options.trimThreshold);
+  const bounds = override ?? computeTrimBounds(decoded, options.trimThreshold, relPath);
+  const candidate = cropRgba(decoded, bounds, relPath);
   const origArea = decoded.width * decoded.height;
   const savedRatio = origArea > 0 ? (origArea - candidate.width * candidate.height) / origArea : 0;
   return candidate.trimmed && savedRatio > options.trimMinSavings
     ? candidate
     : untrimmedImage(decoded);
+}
+
+/** Linear filtering across an antialiased edge needs its transparent neighbour inside the quad. */
+export function computeTrimBounds(
+  image: DecodedRgbaImage,
+  alphaThreshold: number,
+  context: string,
+) {
+  const bounds = computeOpaqueBounds(image, { alphaThreshold, context });
+  if (bounds.empty) return bounds;
+  const { x, y, width, height } = bounds;
+  const stride = image.width;
+  const soft = (start: number, step: number, count: number) => {
+    for (let i = 0; i < count; i++) {
+      const alpha = image.data[4 * (start + i * step) + 3]!;
+      if (alpha > alphaThreshold && alpha < 255) return true;
+    }
+    return false;
+  };
+  const first = y * stride + x;
+  const left = x > 0 && soft(first, stride, height) ? x - 1 : x;
+  const top = y > 0 && soft(first, 1, width) ? y - 1 : y;
+  let right = x + width;
+  let bottom = y + height;
+  if (right < stride && soft(first + width - 1, stride, height)) right++;
+  if (bottom < image.height && soft(first + (height - 1) * stride, 1, width)) bottom++;
+  return { ...bounds, x: left, y: top, width: right - left, height: bottom - top };
 }
 
 async function packGroup(

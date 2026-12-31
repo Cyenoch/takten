@@ -3,6 +3,8 @@ import {
   type FloatType,
   UnsignedIntType,
   RedIntegerFormat,
+  RGIntegerFormat,
+  RGFormat,
   NearestFilter,
   NearestMipmapNearestFilter,
   RedFormat,
@@ -20,8 +22,18 @@ export type TargetFactory<T extends RenderTarget> = new (
 
 export interface DepthReducer<T extends RenderTarget> {
   readonly type: typeof FloatType | typeof UnsignedIntType;
-  reduce(source: Texture, lod: number, target: T, level: number, reversed: boolean): void;
+  reduce(
+    source: Texture,
+    lod: number,
+    target: T,
+    level: number,
+    maximum: boolean,
+    nearest?: Texture,
+  ): void;
+  dispose(): void;
 }
+
+export type DepthChannels = "nearest" | "farthest" | "both";
 
 /** Level zero is the caller's raw scene depth. Alternating native mip levels
  * avoids sampling an attached texture on either graphics API. */
@@ -36,11 +48,21 @@ export class DepthPyramid<T extends RenderTarget> {
     width: number,
     height: number,
     type: DepthReducer<T>["type"],
+    readonly channels: DepthChannels,
   ) {
+    const dual = channels === "both";
+    const format =
+      type === UnsignedIntType
+        ? dual
+          ? RGIntegerFormat
+          : RedIntegerFormat
+        : dual
+          ? RGFormat
+          : RedFormat;
     const count = Math.floor(Math.log2(Math.max(width, height)));
     for (let base = 1; base <= Math.min(2, count); base++) {
       const target = new Target(Math.max(1, width >> base), Math.max(1, height >> base), {
-        format: type === UnsignedIntType ? RedIntegerFormat : RedFormat,
+        format,
         type,
         depthBuffer: false,
         minFilter: NearestMipmapNearestFilter,
@@ -64,11 +86,16 @@ export class DepthPyramid<T extends RenderTarget> {
     }
   }
 
-  build(pass: DepthReducer<T>, depth: Texture, reversed: boolean) {
+  build(pass: DepthReducer<T>, depth: Texture, reversed: boolean, nearest?: Texture) {
+    // R carries the requested extremum. A paired G always carries the opposite one.
+    const maximum = this.channels === "farthest" ? !reversed : reversed;
     let source = depth;
     let lod = 0;
     for (const level of this.levels) {
-      pass.reduce(source, lod, level.target, level.lod, reversed);
+      // SSR already has the complete surface prepass, including late draws.
+      // Only the first reduction reads that input alongside phase-one depth.
+      pass.reduce(source, lod, level.target, level.lod, maximum, nearest);
+      nearest = undefined;
       source = level.target.texture;
       lod = level.lod;
     }

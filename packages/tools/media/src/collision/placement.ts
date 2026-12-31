@@ -1,14 +1,16 @@
 import {
-  collisionRegistry,
+  collisionKind,
   placementChild,
   placementGeometry,
   type CollisionRecipe,
 } from "@takten/build/collision";
-import { dataEqual } from "@takten/commands";
+import { CommandError, dataEqual, editingRegistry, getData, type DataSet } from "@takten/commands";
 import type { commandCall } from "@takten/session";
 import {
+  compareKeys,
   entitiesOf,
   fieldApplies,
+  isObject,
   jsonEqual,
   normalizeDocument,
   own,
@@ -16,43 +18,35 @@ import {
   resolveWithSources,
   type ComponentRegistry,
   type DocumentSet,
+  type EntitySource,
   type JsonObject,
   type SourceDocument,
 } from "@takten/scene";
+import type { CollisionInput } from "../models/tools/requests";
 import { physical, type Bake, type Part } from "./bake";
 
 type Placement = NonNullable<CollisionRecipe["placement"]>;
+export type BakedRecipe = CollisionInput & { recipe: CollisionRecipe; result: Bake };
 
-function usesGeometry(
-  registry: ComponentRegistry,
-  names: ReadonlySet<string>,
-  collider?: JsonObject,
-) {
-  return (
+function geometryName(registry: ComponentRegistry, collider?: JsonObject) {
+  if (
     typeof collider?.geometry === "string" &&
-    names.has(collider.geometry) &&
     fieldApplies(registry.get("Collider3D")!, "geometry", collider)
-  );
+  )
+    return collider.geometry;
+  return undefined;
 }
 
-/** Hand-authored references use the same catalog, including references in expanded prefabs. */
-export function existingUses(
-  result: Bake,
-  documents: DocumentSet,
-  registry: ComponentRegistry,
-  recipe: CollisionRecipe,
-) {
-  const names = new Set([...result.parts, ...placementGeometry(recipe)].map((part) => part.name));
-  const affected: string[] = [];
-  for (const path of documents.keys()) {
-    const { entities } = resolveDocument(documents, registry, path);
-    for (const entity of entities.values()) {
-      if (usesGeometry(registry, names, entity.components.Collider3D))
-        affected.push(path + "#" + entity.id);
-    }
-  }
-  return affected;
+function conflict(files: string[], reason: string, detail = reason): never {
+  const owners = files.join(", ");
+  const message = files.length > 1 ? owners + ": " + detail : detail;
+  throw new CommandError({
+    code: "CONFLICT",
+    message: `[CONFLICT] ${owners}: ${reason}`,
+    issues: files.map((file) => ({ file, path: "/placement", message })),
+  });
 }
+
 function fields(part: Part): JsonObject {
   if (part.kind !== "polygon") return { shape: part.kind, geometry: part.name };
   return {
@@ -64,13 +58,15 @@ function fields(part: Part): JsonObject {
 }
 
 function original(
+  file: string,
   document: SourceDocument,
   placement: Placement,
   component: string,
   child: Placement["children"][number],
 ) {
   const result = placementChild(document, placement, component, child);
-  if (result.issue) throw new Error(`[CONFLICT] ${placement.file}: ${result.issue.message}`);
+  if (result.issue)
+    conflict([file], `${placement.file}#${result.issue.path}: ${result.issue.message}`);
   return result;
 }
 
@@ -99,55 +95,46 @@ export function verifyPlacement(
       (part.kind !== "polygon" && !dataEqual(physical(part), child.geometry))
     )
       throw new Error(`${file}: stale collision part ${part.name}`);
-    original(document, p, component, child);
+    original(file, document, p, component, child);
   }
 }
 
-export function planPlacement(
-  file: string,
-  recipe: CollisionRecipe,
-  result: Bake,
-  documents: DocumentSet,
-  registry: ComponentRegistry,
-  destination?: { file: string; body: string },
-  remap: Readonly<Record<string, string>> = {},
+function assignments({ recipe, result, remap = {} }: BakedRecipe) {
+  const previous = recipe.placement?.children;
+  const byKey = new Map(previous?.map((child) => [child.key, child.id]));
+  return result.parts.map((part) => {
+    const mapped = own(remap, part.name);
+    return { part, id: mapped ?? byKey.get(part.key) ?? "collision-" + part.name, mapped };
+  });
+}
+
+function place(
+  { file, recipe, result, remap = {} }: BakedRecipe,
+  { file: scene, body }: { file: string; body: string },
+  source: SourceDocument,
+  entities: Record<string, EntitySource>,
+  parts: ReturnType<typeof assignments>,
 ) {
   const previous = recipe.placement;
-  const target = destination ?? previous;
-  if (!target) throw new Error(`${file}: choose a destination file and body`);
-  if (previous && (previous.file !== target.file || previous.body !== target.body))
-    throw new Error(`${file}: refresh the original placement ${previous.file}#${previous.body}`);
-  const { file: scene, body } = target;
-  const source = documents.get(scene);
-  if (!source) throw new Error(`${file}: missing document ${scene}`);
-  const entities = { ...entitiesOf(source) };
-  if (!own(entities, body)) throw new Error(`${scene}: missing local owner ${body}`);
   const planar = recipe.kind === "mask";
-  if (!previous && !planar) {
-    const uses = existingUses(result, documents, registry, recipe);
-    if (uses.includes(scene + "#" + body))
-      return { commands: [], affected: uses, placement: undefined };
-  }
   const component = planar ? "Collider2D" : "Collider3D";
   const remaining = new Map(previous?.children.map((child) => [child.id, child]));
   for (const name of Object.keys(remap)) {
     if (!result.parts.some((part) => part.name === name))
-      throw new Error(`${scene}: unknown collision part ${name} in remap`);
+      conflict([file], `${scene}: unknown collision part ${name} in remap`);
   }
-  const children = result.parts.map((part) => {
-    const mapped = own(remap, part.name);
-    const old = mapped
-      ? remaining.get(mapped)
-      : Array.from(remaining.values()).find((child) => child.key === part.key);
-    if (mapped && !old) throw new Error(`${scene}: invalid remap ${part.name} to ${mapped}`);
-    const id = old?.id ?? "collision-" + part.name;
+  const children = parts.map(({ part, id, mapped }) => {
+    const old = remaining.get(id);
+    if (mapped && !old) conflict([file], `${scene}: invalid remap ${part.name} to ${mapped}`);
+    if (old && !mapped && old.key !== part.key)
+      conflict([file], `${scene}#${id} needs an explicit remap`);
     const managed = fields(part);
     if (old) {
-      const { entity, collider } = original(source, previous!, component, old);
+      const { entity, collider } = original(file, source, previous!, component, old);
       entities[id] = { ...entity, [component]: { ...collider, ...managed } };
       remaining.delete(id);
     } else {
-      if (own(entities, id)) throw new Error(`[CONFLICT] ${scene}: ${id} already exists`);
+      if (own(entities, id)) conflict([file], `${scene}#${id} already exists`);
       entities[id] = { parent: body, ...(planar && { Transform2D: {} }), [component]: managed };
     }
     return {
@@ -158,7 +145,7 @@ export function planPlacement(
     };
   });
   for (const child of remaining.values()) {
-    const { entity } = original(source, previous!, component, child);
+    const { entity } = original(file, source, previous!, component, child);
     if (
       !jsonEqual(entity, {
         parent: body,
@@ -166,44 +153,154 @@ export function planPlacement(
         [component]: child.fields as JsonObject,
       })
     )
-      throw new Error(`[CONFLICT] ${scene}: edited ${child.id} needs an explicit remap`);
+      conflict([file], `${scene}: edited ${child.id} needs an explicit remap`);
     delete entities[child.id];
   }
-  const updated = normalizeDocument({ ...source, entities }, scene, registry);
-  const after = new Map(documents).set(scene, updated);
-  const affected: string[] = [];
-  const placement = { file: scene, body, fingerprint: result.fingerprint, children };
-  const accepted = collisionRegistry(registry, recipe);
-  const proposed = collisionRegistry(registry, { ...recipe, placement });
-  const names = new Set(result.parts.map((part) => part.name));
-  const managedIds = new Set(children.map((child) => child.id));
-  for (const path of documents.keys()) {
-    const before = resolveDocument(documents, accepted, path);
-    const { resolved: next, field } = resolveWithSources(after, proposed, path);
-    const issue = next.diagnostics.find(
-      (d) => !before.diagnostics.some((old) => jsonEqualIssue(old, d)),
-    );
-    if (issue) throw new Error(`[CONFLICT] ${issue.file}${issue.path}: ${issue.message}`);
-    for (const entity of next.entities.values()) {
-      if (!entity.components[component]) continue;
-      if (!planar) {
-        if (usesGeometry(proposed, names, entity.components.Collider3D))
-          affected.push(path + "#" + entity.id);
-        continue;
-      }
-      const origin = field(entity.id, component, "shape").declaration;
-      if (origin.file === scene && managedIds.has(origin.entity))
-        affected.push(path + "#" + entity.id);
-    }
-  }
-  const commands: (typeof commandCall.Type)[] = [];
-  if (!dataEqual(previous, placement))
-    commands.push({ name: "data.set", input: { file, path: ["placement"], value: placement } });
-  if (!jsonEqual(source, updated))
-    commands.push({ name: "document.write", input: { file: scene, document: updated } });
-  return { commands, affected, placement };
+  return { file: scene, body, fingerprint: result.fingerprint, children };
 }
 
-function jsonEqualIssue(a: { file: string; path: string; message: string }, b: typeof a) {
-  return a.file === b.file && a.path === b.path && a.message === b.message;
+/** Resolve each occurrence once, including hand-authored uses of named geometry. */
+export function placementUses(
+  inputs: readonly BakedRecipe[],
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  proposed?: {
+    documents: DocumentSet;
+    registry: ComponentRegistry;
+    placements: Map<string, Placement>;
+  },
+) {
+  const affected = new Map<string, string[]>();
+  const names = new Map<string, string>();
+  const planar = new Map<string, string>();
+  for (const { file, recipe, result } of inputs) {
+    affected.set(file, []);
+    const placement = proposed?.placements.get(file);
+    if (recipe.kind === "mask") {
+      if (placement)
+        for (const child of placement.children) planar.set(placement.file + "#" + child.id, file);
+    } else {
+      for (const part of result.parts) names.set(part.name, file);
+      if (!placement) for (const part of placementGeometry(recipe)) names.set(part.name, file);
+    }
+  }
+  const current = proposed?.registry ?? registry;
+  const files = proposed?.documents ?? documents;
+  for (const path of [...documents.keys()].sort(compareKeys)) {
+    const traced = planar.size ? resolveWithSources(files, current, path) : undefined;
+    const next = traced?.resolved ?? resolveDocument(files, current, path);
+    if (proposed && next.diagnostics.length) {
+      const before = resolveDocument(documents, registry, path);
+      const issue = next.diagnostics.find(
+        (d) =>
+          !before.diagnostics.some(
+            (old) => old.file === d.file && old.path === d.path && old.message === d.message,
+          ),
+      );
+      if (issue) {
+        const segments = issue.path
+          .slice(1)
+          .split("/")
+          .map((key) => key.replaceAll("~1", "/").replaceAll("~0", "~"));
+        const value = getData(documents.get(issue.file), segments);
+        const ids = new Set(segments.flatMap((segment) => segment.split("/")));
+        if (typeof value === "string") ids.add(value.split("/").at(-1)!);
+        const owners = inputs.filter(
+          ({ file, recipe }) =>
+            recipe.placement?.children.some(
+              ({ id, geometry }) => ids.has(id) || (geometry && geometry.name === value),
+            ) || proposed.placements.get(file)?.children.some(({ id }) => ids.has(id)),
+        );
+        conflict(
+          (owners.length ? owners : inputs).map((item) => item.file),
+          `${issue.file}#${issue.path}: ${issue.message}`,
+          `${issue.file}: ${issue.message}`,
+        );
+      }
+    }
+    for (const entity of next.entities.values()) {
+      const name = geometryName(current, entity.components.Collider3D);
+      let file = name && names.get(name);
+      if (traced && entity.components.Collider2D) {
+        const origin = traced.field(entity.id, "Collider2D", "shape").declaration;
+        file = planar.get(origin.file + "#" + origin.entity);
+      }
+      if (file) affected.get(file)!.push(path + "#" + entity.id);
+    }
+  }
+  return affected;
+}
+
+export function planPlacements(
+  inputs: readonly BakedRecipe[],
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  data: DataSet,
+) {
+  const drafts = new Map<string, Record<string, EntitySource>>();
+  const placements = new Map<string, Placement>();
+  const claims = new Map<string, string>();
+  const commands: (typeof commandCall.Type)[] = [];
+  const nextData = new Map(data);
+  for (const [file, value] of data) {
+    if (!file.endsWith(collisionKind.suffix)) continue;
+    const { placement } = value as CollisionRecipe;
+    if (placement)
+      for (const child of placement.children) claims.set(placement.file + "#" + child.id, file);
+  }
+  const writes = inputs.flatMap((input) => {
+    const { file, recipe, result } = input;
+    const previous = recipe.placement;
+    const target = input.destination ?? previous;
+    if (!target) return [];
+    const { file: scene, body } = target;
+    if (previous && (previous.file !== scene || previous.body !== body))
+      conflict([file], `refresh the original placement ${previous.file}#${previous.body}`);
+    const source = documents.get(scene);
+    if (!source) conflict([file], `missing document ${scene}`);
+    const owner = own(entitiesOf(source), body);
+    if (!owner) conflict([file], `${scene}: missing local owner ${body}`);
+    if (!previous && recipe.kind !== "mask" && isObject(owner.Collider3D)) {
+      const name = geometryName(registry, owner.Collider3D);
+      if (result.parts.some((part) => part.name === name)) return [];
+    }
+    const claim = (id: string) => {
+      const key = scene + "#" + id;
+      const other = claims.get(key);
+      if (other && other !== file) conflict([other, file].sort(compareKeys), `both claim ${key}`);
+      claims.set(key, file);
+    };
+    if (previous) for (const child of previous.children) claim(child.id);
+    const parts = assignments(input);
+    for (const { id } of parts) claim(id);
+    return [{ input, target, parts, source }];
+  });
+  for (const { input, target, parts, source } of writes) {
+    const { file, recipe } = input;
+    const scene = target.file;
+    const entities = drafts.get(scene) ?? { ...entitiesOf(source) };
+    drafts.set(scene, entities);
+    const placement = place(input, target, source, entities, parts);
+    placements.set(file, placement);
+    if (!dataEqual(recipe.placement, placement)) {
+      nextData.set(file, { ...recipe, placement });
+      commands.push({ name: "data.set", input: { file, path: ["placement"], value: placement } });
+    }
+  }
+  const proposed = editingRegistry(registry, nextData, [collisionKind]);
+  const after = new Map(documents);
+  for (const [file, entities] of drafts) {
+    const source = documents.get(file)!;
+    const document = normalizeDocument({ ...source, entities }, file, proposed);
+    if (!jsonEqual(source, document)) {
+      after.set(file, document);
+      commands.push({ name: "document.write", input: { file, document } });
+    }
+  }
+  const affected = placementUses(inputs, documents, registry, {
+    documents: after,
+    registry: proposed,
+    placements,
+  });
+  return { commands, placements, affected };
 }

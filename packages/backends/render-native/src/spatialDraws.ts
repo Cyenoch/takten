@@ -44,8 +44,30 @@ export class SpatialDraws {
     ranges?: readonly ModelPart3D[],
     presentation = false,
     detailCoverage = 0,
+    shadowCoverage = detailCoverage,
   ) {
     const shadowOnly = (shadowFlags & SHADOW_ONLY) !== 0;
+    // One instance row has one signed mask. Split only when the passes disagree.
+    if (shadowOnly) detailCoverage = shadowCoverage;
+    else if (shadowFlags && shadowCoverage !== detailCoverage) {
+      this.add(
+        mesh,
+        transform,
+        material,
+        depth,
+        palette,
+        shadowFlags | SHADOW_ONLY,
+        false,
+        false,
+        caster,
+        undefined,
+        undefined,
+        presentation,
+        shadowCoverage,
+      );
+      shadowFlags = 0;
+      caster = 0;
+    }
     if (
       shadowFlags & STATIC_CASTER &&
       (palette ||

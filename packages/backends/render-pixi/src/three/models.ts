@@ -3,6 +3,7 @@ import {
   DataReader,
   validateModelSelection3D,
   type AssetsApi,
+  type AssetLoader,
   type LoaderBinding,
   type ModelDescriptor3D,
 } from "@takten/assets";
@@ -33,10 +34,8 @@ import {
   type AnimationAction,
 } from "three";
 
-import { Semaphore } from "effect";
 import {
   ModelBudget,
-  loadModel,
   localResources,
   meshParts,
   type ModelFiles,
@@ -213,6 +212,7 @@ export function registerModels(
   app: App,
   policy: ResidencyPolicy = defaultResidency,
   backend: GpuBackend | "pending" = "webgl2",
+  stageReplacement?: AssetLoader<ModelSource>["stageReplacement"],
 ) {
   const simulation = app.components.has(Model3D.name)
     ? checkConsumers(app.world, "world", assets, app.components)
@@ -221,10 +221,11 @@ export function registerModels(
     app.hasPresentation && app.presentationComponents.has(Model3D.name)
       ? checkConsumers(app.presentation, "presentation", assets, app.presentationComponents)
       : undefined;
-  const loads = Semaphore.makeUnsafe(policy.maxLoads);
   const budget = new ModelBudget(policy, backend);
   const binding = assets.setLoader("model3d", {
-    load: (path) => loads.withPermit(loadModel(files, path, budget)),
+    load: (path, _needs, demand) => budget.load(files, path, demand),
+    stageReplacement,
+    retire: (source) => source.retire(),
     unload: release,
     inUse: (source) => source.references > 1,
     byteSize: (source) => source.bytes,
@@ -291,6 +292,15 @@ export function modelInstance(
   const binding = models.get(assets);
   const source = binding?.get(handle);
   if (!source) return undefined;
+  return instantiateModel(source, scene, () => binding?.get(handle) === source);
+}
+
+/** A staged candidate has the same meshes and pose bindings as an installed model. */
+export function instantiateModel(
+  source: ModelSource,
+  scene: string,
+  current: () => boolean,
+): ModelInstance {
   const { path, descriptor, clips } = source;
   validateModelSelection3D(path, descriptor, { scene });
   const selected = scene || descriptor.defaultScene;
@@ -393,7 +403,7 @@ export function modelInstance(
       validateModelSelection3D(`${path} entity ${entity}`, descriptor, { scene, part });
       validatedPart = part;
     },
-    current: () => binding?.get(handle) === source,
+    current,
     retain: () => retain(source),
     durationOf: (name) => {
       const clip = clips.get(name);

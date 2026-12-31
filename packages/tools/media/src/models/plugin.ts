@@ -1,18 +1,41 @@
 import { deserialize, serialize } from "node:v8";
 import { motionKind } from "@takten/animation/motion";
-import { validateModelSelection3D, type ModelDescriptor3D } from "@takten/assets";
+import {
+  decodeEnvironment,
+  validateModelSelection3D,
+  type ModelDescriptor3D,
+} from "@takten/assets";
 import { AssetsServiceKey, type AssetContext } from "@takten/build";
 import { modelLevelKind, type ModelLevel } from "@takten/build/model-level";
 import { parseData } from "@takten/commands";
-import { definePlugin, sha256Hex } from "@takten/tools-host";
+import { definePlugin, isMiniGameTarget, matchesAny, sha256Hex } from "@takten/tools-host";
 import { voxelKind } from "@takten/voxel/authoring";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Schema } from "effect";
+import { FloatType } from "three";
+import { EXRLoader } from "three/addons/loaders/EXRLoader.js";
+import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 
-import { cached, toolVersion } from "../cache";
+import { cached } from "../cache";
+import { Config as TexturesConfig } from "../textures/plugin";
 import { compileModel } from "./compile";
 import { deliverModel, voxelSource } from "./deliver";
 
 export const name = "models";
+
+const compressionMode = Schema.Literals(["meshopt", "quantize", "none"]);
+export const Config = Schema.Struct({
+  compression: Schema.optionalKey(
+    Schema.Union([
+      compressionMode,
+      Schema.Struct({
+        web: Schema.optionalKey(compressionMode),
+        native: Schema.optionalKey(compressionMode),
+        wechat: Schema.optionalKey(compressionMode),
+        douyin: Schema.optionalKey(compressionMode),
+      }),
+    ]),
+  ),
+});
 
 // Compiled entities include inherited prefab fields and the overrides of each placement.
 function checkSelections(
@@ -69,11 +92,27 @@ function checkSelections(
 
 export const modelsPlugin = definePlugin({
   name,
+  Config,
   requires: [AssetsServiceKey],
-  layer: () =>
+  layer: ({ compression }) =>
     Layer.effectDiscard(
       Effect.gen(function* () {
         const assets = yield* AssetsServiceKey;
+        yield* assets.importer(
+          "environment",
+          {
+            kind: "texture",
+            extensions: ["hdr", "exr"],
+            async convert({ path, content }, { target }) {
+              decodeEnvironment(path, await content.bytes(), {
+                hdr: new HDRLoader().setDataType(FloatType),
+                exr: new EXRLoader().setDataType(FloatType),
+              });
+              return { name: isMiniGameTarget(target) ? path + ".bin" : path, content };
+            },
+          },
+          name,
+        );
         yield* assets.importer(
           name,
           {
@@ -83,6 +122,14 @@ export const modelsPlugin = definePlugin({
               const { project, scenes, target, motion, readModelAnimation, signal } = context;
               const bytes = await content.bytes();
               try {
+                const platform = target === "dev" ? "web" : target;
+                const configured =
+                  typeof compression === "string" ? compression : compression?.[platform];
+                const mode = configured ?? (isMiniGameTarget(platform) ? "quantize" : "auto");
+                if (mode === "meshopt" && isMiniGameTarget(platform))
+                  throw new Error(
+                    `config.compression: ${platform} loads WebAssembly from packaged paths. Select quantize or none.`,
+                  );
                 const voxel = path.endsWith(".voxel") ? voxelSource(path, bytes) : undefined;
                 const level = /\.lod$/i.test(path)
                   ? (parseData(
@@ -96,17 +143,26 @@ export const modelsPlugin = definePlugin({
                   : voxel
                     ? new TextEncoder().encode(voxelKind.serialize(voxel))
                     : bytes;
+                const textures = project.config.plugins.find(
+                  (p) => p.use === "@takten/media/textures",
+                );
+                const astc =
+                  textures && target !== "dev" && target !== "native"
+                    ? Schema.decodeUnknownSync(TexturesConfig)(textures.config).astc.find((rule) =>
+                        matchesAny(rule.include, path),
+                      )
+                    : undefined;
+                if (astc && (!astc.mipmaps || astc.role === "data" || astc.normalMap))
+                  throw new Error("model color textures require mipmaps: true and role: color");
                 const options = {
-                  descriptorVersion: 3,
+                  astc,
+                  descriptorVersion: 4,
+                  compression: mode,
                   path,
                   target,
                   readModelAnimation,
                   animationVersion: 2,
-                  ...(level && {
-                    level,
-                    simplifier: toolVersion("meshoptimizer"),
-                    transform: toolVersion("@gltf-transform/functions"),
-                  }),
+                  level,
                   ...(motion && { motion: sha256Hex(motionKind.serialize(motion)) }),
                 };
                 const packed = await cached(
@@ -127,7 +183,9 @@ export const modelsPlugin = definePlugin({
                           ...(motion && { sockets: motion.sockets, takes: motion.clips }),
                         }
                       : undefined;
-                    return serialize(await compileModel(path, result.bytes, inputs, level));
+                    return serialize(
+                      await compileModel(path, result.bytes, inputs, level, astc, mode, signal),
+                    );
                   },
                   signal,
                 );
@@ -139,6 +197,13 @@ export const modelsPlugin = definePlugin({
                 checkSelections(path, descriptor, scenes);
                 return {
                   name: voxel || level ? path + ".json" : path,
+                  modelInput: {
+                    target,
+                    bytes,
+                    ...(level && { levelBytes: source }),
+                    ...(motion && { motion }),
+                    ...(readModelAnimation && { readModelAnimation }),
+                  },
                   ...(level && { levelSource: level.source }),
                   content: new Blob([JSON.stringify(descriptor)], { type: "application/json" }),
                   siblings,

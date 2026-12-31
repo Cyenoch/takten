@@ -43,7 +43,14 @@ interface Room {
 }
 
 function order(a: Room, b: Room) {
-  return a.distance - b.distance || a.visibility - b.visibility || a.id - b.id;
+  // A fully sky-lit room only needs a slot for weather. It must never
+  // displace a room that contributes to the view's indirect illumination.
+  return (
+    Number(a.visibility === 1) - Number(b.visibility === 1) ||
+    a.distance - b.distance ||
+    a.visibility - b.visibility ||
+    a.id - b.id
+  );
 }
 
 function distance(x: number, y: number, z: number) {
@@ -79,6 +86,8 @@ function nearest(value: number) {
 // to the bisector of the closest points: stacked storeys have nearly identical
 // distances from the street even when the eye is well below the next floor.
 function reservation(room: Room, other: Room) {
+  if ((room.visibility === 1) !== (other.visibility === 1))
+    return other.visibility === 1 ? 0 : other.coverage;
   const delta = other.distance - room.distance;
   if (delta === 0 && sameRoom(room.inverse, other.inverse)) return order(other, room) < 0 ? 1 : 0;
   if (delta <= 0) return other.coverage;
@@ -168,7 +177,11 @@ export class IndoorSky3D {
   ) {
     const rooms = this.rooms;
     const furthest = rooms[this.budget.rooms - 1];
-    const limit = furthest ? furthest.distance + 2 * transition : Infinity;
+    if (furthest && furthest.visibility < 1 && visibility === 1) return;
+    const limit =
+      furthest && (furthest.visibility === 1) === (visibility === 1)
+        ? furthest.distance + 2 * transition
+        : Infinity;
     let coverage = 1;
     if (gap > 0) {
       if (!perspective) return;
@@ -205,7 +218,7 @@ export class IndoorSky3D {
       openings: [],
     };
     this.candidates.push(room);
-    if (gap || (furthest && d > furthest.distance)) return;
+    if (gap || (furthest && order(room, furthest) > 0)) return;
     rooms.push(room);
     rooms.sort(order);
     if (rooms.length > this.budget.rooms) rooms.pop();
@@ -217,7 +230,13 @@ export class IndoorSky3D {
     const last = this.rooms[this.budget.rooms - 1];
     let count = 0;
     for (const room of this.candidates) {
-      if (last && room.distance > last.distance + 2 * transition) continue;
+      if (last && last.visibility < 1 && room.visibility === 1) continue;
+      if (
+        last &&
+        (last.visibility === 1) === (room.visibility === 1) &&
+        room.distance > last.distance + 2 * transition
+      )
+        continue;
       this.candidates[count++] = room;
       if (room.world === world) selected.set(room.id, room);
     }
@@ -306,6 +325,8 @@ export class IndoorSky3D {
           : 0;
       table[row + 15] = room.visibility + loss * (1 - room.visibility);
       table[row + 16] = next;
+      // Exterior openings admit weather even when the room has its own sky light.
+      table[row + 18] = loss;
       for (let i = 0; i < room.count && next < end; i++) {
         const opening = room.openings[i]!;
         const { center, halfSize, reach, axis } = opening;

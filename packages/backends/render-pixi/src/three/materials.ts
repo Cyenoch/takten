@@ -16,15 +16,18 @@ import {
   type Material,
 } from "three";
 import { setBlend } from "./blend";
+import { associatedRole } from "../astc";
 import type { SpatialDevice } from "./device";
-import type { ProgramBinding, DeviceProgram } from "./programs";
+import { surfaceBindings, type ProgramBinding, type DeviceProgram } from "./programs";
 import type { ParticleShader } from "./particleShaders";
+import { detailMaps, surfaceDetail, type SurfaceDetail, type TerrainSplat } from "./surfaceDetail";
+import { toonKey, toonProfile, type ToonProfile } from "./toon";
 
 export type Surface = ReadonlyCursor<typeof Surface3D.schema>;
 export const defaultSurface = Object.fromEntries(
   Object.entries(Surface3D.schema).map(([key, field]) => [key, field.defaultValue]),
 ) as Surface;
-const repeatSampling: Sampling = {
+export const repeatSampling: Sampling = {
   uvScaleX: 1,
   uvScaleY: 1,
   uvOffsetX: 0,
@@ -37,7 +40,8 @@ export type Override = ReadonlyCursor<typeof SurfaceOverride3D.schema>;
 export type Sampling = Pick<
   Surface,
   "uvScaleX" | "uvScaleY" | "uvOffsetX" | "uvOffsetY" | "wrapU" | "wrapV" | "anisotropy"
->;
+> & { readonly channel?: 1 };
+
 function sampler(data?: Sampling) {
   if (!data) return;
   const { uvScaleX, uvScaleY, uvOffsetX, uvOffsetY, wrapU, wrapV, anisotropy } = data;
@@ -73,10 +77,13 @@ export function modifySurface(data: Surface, override: Override) {
 const sides = { front: FrontSide, back: BackSide, double: DoubleSide };
 
 function createMaterial(data: Surface, forceSinglePass: boolean) {
+  const transparent =
+    data.alphaMode === "blend" || (data.kind === "physical" && data.transmission > 0);
   const common = {
     side: sides[data.side],
-    transparent: data.alphaMode === "blend",
-    depthWrite: data.alphaMode !== "blend",
+    alphaHash: data.alphaMode === "hash",
+    transparent,
+    depthWrite: !transparent,
     forceSinglePass,
     polygonOffset: !!(data.polygonOffsetFactor || data.polygonOffsetUnits),
     polygonOffsetFactor: data.polygonOffsetFactor,
@@ -87,23 +94,52 @@ function createMaterial(data: Surface, forceSinglePass: boolean) {
     ...common,
     roughness: data.roughness,
     metalness: data.metalness,
+    aoMapIntensity: data.aoMapIntensity,
+    lightMapIntensity: data.lightMapIntensity,
     emissive: data.emissive,
     emissiveIntensity: data.emissiveIntensity,
   };
-  if (data.kind === "standard") return new MeshStandardMaterial(lit);
+  if (data.kind === "standard" || data.kind === "toon") return new MeshStandardMaterial(lit);
   return new MeshPhysicalMaterial({
     ...lit,
     clearcoat: data.clearcoat,
     clearcoatRoughness: data.clearcoatRoughness,
+    transmission: data.transmission,
+    ior: data.ior,
+    thickness: data.thickness,
+    attenuationColor: data.attenuationColor,
+    attenuationDistance: data.attenuationDistance || Infinity,
   });
 }
 
+export interface ScatteringProfile {
+  readonly mode: "thin" | "separable";
+  readonly color: Color;
+  readonly radius: number;
+  map?: Texture;
+}
+
+function scattering(data?: Surface): ScatteringProfile | undefined {
+  if (!data || data.subsurfaceMode === "none") return;
+  return {
+    mode: data.subsurfaceMode,
+    color: new Color(data.subsurfaceColor),
+    radius: data.subsurfaceRadius,
+  };
+}
+
 export interface SurfaceBinding {
+  readonly toon?: ToonProfile;
+  readonly weatherMask?: number;
+  readonly finish?: SurfaceDetail;
+  readonly imported?: Texture;
+  readonly scattering?: ScatteringProfile;
   readonly layout: string;
   readonly sampling?: Sampling;
   readonly material: MeshBasicMaterial | MeshStandardMaterial;
   readonly handles: readonly number[];
   readonly particle?: ParticleShader;
+  flow?: Texture;
   view: number;
   ready: boolean;
 }
@@ -113,20 +149,44 @@ interface SurfaceGroup {
   readonly samples: Map<string, SurfaceBinding>;
 }
 
-// View variants are keyed by the source version. A batch owns its own source,
-// so it must publish the same texture changes as an individual draw.
-export function bindLitMaps(
-  material: Material,
-  normalMap: Texture | null,
-  emissiveMap: Texture | null,
+export const litMaps = [
+  "normalMap",
+  "emissiveMap",
+  "roughnessMap",
+  "metalnessMap",
+  "aoMap",
+  "lightMap",
+] as const;
+export const surfaceInputs = [
+  "map",
+  ...litMaps,
+  "thicknessMap",
+  "rampMap",
+  "detail",
+  "layers",
+] as const;
+const thicknessInput = surfaceInputs.indexOf("thicknessMap");
+const rampInput = surfaceInputs.indexOf("rampMap");
+const detailInput = surfaceInputs.indexOf("detail");
+const layerInput = surfaceInputs.indexOf("layers");
+
+function surfaceHandles(texture: number, data?: Surface) {
+  const handles = [texture];
+  for (const name of litMaps) handles.push(data?.[name] ?? 0);
+  handles.push(data && data.subsurfaceMode !== "none" ? data.thicknessMap : 0);
+  handles.push(data?.kind === "toon" ? data.rampMap : 0);
+  return handles;
+}
+
+// Batches and view variants must see a new material version on image replacement.
+export function bindLitMap(
+  material: MeshStandardMaterial,
+  name: (typeof litMaps)[number],
+  map: Texture | null,
 ) {
-  if (!(material instanceof MeshStandardMaterial || "isMeshStandardNodeMaterial" in material))
-    return;
-  const lit = material as MeshStandardMaterial;
-  if (lit.normalMap === normalMap && lit.emissiveMap === emissiveMap) return;
-  lit.normalMap = normalMap;
-  lit.emissiveMap = emissiveMap;
-  lit.needsUpdate = true;
+  if (material[name] === map) return;
+  material[name] = map;
+  material.needsUpdate = true;
 }
 
 /** Reuse each material across frames, sharing only equal samples within a frame. */
@@ -142,7 +202,7 @@ export class Surfaces {
   private view = 0;
 
   constructor(
-    private readonly device: Pick<SpatialDevice, "sample"> &
+    private readonly device: Pick<SpatialDevice, "sample" | "shadingTier"> &
       Partial<Pick<SpatialDevice, "createProgram">>,
     private readonly textureOf: (handle: number) => PixiTexture | undefined,
     private readonly ledger?: PhysicalResourceLedger,
@@ -208,10 +268,13 @@ export class Surfaces {
     const key = [
       shader.sourceFile,
       shader.sourceHash,
+      toonKey(data),
+      data?.weatherMask,
       kind,
       mode,
       sourceAlpha,
       data?.alphaMode,
+      data?.ordered,
       data?.side,
       vertexColors,
       imported?.channel,
@@ -223,6 +286,7 @@ export class Surfaces {
       if (!this.device.createProgram)
         throw new Error(`[render-pixi] missing spatial shader provider for ${shader.name}`);
       program = this.device.createProgram(shader, vertexColors, imported?.channel);
+      program.material.userData.ordered = !!(shader.spatial.color || data?.ordered);
       // Three enables vertex tangents for normal maps. A managed terrain
       // channel supplies its own normal through the same geometry frame.
       if (
@@ -252,22 +316,24 @@ export class Surfaces {
       material.polygonOffset = !!(data.polygonOffsetFactor || data.polygonOffsetUnits);
       material.polygonOffsetFactor = data.polygonOffsetFactor;
       material.polygonOffsetUnits = data.polygonOffsetUnits;
+      material.alphaHash = data.alphaMode === "hash";
       material.alphaTest = data.alphaMode === "mask" ? data.alphaCutoff : 0;
       if ("isMeshStandardMaterial" in material || "isMeshStandardNodeMaterial" in material) {
         const lit = material as MeshStandardMaterial;
         lit.roughness = data.roughness;
         lit.metalness = data.metalness;
+        lit.aoMapIntensity = data.aoMapIntensity;
+        lit.lightMapIntensity = data.lightMapIntensity;
         lit.emissive.setHex(data.emissive);
         lit.emissiveIntensity = data.emissiveIntensity;
       }
     }
     const { r, g, b } = this.tint.setHex(color);
     program.tint.set(r, g, b, opacity);
-    const handles = [
+    const handles = surfaceHandles(
       shader.spatial.map ? (values.map ?? 0) : 0,
-      shader.lighting === "pbr" ? (data?.normalMap ?? 0) : 0,
-      shader.lighting === "pbr" ? (data?.emissiveMap ?? 0) : 0,
-    ];
+      shader.lighting === "pbr" ? data : undefined,
+    );
     if (shader.spatial.detail || shader.spatial.layers)
       handles.push(shader.spatial.detail ? values.detail! : 0);
     if (shader.spatial.layers) handles.push(values.layers!);
@@ -275,6 +341,9 @@ export class Surfaces {
       program,
       imported,
       material: program.material,
+      toon: shader.lighting === "pbr" ? toonProfile(data) : undefined,
+      weatherMask: data?.weatherMask,
+      scattering: shader.lighting === "pbr" ? scattering(data) : undefined,
       sampling: sampler(data) ?? (!data && shader.spatial.map ? repeatSampling : undefined),
       handles,
       values,
@@ -282,7 +351,7 @@ export class Surfaces {
   }
 
   terrainSlot(
-    input: { shader: SurfaceProgram; values: SpatialMaterialValues },
+    input: { shader: SurfaceProgram; values: SpatialMaterialValues } | TerrainSplat,
     source: Material,
     location: string,
     refined: boolean,
@@ -291,7 +360,7 @@ export class Surfaces {
       !(source instanceof MeshStandardMaterial) ||
       source.transparent ||
       source.alphaTest ||
-      !source.map
+      (!source.map && !("data" in input))
     )
       throw new Error(location + " requires a textured opaque lit material");
     const data = {
@@ -307,6 +376,15 @@ export class Surfaces {
       roughness: source.roughness,
       metalness: source.metalness,
     };
+    if ("data" in input) {
+      return this.surface(
+        { ...data, color: source.color.getHex(), opacity: source.opacity },
+        false,
+        source.vertexColors,
+        input,
+        source.map ?? undefined,
+      );
+    }
     // Refinements are acquired during selection, after the ordinary draw pool is published.
     const binding = this.program(
       input,
@@ -317,14 +395,20 @@ export class Surfaces {
       "straight",
       data,
       source.vertexColors,
-      source.map,
+      source.map ?? undefined,
     );
     const { r, g, b } = source.color;
     binding.program.tint.set(r, g, b, source.opacity);
     return binding;
   }
 
-  surface(data?: Surface, plane = false, vertexColors = false): SurfaceBinding {
+  surface(
+    data?: Surface,
+    plane = false,
+    vertexColors = false,
+    terrain?: TerrainSplat,
+    imported?: Texture,
+  ): SurfaceBinding {
     if (!data)
       return this.acquire(
         vertexColors ? "default/colors" : "default",
@@ -332,20 +416,37 @@ export class Surfaces {
         0,
       );
     // A flat quad has only one visible side per camera, even when both sides are enabled.
-    const singlePass = plane && data.side === "double" && data.alphaMode === "blend";
+    const singlePass = plane && data.side === "double";
+    const finish = surfaceDetail(data, this.device.shadingTier ?? "high", terrain);
     const key = [
       data.kind,
+      toonKey(data),
+      data.weatherMask,
       data.texture,
       data.roughness,
       data.metalness,
-      data.normalMap,
+      data.aoMapIntensity,
+      data.lightMapIntensity,
+      ...litMaps.map((name) => data[name]),
       data.emissive,
-      data.emissiveMap,
       data.emissiveIntensity,
       data.clearcoat,
       data.clearcoatRoughness,
+      data.transmission,
+      data.ior,
+      data.thickness,
+      data.attenuationColor,
+      data.attenuationDistance,
+      data.subsurfaceMode,
+      data.subsurfaceColor,
+      data.subsurfaceRadius,
+      data.thicknessMap,
+      data.ordered,
       data.side,
       data.alphaMode,
+      data.deblock,
+      finish && JSON.stringify(finish),
+      imported?.id,
       data.blend,
       data.sourceAlpha,
       data.polygonOffsetFactor,
@@ -358,6 +459,8 @@ export class Surfaces {
       key,
       () => {
         const material = createMaterial(data, singlePass);
+        material.userData.deblock = data.deblock;
+        material.userData.ordered = data.ordered;
         material.vertexColors = vertexColors;
         if (material.transparent) setBlend(material, data.blend, data.sourceAlpha);
         return material;
@@ -365,25 +468,26 @@ export class Surfaces {
       data.texture,
       data,
       data.alphaMode === "mask" ? data.alphaCutoff : 0,
-      data.kind === "basic" ? 0 : data.normalMap,
-      data.kind === "basic" ? 0 : data.emissiveMap,
+      data.kind === "basic" ? undefined : data,
       sampler(data),
+      finish,
+      imported,
     );
   }
 
   billboard(texture: number, tint?: Surface): SurfaceBinding {
     return this.acquire(
-      `billboard/${texture}/${tint?.blend}/${tint?.sourceAlpha}/${JSON.stringify(sampler(tint))}`,
+      `billboard/${texture}/${tint?.blend}/${tint?.sourceAlpha}/${tint?.ordered}/${JSON.stringify(sampler(tint))}`,
       () => {
         const material = new MeshBasicMaterial();
+        material.userData.ordered = tint?.ordered;
         setBlend(material, tint?.blend ?? 0, tint?.sourceAlpha);
         return material;
       },
       texture,
       tint,
       0,
-      0,
-      0,
+      undefined,
       sampler(tint),
     );
   }
@@ -436,9 +540,10 @@ export class Surfaces {
     texture: number,
     tint?: Pick<Surface, "color" | "opacity"> & { particle?: ParticleShader },
     cutoff = 0,
-    normal = 0,
-    emissive = 0,
+    maps?: Surface,
     sampling?: Sampling,
+    finish?: SurfaceDetail,
+    imported?: Texture,
   ) {
     let group = this.entries.get(key);
     if (!group) {
@@ -459,12 +564,22 @@ export class Surfaces {
       // even for an associated source and applies coverage after lighting and fog.
       if (material.transparent && !material.premultipliedAlpha)
         material.userData.tkAssociatedColor = true;
+      const flow = tint?.particle?.flowMap;
+      // Reserve the lit slots before appending a particle data texture.
+      const handles = maps || flow ? surfaceHandles(texture, maps) : [texture];
+      if (flow) handles.push(flow);
+      if (finish) for (const [name] of detailMaps) handles.push(finish.handles[name]);
       entry = {
         layout: key,
+        finish,
+        imported,
         particle: tint?.particle,
         sampling,
         material,
-        handles: [texture, normal, emissive],
+        handles,
+        scattering: scattering(maps),
+        toon: toonProfile(maps),
+        weatherMask: maps?.weatherMask,
         view: -1,
         ready: false,
       };
@@ -484,7 +599,7 @@ export class Surfaces {
 
   private sample(
     handle: number,
-    role: "color" | "data" | "premultiplied" | "layers",
+    role: "color" | "data" | "layers" | "weights",
     sampling?: Sampling,
   ): Texture | null {
     if (!handle) return null;
@@ -496,18 +611,40 @@ export class Surfaces {
   bind(entry: SurfaceBinding | ProgramBinding): boolean {
     if ("view" in entry && entry.view === this.view) return entry.ready;
     const { material, handles } = entry;
-    const [texture = 0, normal = 0, emissive = 0, detailHandle, layerHandle] = handles;
+    const texture = handles[0] ?? 0;
     // Built-in tint and texture each contribute coverage once. Managed map() always reads straight RGB.
-    const map = this.sample(
-      texture,
-      material.userData.tkAssociatedColor ? "premultiplied" : "color",
-      entry.sampling,
-    );
-    const normalMap = this.sample(normal, "data", entry.sampling);
-    const emissiveMap = this.sample(emissive, "color", entry.sampling);
-    const ready = (!texture || !!map) && (!normal || !!normalMap) && (!emissive || !!emissiveMap);
+    const input = texture && !entry.imported ? this.textureOf(texture) : undefined;
+    const associated = material.userData.tkAssociatedColor;
+    const role = input && associated ? associatedRole(input.source) : "color";
+    const map = entry.imported ?? (input ? this.device.sample(input, role, entry.sampling) : null);
+    let ready = !texture || !!map;
+    if (
+      handles.length > 1 &&
+      (material instanceof MeshStandardMaterial || "isMeshStandardNodeMaterial" in material)
+    ) {
+      for (let i = 0; i < litMaps.length; i++) {
+        const name = litMaps[i]!;
+        const handle = handles[i + 1]!;
+        const role = name === "emissiveMap" || name === "lightMap" ? "color" : "data";
+        const sampled = this.sample(handle, role, entry.sampling);
+        if (handle && !sampled) ready = false;
+        bindLitMap(material as MeshStandardMaterial, name, sampled);
+      }
+    }
+    // Keep the red-channel scattering mask independent of the glTF volume's green channel.
+    if (entry.scattering && handles[thicknessInput]) {
+      entry.scattering.map =
+        this.sample(handles[thicknessInput]!, "data", entry.sampling) ?? undefined;
+      if (!entry.scattering.map) ready = false;
+    }
+    if (entry.toon && handles[rampInput]) {
+      entry.toon.ramp = this.sample(handles[rampInput]!, "color") ?? undefined;
+      if (!entry.toon.ramp) ready = false;
+    }
     if ("program" in entry) {
       if (!ready) return false;
+      const detailHandle = handles[detailInput],
+        layerHandle = handles[layerInput];
       const anisotropy = entry.sampling?.anisotropy;
       const detail = detailHandle
         ? this.sample(
@@ -522,6 +659,7 @@ export class Surfaces {
       entry.map = entry.imported ?? map ?? undefined;
       entry.detail = detail ?? undefined;
       entry.layers = layers ?? undefined;
+      surfaceBindings.set(material, entry);
       entry.program.update(
         entry.values,
         entry.map,
@@ -532,13 +670,41 @@ export class Surfaces {
       );
     } else {
       entry.view = this.view;
+      const finish = entry.finish;
+      if (finish) {
+        for (const [name, role] of detailMaps) {
+          const handle = finish.handles[name];
+          if (!handle) continue;
+          const sampling =
+            role === "layers" || role === "weights"
+              ? undefined
+              : name === "heightMap"
+                ? entry.sampling
+                : repeatSampling;
+          const image = this.sample(handle, role, sampling) ?? undefined;
+          if (finish.images[name] !== image) {
+            finish.images[name] = image;
+            entry.material.needsUpdate = true;
+          }
+          if (!image) ready = false;
+        }
+      }
+      const flow = entry.particle?.flowMap;
+      if (flow) {
+        const data = this.sample(flow, "data") ?? undefined;
+        if (entry.flow !== data) {
+          entry.flow = data;
+          entry.material.needsUpdate = true;
+        }
+        ready &&= !!data;
+      }
       entry.ready = ready;
       if (entry.material.map !== map) {
         entry.material.map = map;
+        entry.material.userData.tkAssociateMap = !!map && !!associated && role === "color";
         entry.material.needsUpdate = true;
       }
     }
-    bindLitMaps(material, normalMap, emissiveMap);
     return ready;
   }
 

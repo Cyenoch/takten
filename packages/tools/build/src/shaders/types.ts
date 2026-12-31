@@ -18,7 +18,7 @@ export const MAX_UNIFORM_BLOCK_SIZE = 16_384;
 export { MAX_SHADER_UNIFORM_VECTORS };
 
 export const SHADER_EXTENSION = ".shader.wgsl";
-export const SHADER_CACHE_VERSION = "v18";
+export const SHADER_CACHE_VERSION = "v21";
 
 export const SCALAR_BYTES: Readonly<Record<ScalarUniformType, number>> = {
   float: 4,
@@ -131,6 +131,7 @@ export interface MappedShaderLocation {
 }
 
 export interface CompiledShader {
+  readonly post?: import("@takten/render").PostSource;
   readonly bindings?: import("@takten/animation/vfx").VfxShader["bindings"];
   readonly surface?: CompiledShader;
   readonly lighting?: SurfaceProgram["lighting"];
@@ -426,6 +427,7 @@ export type Precision = "highp" | "mediump";
 export type ScalarKind = "f32" | "f16" | "i32" | "u32" | "bool" | "abstract-int" | "abstract-float";
 
 export type ShaderType =
+  | { readonly kind: "depthInput" }
   | { readonly kind: "void" }
   | { readonly kind: "scalar"; readonly scalar: ScalarKind }
   | {
@@ -489,6 +491,7 @@ export function toHighpType(t: ShaderType): ShaderType {
 export function emitContextOfType(t: ShaderType | undefined): EmitNumberContext {
   if (!t) return "none";
   switch (t.kind) {
+    case "depthInput":
     case "void":
       return "none";
     case "scalar":
@@ -508,6 +511,8 @@ export function emitContextOfType(t: ShaderType | undefined): EmitNumberContext 
 
 export function typeLabel(t: ShaderType): string {
   switch (t.kind) {
+    case "depthInput":
+      return "DepthInput";
     case "void":
       return "void";
     case "scalar":
@@ -524,6 +529,8 @@ export function typeLabel(t: ShaderType): string {
 /** Precision-free GLSL ES 3.00 constructor name (never emits `mediump`, includes `[N]` for arrays). */
 export function glslTypeConstructor(t: ShaderType): string {
   switch (t.kind) {
+    case "depthInput":
+      return "DepthInput";
     case "void":
       return "void";
     case "scalar":
@@ -562,7 +569,8 @@ export function glslTypeConstructor(t: ShaderType): string {
 export function glslTypeDecl(t: ShaderType, precision?: Precision): string {
   const prec = precision === "mediump" || isHalfType(t) ? "mediump " : "";
   if (t.kind === "array") return glslTypeDecl(t.element, precision);
-  if (t.kind === "void" || t.kind === "mat") return glslTypeConstructor(t);
+  if (t.kind === "void" || t.kind === "mat" || t.kind === "depthInput")
+    return glslTypeConstructor(t);
   if (t.kind === "scalar") {
     return isFloatLikeScalar(t.scalar) ? `${prec}float` : glslTypeConstructor(t);
   }
@@ -577,6 +585,8 @@ export function glslVarDecl(t: ShaderType, name: string): string {
 
 export function wgslTypeDecl(t: ShaderType): string {
   switch (t.kind) {
+    case "depthInput":
+      return "DepthInput";
     case "void":
       return "void";
     case "scalar":

@@ -60,15 +60,9 @@ describe("post chain", () => {
 });
 
 test("phones start on the low tier, and a chosen tier stays until it is set back to auto", () => {
-  expect(
-    pickQuality({ mobile: true, reversedDepth: true, halfFloatTargets: true, maxAnisotropy: 16 }),
-  ).toBe("low");
-  expect(
-    pickQuality({ mobile: false, reversedDepth: false, halfFloatTargets: false, maxAnisotropy: 1 }),
-  ).toBe("medium");
-  expect(
-    pickQuality({ mobile: false, reversedDepth: false, halfFloatTargets: true, maxAnisotropy: 1 }),
-  ).toBe("high");
+  expect(pickQuality({ mobile: true, halfFloatTargets: true })).toBe("low");
+  expect(pickQuality({ mobile: false, halfFloatTargets: false })).toBe("medium");
+  expect(pickQuality({ mobile: false, halfFloatTargets: true })).toBe("high");
   const render = setup().app.get(Render);
   const automatic = render.quality;
   expect(render.requestedQuality).toBe("auto");
@@ -83,7 +77,7 @@ test("phones start on the low tier, and a chosen tier stays until it is set back
 });
 
 test("spatial anisotropy is bounded independently by quality, device and material", () => {
-  const caps = { mobile: false, reversedDepth: true, halfFloatTargets: true, maxAnisotropy: 16 };
+  const caps = { maxAnisotropy: 16 };
   for (const tier of ["low", "medium", "high"] as const) {
     const limit = { low: 1, medium: 4, high: 8 }[tier];
     expect(spatialAnisotropy(tier, caps)).toBe(limit);

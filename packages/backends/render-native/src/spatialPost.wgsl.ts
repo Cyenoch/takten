@@ -14,6 +14,7 @@ import {
   DISPLAY_READERS_WGSL,
   DOF_WGSL,
   LUT_WGSL,
+  SRGB_WGSL,
 } from "@takten/render/optics";
 import { spatialAACapabilities, type SpatialAAPolicy } from "@takten/render";
 
@@ -42,10 +43,7 @@ export const spatialDisplayWGSL = /* wgsl */ `
 @group(1) @binding(17) var tkColorStrip: texture_2d<f32>;
 ${LUT_WGSL}
 
-fn tkEncode(c: vec3f) -> vec3f {
-  let rgb = saturate(c);
-  return select(1.055 * pow(rgb, vec3f(1.0 / 2.4)) - 0.055, 12.92 * rgb, rgb <= vec3f(0.0031308));
-}
+${SRGB_WGSL}
 
 fn tkVignette(c: vec3f, uv: vec2f, post: u32) -> vec3f {
   let v = tkRow(post + 7u);
@@ -70,8 +68,7 @@ fn tkDisplay(sample: vec4f, uv: vec2f, grade: u32, post: u32, flags: u32) -> vec
       let lut = tkRow(post + 8u);
       if lut.z >= 2.0 {
         let rgb = tkLut(tkColorStrip, tkEncode(c), i32(lut.z), vec2i(lut.xy), vec2i(1, 0), vec2i(0, 1));
-        let linear = select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045));
-        c = mix(c, linear, lut.w);
+        c = mix(c, tkDecode(rgb), lut.w);
       }
     }
   }

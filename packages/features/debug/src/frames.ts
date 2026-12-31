@@ -43,6 +43,9 @@ export interface FrameRecord {
 
 /** Detached spatial frame record assembled on request from preallocated `FrameHistory` columns. */
 export interface FrameRecord3D {
+  readonly draws: number;
+  readonly textureBytes: number;
+  readonly entities: number;
   readonly deviceGeneration: number;
   readonly simulationMs: number;
   readonly frame: number;
@@ -68,6 +71,9 @@ export interface FrameRecord3D {
 }
 
 export interface FrameProvenanceInput {
+  readonly draws?: number;
+  readonly textureBytes?: number;
+  readonly entities?: number;
   readonly simulationMs?: number;
   readonly epoch: number;
   readonly timestampMs: number;
@@ -121,6 +127,9 @@ export class FrameHistory {
   private readonly owners: string[];
   private readonly requests: Uint16Array;
   private readonly appFrameCounts: Uint16Array;
+  private readonly draws: Uint32Array;
+  private readonly textureBytes: Float64Array;
+  private readonly entities: Uint32Array;
   private readonly presentCounts: Uint16Array;
   private readonly offscreenCounts: Uint16Array;
   private readonly heapSizes: Float64Array;
@@ -162,6 +171,9 @@ export class FrameHistory {
     this.owners = Array.from({ length: capacity }, () => "manual");
     this.requests = new Uint16Array(capacity);
     this.appFrameCounts = new Uint16Array(capacity);
+    this.draws = new Uint32Array(capacity);
+    this.textureBytes = new Float64Array(capacity);
+    this.entities = new Uint32Array(capacity);
     this.presentCounts = new Uint16Array(capacity);
     this.offscreenCounts = new Uint16Array(capacity);
     this.heapSizes = new Float64Array(capacity);
@@ -278,6 +290,9 @@ export class FrameHistory {
     this.owners[slot] = provenance?.owner ?? "manual";
     this.requests[slot] = provenance?.frameRequests ?? 0;
     this.appFrameCounts[slot] = provenance?.appFrames ?? 1;
+    this.draws[slot] = provenance?.draws ?? 0;
+    this.textureBytes[slot] = provenance?.textureBytes ?? 0;
+    this.entities[slot] = provenance?.entities ?? 0;
     this.presentCounts[slot] = provenance?.presents ?? 0;
     this.offscreenCounts[slot] = provenance?.offscreenWrites ?? 0;
     this.heapSizes[slot] = provenance?.heapBytes ?? Number.NaN;
@@ -467,6 +482,9 @@ export class FrameHistory {
       owner: this.owners[s]!,
       frameRequests: this.requests[s] as number,
       appFrames: this.appFrameCounts[s] as number,
+      draws: this.draws[s]!,
+      textureBytes: this.textureBytes[s]!,
+      entities: this.entities[s]!,
       presents: this.presentCounts[s] as number,
       offscreenWrites: this.offscreenCounts[s] as number,
       timestampMs: this.timestamps[s] as number,

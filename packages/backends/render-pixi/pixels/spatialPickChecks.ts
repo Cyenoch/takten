@@ -1,6 +1,8 @@
 import type { ModelDescriptor3D } from "@takten/assets";
 import { Camera2D, Camera3D, CameraRig3D, LocalCamera } from "@takten/camera";
+import { createWorld } from "@takten/ecs";
 import {
+  Light3D,
   Billboard3D,
   Model3D,
   Primitive3D,
@@ -8,18 +10,23 @@ import {
   SurfaceField,
   SurfaceOverride3D,
 } from "@takten/graphics3d";
+import { headlessForTests } from "@takten/platform/testing";
 import {
   project3D,
   screenRay3D,
+  settleSpatialLighting,
   RenderTarget2D,
+  surfaceHandle,
   targetTexture,
   summarizeRenderDiagnostic,
   type SpatialPick,
+  type SurfaceProgram,
 } from "@takten/render";
 import { addTransform3D, Transform3D } from "@takten/transform";
-import { Effect } from "effect";
+import { Effect, Exit, Scope } from "effect";
 import {
   DataTexture,
+  InstancedMesh,
   Mesh,
   MeshBasicMaterial,
   OrthographicCamera,
@@ -29,7 +36,14 @@ import {
 } from "three";
 import type { SpatialDevice } from "../src/three/device";
 import { gpuCaps } from "../src/gpuCaps";
-import { idMaterial, readId } from "../src/three/pick";
+import { idMaterial, prepareIds, readId } from "../src/three/pick";
+import {
+  button,
+  defineActions,
+  inputPlugin,
+  playerInput,
+  readInputBlock,
+} from "../../../input/src";
 
 import { check } from "./report";
 import { makeApp } from "./scene";
@@ -69,6 +83,33 @@ export async function checkIdBytes(device: SpatialDevice) {
       actual.every((id, i) => id === expected[i]),
       actual,
     );
+    scene.clear();
+    camera.clearViewOffset();
+    const world = createWorld({ maxEntities: 500 });
+    const batch = new InstancedMesh(geometry, materials[0], 500);
+    batch.userData = {
+      world,
+      entities: Array.from({ length: 500 }, () => world.spawn()),
+      sourceGeometry: geometry,
+    };
+    scene.add(batch);
+    try {
+      const { info } = device.renderer;
+      const drawCount = () =>
+        "drawCalls" in info.render ? info.render.drawCalls : info.render.calls;
+      const reset = device.backend === "webgl2" && info.autoReset;
+      const before = reset ? 0 : drawCount();
+      const triangles = reset ? 0 : info.render.triangles;
+      prepareIds(device, scene, camera, world);
+      const draws = drawCount() - before;
+      const submitted = info.render.triangles - triangles;
+      check("500 quads submit one ID draw", draws === 1 && submitted === 1000, {
+        draws,
+        submitted,
+      });
+    } finally {
+      batch.dispose();
+    }
   } finally {
     target.dispose();
     geometry.dispose();
@@ -205,6 +246,8 @@ async function frozenModelMask() {
   const path = "mask.glb";
   const model: ModelDescriptor3D = {
     version: 1,
+    bufferBytes: vertices.byteLength,
+    decodedBufferBytes: vertices.byteLength,
     scenes: ["Main"],
     defaultScene: "Main",
     nodeNames: ["Actor"],
@@ -358,7 +401,11 @@ async function portrait() {
     s.frame();
     const initial = summarizeRenderDiagnostic(render.consumeFrameDiagnostic()!);
     world.set(actor, Transform3D, { x: 1 });
-    for (let i = 0; i < 3; i++) s.frame();
+    s.frame();
+    s.frame();
+    render.requestFrameDiagnostic();
+    s.frame();
+    const periodic = render.consumeFrameDiagnostic()!;
     await compare("the last held pose coexists with the live one", actor);
     s.frame();
     await compare("the fourth frame refreshes the portrait", "miss");
@@ -376,16 +423,24 @@ async function portrait() {
     s.frame();
     const diagnostic = render.consumeFrameDiagnostic()!;
     const work = diagnostic.spatial?.views;
-    const bytes = diagnostic.spatial!.targetBytes;
-    const summary = summarizeRenderDiagnostic(diagnostic);
-    const { spatial: spatialWork, ...planar } = diagnostic;
+    const bytes = periodic.spatial!.targetBytes;
+    const summary = summarizeRenderDiagnostic(periodic);
+    const { spatial: spatialWork, ...planar } = periodic;
     check(
-      "the budget includes each spatial target even between portrait refreshes",
-      bytes >= 2 * 128 * 64 * (diagnostic.backend === "webgpu" ? 16 : 12) &&
+      "periodic portraits keep both sets of attachments between refreshes",
+      bytes >= 2 * 128 * 64 * (periodic.backend === "webgpu" ? 16 : 12) &&
         initial.totalTargetBytes === summary.totalTargetBytes &&
         summary.totalTargetBytes === bytes + 128 * 64 * 4 &&
         summary.totalTargetBytes - summarizeRenderDiagnostic(planar).totalTargetBytes === bytes,
       { initial: initial.totalTargetBytes, held: summary.totalTargetBytes, spatialWork },
+    );
+    const costs = diagnostic.resources!.views;
+    check(
+      "freezing the portrait retires only its scratch and keeps the named output",
+      costs.find((row) => row.view.destination === texture)?.intermediateBytes === 0 &&
+        diagnostic.spatial!.targetBytes * 2 === bytes &&
+        summarizeRenderDiagnostic(diagnostic).totalTargetBytes === bytes / 2 + 128 * 64 * 4,
+      costs,
     );
     check(
       "a held portrait has no draws and the live camera reports its own work",
@@ -481,6 +536,156 @@ async function portrait() {
   }
 }
 
+async function frozenOnly() {
+  const exposure = { minEv: -3, maxEv: 2, speedUp: 3, speedDown: 3, snap: true };
+  let metering = false;
+  const s = await makeApp(64, 64, {
+    graphics3D: true,
+    autoExposure: () => metering && exposure,
+  });
+  const { world, render, assets } = s;
+  const scratch = new Set<number>();
+  let allocations = 0;
+  const stop = render.traceResources(({ kind, owner, id }) => {
+    if (!["spatial.view.linear", "spatial.view.display", "spatial.view.published"].includes(owner))
+      return;
+    if (kind === "create") {
+      scratch.add(id);
+      allocations++;
+    } else if (kind === "release" || kind === "loss") scratch.delete(id);
+  });
+  try {
+    render.setQuality("high");
+    const { spatial } = render;
+    if (spatial.kind !== "rendered") throw new Error("missing rendered service");
+    const actor = world.spawn();
+    addTransform3D(world, actor);
+    world.add(actor, Primitive3D, { kind: "box" });
+    world.add(actor, Surface3D, { kind: "basic", color: 0xff0000 });
+    let visits = 0;
+    render.setEntityVisibilityFilter!((entity) => {
+      if (entity === actor) visits++;
+      return true;
+    });
+    s.frame();
+    check("a planar frame skips the spatial drawable query", visits === 0, visits);
+    const texture = targetTexture(assets, "only");
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 3 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 2 });
+    world.add(camera, RenderTarget2D, {
+      texture,
+      width: 64,
+      height: 64,
+      samples: 4,
+      everyFrames: 3,
+    });
+    s.sprite("target:only", 32, 32, 64, 64);
+    await Effect.runPromise(assets.whenLoaded());
+    visits = 0;
+    s.frame();
+    const first = render.displayedTarget(texture);
+    const count = allocations;
+    s.frame();
+    s.frame();
+    const periodic = render.displayedTarget(texture);
+    s.frame();
+    const shown = render.displayedTarget(texture);
+    if (shown?.kind !== "3d") throw new Error("missing displayed portrait");
+    check(
+      "only due frames visit the box and the next periodic draw reuses its attachments",
+      visits === 2 &&
+        first === periodic &&
+        shown !== first &&
+        count === (render.backend === "webgpu" ? 3 : 2) &&
+        allocations === count &&
+        scratch.size === count,
+      { visits, count, allocations, live: scratch.size },
+    );
+    const initial = await s.pixels("display");
+    const reading = spatial.pick(shown, 32, 32);
+    world.setField(camera, RenderTarget2D, "everyFrames", 0);
+    world.setField(actor, Transform3D, "x", 5);
+    visits = 0;
+    render.requestFrameDiagnostic();
+    s.frame();
+    const held = render
+      .consumeFrameDiagnostic()!
+      .resources!.views.find((row) => row.view.destination === texture)!;
+    const frozen = await s.pixels("display");
+    const picked = [result(await reading), result(await spatial.pick(shown, 32, 32))];
+    check(
+      "a frozen 4x portrait retains its pixels, sample count and independent picks with no scratch",
+      visits === 0 &&
+        !scratch.size &&
+        allocations === count &&
+        held.hdr &&
+        held.samples === 4 &&
+        held.passes === 0 &&
+        held.intermediateBytes === 0 &&
+        held.depthBytes === 0 &&
+        render.displayedTarget(texture) === shown &&
+        initial.at(32, 32)[0]! > 240 &&
+        initial.png === frozen.png &&
+        picked.every((id) => id === actor),
+      { visits, picked, held, allocations, live: scratch.size, center: frozen.at(32, 32) },
+    );
+    world.setField(camera, RenderTarget2D, "everyFrames", 1);
+    s.frame();
+    const resumed = render.displayedTarget(texture);
+    check(
+      "resuming a frozen producer redraws the current transform with one new attachment set",
+      visits === 1 &&
+        allocations === 2 * count &&
+        scratch.size === count &&
+        resumed?.kind === "3d" &&
+        resumed !== shown &&
+        result(await spatial.pick(resumed, 32, 32)) === "miss",
+      { visits, allocations, live: scratch.size },
+    );
+    world.setField(actor, Transform3D, "x", 0);
+    render.requestFrameDiagnostic(undefined, {
+      pixel: { camera, world: "game", target: texture, x: 32, y: 32 },
+    });
+    s.frame();
+    const inspection = render.consumeFrameDiagnostic()!;
+    world.setField(camera, RenderTarget2D, "everyFrames", 0);
+    s.frame();
+    const retained = scratch.size;
+    await settleSpatialLighting(inspection);
+    const pixel = inspection.spatial!.views[0]!.lighting!.pixel;
+    s.frame();
+    check(
+      "an outstanding lighting read delays scratch retirement until its last reader finishes",
+      retained === count && !scratch.size && pixel?.status === "measured" && pixel.color[0] === 1,
+      { retained, live: scratch.size, pixel },
+    );
+    metering = true;
+    world.setField(actor, Primitive3D, "visible", false);
+    world.setField(camera, Camera3D, "clearColor", 0x404040);
+    world.setField(camera, RenderTarget2D, "everyFrames", 1);
+    const center = async () => {
+      s.frame();
+      return (await s.pixels("display")).at(32, 32)[0]!;
+    };
+    const metered = await center();
+    exposure.snap = false;
+    world.setField(camera, RenderTarget2D, "everyFrames", 0);
+    world.setField(camera, Camera3D, "clearColor", 0x808080);
+    const paused = await center();
+    world.setField(camera, RenderTarget2D, "everyFrames", 1);
+    const adapted = await center();
+    check(
+      "a zero-time refresh resumes the retained exposure instead of metering a new first frame",
+      Math.abs(metered - 118) <= 2 && paused === metered && adapted > 220,
+      { metered, paused, adapted },
+    );
+  } finally {
+    stop();
+    s.dispose();
+  }
+}
+
 async function frozenMask() {
   const s = await makeApp(64, 64, { graphics3D: true });
   const { world, render, assets } = s;
@@ -555,7 +760,7 @@ async function blendedRuns() {
         kind: "basic",
         side: "double",
         alphaMode: "blend",
-        opacity: 0.2,
+        opacity: i === 97 ? 0 : 0.2,
         color: Math.floor(i / 2) % 2 ? 0xff6300 : 0x2060ff,
       });
       return id;
@@ -589,13 +794,13 @@ async function blendedRuns() {
     for (const [index, id] of ids.entries()) world.setField(id, Primitive3D, "layer", index % 2);
     const reference = await sample();
     check(
-      "98 blended planes preserve opposite-camera coverage and selection across reflected winding",
+      "98 blended planes skip a transparent front instance and preserve reflected winding",
       grouped.info.instances > 0 &&
         reference.info.instances === 0 &&
         grouped.info.views.every((view) =>
           view.batches?.some((batch) => batch.fallback?.includes("reflected")),
         ) &&
-        grouped.hits[0] === ids.at(-1) &&
+        grouped.hits[0] === ids.at(-2) &&
         grouped.hits[1] === ids[0] &&
         grouped.hits.every((id, i) => id === reference.hits[i]) &&
         grouped.pixels.every((v, i) => v === reference.pixels[i]),
@@ -603,6 +808,274 @@ async function blendedRuns() {
     );
   } finally {
     s.dispose();
+  }
+}
+
+declare const TEST_SHUTTER: SurfaceProgram;
+declare const TEST_UNLIT_SHUTTER: SurfaceProgram;
+declare const TEST_PERFORATED: SurfaceProgram;
+
+async function batchBehindShutter() {
+  const s = await makeApp(240, 160, { graphics3D: true, aa: "off" });
+  const { world, render, assets } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const eye = () => {
+      const id = world.spawn();
+      addTransform3D(world, id, { z: 5 });
+      world.add(id, Camera3D, { projection: "orthographic", height: 2, clearColor: 0 });
+      return id;
+    };
+    eye();
+    const target = targetTexture(assets, "shutter");
+    world.add(eye(), RenderTarget2D, { texture: target, width: 240, height: 160, everyFrames: 0 });
+    const light = world.spawn();
+    addTransform3D(world, light);
+    world.add(light, Light3D, { kind: "ambient", intensity: 4 });
+    const cards = Array.from({ length: 500 }, (_, i) => {
+      const id = world.spawn();
+      addTransform3D(world, id, {
+        x: ((i % 25) - 11.5) / 10,
+        y: (10 - Math.floor(i / 25)) * 0.09,
+        scaleX: 0.08,
+        scaleY: 0.08,
+      });
+      world.add(id, Primitive3D, { kind: "plane" });
+      world.add(id, Surface3D, {
+        kind: "basic",
+        color: 0x00ff00,
+        alphaMode: "mask",
+        opacity: i === 498 ? 0.25 : 1,
+      });
+      return id;
+    });
+    const panel = world.spawn();
+    addTransform3D(world, panel, { z: 1 });
+    world.add(panel, Primitive3D, { kind: "plane" });
+    world.add(panel, Surface3D, { color: 0xff0000, alphaCutoff: 0.25 });
+    world.flush();
+    await Effect.runPromise(assets.whenLoaded());
+    const { spatial } = render;
+    if (spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+    const programs = [TEST_SHUTTER, TEST_UNLIT_SHUTTER, TEST_PERFORATED];
+    for (const shader of programs) {
+      const masked = "gap" in shader.uniforms;
+      world.set(panel, Surface3D, {
+        shader: surfaceHandle(shader),
+        alphaMode: masked ? "mask" : "opaque",
+      });
+      const binding = spatial.bindUniforms({ world: "game", entity: panel }, shader);
+      binding.commit({ uniforms: masked ? { gap: 0.22 } : {} });
+      if (shader === programs[0]) for (let frame = 0; frame < 120; frame++) s.frame();
+      render.requestFrameDiagnostic();
+      s.frame();
+      const info = render.consumeFrameDiagnostic()!.spatial!;
+      const live = render.displayedViews[0];
+      const held = render.displayedTarget(target);
+      if (live?.kind !== "3d" || held?.kind !== "3d") throw new Error("missing shutter views");
+      const pixels = (await s.pixels()).all();
+      const hole = (80 * 240 + 132) * 4;
+      const solid = (52 * 240 + 132) * 4;
+      if (masked) binding.commit({ uniforms: { gap: 0 } });
+      const values = [];
+      for (const [x, y] of [
+        [132, 80],
+        [132, 52],
+        [220, 145],
+        [212, 145],
+      ] as const)
+        values.push(result(await spatial.pick(live, x, y)));
+      const expected = [cards[263], panel, cards[499], "miss"];
+      s.frame();
+      const frozen = result(await spatial.pick(held, 132, 80));
+      const refreshed = result(await spatial.pick(live, 132, 80));
+      check(
+        shader.sourceFile + " preserves the displayed aperture and IDs within a 500-instance batch",
+        info.views.some((v) =>
+          v.batches?.some((batch) => batch.instances === 500 && batch.draws === 1),
+        ) &&
+          pixels[hole + 1]! > 127 &&
+          pixels[solid]! > 127 &&
+          values.every((v, i) => v === expected[i]) &&
+          frozen === cards[263] &&
+          refreshed === (masked ? panel : cards[263]),
+        {
+          values,
+          expected,
+          frozen,
+          refreshed,
+          instances: info.instances,
+          hole: pixels[hole + 1],
+          solid: pixels[solid],
+        },
+      );
+    }
+  } finally {
+    s.dispose();
+  }
+}
+
+async function hashedCards() {
+  const s = await makeApp(128, 64, { graphics3D: true, aa: "off" });
+  const { world, render } = s;
+  try {
+    render.setQuality("high");
+    world.remove(s.camera, Camera2D);
+    const cameras = [false, true].map((reverse) => {
+      const eye = world.spawn();
+      addTransform3D(world, eye, reverse ? { z: -4, qy: 1, qw: 0 } : { z: 4 });
+      world.add(eye, Camera3D, {
+        projection: "orthographic",
+        height: 2,
+        viewportWidth: 0.5,
+        viewportX: reverse ? 0.5 : 0,
+      });
+      return eye;
+    });
+    const white = s.assets.texture("white");
+    await Effect.runPromise(s.assets.whenLoaded());
+    const cards = [-1, 1].map((side) => {
+      const id = world.spawn();
+      addTransform3D(world, id, { x: side * 0.08, qy: side * Math.sin(0.24), qw: Math.cos(0.24) });
+      world.add(id, Primitive3D, { kind: "plane", castShadow: true });
+      world.add(id, Surface3D, {
+        kind: "basic",
+        side: "double",
+        alphaMode: "hash",
+        texture: white,
+        opacity: 0.5,
+        color: side < 0 ? 0xff0000 : 0x00ff00,
+      });
+      return id;
+    });
+    const sun = world.spawn();
+    addTransform3D(world, sun);
+    world.add(sun, Light3D, { kind: "directional", castShadow: true, intensity: 3 });
+    const { spatial } = render;
+    if (spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+    for (const height of [2, 4]) {
+      for (const eye of cameras) world.setField(eye, Camera3D, "height", height);
+      render.requestFrameDiagnostic();
+      s.frame();
+      const info = render.consumeFrameDiagnostic()!.spatial!;
+      const pixels = (await s.pixels()).all();
+      let covered = 0,
+        missed = 0;
+      const errors = [];
+      for (const view of render.views) {
+        if (view.kind !== "3d") throw new Error("missing spatial view");
+        for (let i = -6; i <= 6; i++) {
+          const x = view.viewport.x + 32 + i,
+            y = 31;
+          const at = (y * 128 + x) * 4;
+          const expected = pixels[at]! > 127 ? cards[0] : pixels[at + 1]! > 127 ? cards[1] : "miss";
+          const pick = result(await spatial.pick(view, x, y));
+          if (expected === "miss") missed++;
+          else covered++;
+          if (pick !== expected) errors.push({ x, y, expected, pick });
+        }
+      }
+      check(
+        "opposing hashed cards write depth and pick only the displayed fragments at height " +
+          height,
+        !errors.length && covered > 0 && missed > 0 && info.instances > 0,
+        { errors, covered, missed, instances: info.instances },
+      );
+    }
+  } finally {
+    s.dispose();
+  }
+}
+
+async function displayedRange() {
+  const scope = Scope.makeUnsafe();
+  const { input } = headlessForTests({ viewport: { width: 128, height: 96 } }, scope);
+  const actions = defineActions(
+    { click: button({ pointerButtons: ["primary"] }) },
+    { worldPointer3D: true },
+  );
+  const s = await makeApp(128, 96, {
+    graphics3D: true,
+    aa: "off",
+    plugins: [inputPlugin(actions, input)],
+  });
+  const { app, world, render } = s;
+  const { spatial } = render;
+  try {
+    if (spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+    world.remove(s.camera, Camera2D);
+    const eye = world.spawn();
+    addTransform3D(world, eye);
+    world.add(eye, Camera3D, { fovY: Math.PI / 2, near: 0.5 });
+    const panel = world.spawn();
+    const center = { x: 2, y: 0, z: -4 };
+    addTransform3D(world, panel, center);
+    world.add(panel, Primitive3D, { kind: "plane" });
+    world.add(panel, Surface3D, { kind: "basic", color: 0x00ff00 });
+    const lens = app.get(LocalCamera);
+    const range = (far: number) =>
+      lens.setRange3D(eye, {
+        far,
+        horizonStart: far - 1,
+        horizonEnd: far,
+        shadowFadeStart: far - 1,
+        shadowDistance: far,
+        shadowStrength: 1,
+      });
+    const record = () => {
+      input.emit({ type: "pointermove", id: 1, pointerType: "mouse", x: 88, y: 48, buttons: 0 });
+      app.step();
+      const bytes = playerInput(app, actions, 0).slice();
+      const pointer = readInputBlock(actions, bytes).pointer.worldPointer3D();
+      if (pointer.kind !== "ray") throw new Error("missing recorded ray: " + pointer.kind);
+      return pointer.ray;
+    };
+    range(8);
+    s.frame();
+    const first = render.displayedViews[0]!;
+    if (first.kind !== "3d") throw new Error("missing initial range");
+    const projection = project3D(first, center);
+    const ray = screenRay3D(first, 88, 48)!;
+    const pixel = (await s.pixels()).at(88, 48);
+    // The next simulation step still samples the visible picture.
+    range(3);
+    const previous = record();
+    const change = result(await spatial.pick(first, 88, 48));
+    check(
+      "a pending far-plane change keeps the displayed off-axis ray, depth, color and ID",
+      projection.kind === "visible" &&
+        projection.depth === 4 &&
+        Math.abs(projection.x - 88) < 1e-6 &&
+        Math.abs(ray.near * -ray.direction.z - 0.5) < 1e-6 &&
+        Math.abs(ray.far * -ray.direction.z - 8) < 1e-6 &&
+        previous.far === Math.fround(ray.far) &&
+        previous.near === Math.fround(ray.near) &&
+        previous.direction.x === Math.fround(ray.direction.x) &&
+        change === panel &&
+        pixel[1] === 255,
+      { projection, ray, previous, pixel, change },
+    );
+    app.frame(0);
+    const next = render.displayedViews[0]!;
+    if (next.kind !== "3d") throw new Error("missing clipped range");
+    const clipped = (await s.pixels()).at(88, 48);
+    const current = record();
+    const hit = result(await spatial.pick(next, 88, 48));
+    check(
+      "the refreshed color, pick and recorded ray clip together at the new forward depth",
+      project3D(next, center).kind === "clipped" &&
+        clipped[1] === 0 &&
+        hit === "miss" &&
+        next.projection.far === 3 &&
+        next.range?.shadowDistance === 3 &&
+        next.range.horizonEnd === 3 &&
+        Math.abs(current.far * -current.direction.z - 3) < 1e-6 &&
+        current.near === previous.near,
+      { clipped, hit, current, range: next.range },
+    );
+  } finally {
+    s.dispose();
+    await Effect.runPromise(Scope.close(scope, Exit.void));
   }
 }
 
@@ -630,10 +1103,14 @@ async function closing() {
 }
 
 export const SPATIAL_PICK_SUITES = {
+  "spatial-pick-range": displayedRange,
+  "spatial-pick-batch": batchBehindShutter,
+  "spatial-pick-hash": hashedCards,
   "spatial-pick-runs": blendedRuns,
   "spatial-pick-closing": closing,
   "spatial-pick-coverage": coverage,
   "spatial-pick-held-model": frozenModelMask,
   "spatial-pick-held": portrait,
+  "spatial-pick-held-only": frozenOnly,
   "spatial-pick-mask": frozenMask,
 };

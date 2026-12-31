@@ -1,3 +1,4 @@
+import { footprintShader } from "@takten/render";
 import type { Uniforms, UniformType, SurfaceProgram } from "@takten/render";
 
 import {
@@ -24,12 +25,17 @@ import {
 
 interface EmitFunctions {
   readonly spatial: boolean;
+  readonly scene: boolean;
   readonly definitions: ReadonlyMap<string, FnDecl>;
   readonly inputs: readonly string[];
   readonly selectOverloads?: Map<string, number>;
 }
 
-function sampleCall(fns: EmitFunctions, name: string, uv: string) {
+function sampleCall(fns: EmitFunctions, name: string, uv: string, level = "0.0") {
+  if (fns.scene && name === "map") {
+    const inputs = fns.inputs.length ? "tkMap, tkMapSampler, tkMapStraight, " : "";
+    return `map(${inputs}${uv}, ${level})`;
+  }
   if (!fns.inputs.length) return `${name}(${uv})`;
   const input = name === "source" ? "tkColor" : "tkMap";
   return `${name}(${input}, ${input}Sampler, ${uv})`;
@@ -438,11 +444,25 @@ function emitCall(
     return sampleCall(fns, expr.callee, emitExpr(args[0]!, target, fns, "float"));
   }
 
+  if (fns.inputs.length && (expr.callee === "sceneDepth" || expr.callee === "worldPosition")) {
+    const uv = emitExpr(args[0]!, target, fns, "float");
+    return expr.callee === "sceneDepth"
+      ? "sceneDepth(tkSceneDepth, " + uv + ")"
+      : "worldPosition(tkSceneDepth, tkInverse, " + uv + ")";
+  }
   if (fns.spatial && expr.callee === "sourceGap") {
     const uv = emitExpr(args[0]!, target, fns, "float");
     return target === "glsl"
       ? `sourceGap(${uv})`
       : `sourceGap(tkSceneDepth, tkDepthFit, tkEyeDepth, ${uv})`;
+  }
+
+  if (fns.spatial && expr.callee === "sceneColorLod") {
+    const uv = emitExpr(args[0]!, target, fns, "float");
+    const level = emitExpr(args[1]!, target, fns, "float");
+    return target === "glsl"
+      ? `sceneColorLod(${uv}, ${level})`
+      : `textureSampleLevel(tkColor, tkColorSampler, ${uv}, clamp(${level}, 0.0, tkColorMaxLod))`;
   }
 
   if (fns.spatial && expr.callee === "detail") {
@@ -483,6 +503,8 @@ function emitCall(
       const value = emitExpr(arg, target, fns, "float");
       return color && target === "glsl" ? wrapIfNeeded(arg, value) : value;
     });
+    if (fns.scene && input === "tkMap" && level)
+      return sampleCall(fns, "map", values[0]!, values[1]);
     if (target === "wgsl") {
       const sample = level ? "textureSampleLevel" : "textureSampleGrad";
       return `${sample}(${input}, ${input}Sampler, ${values.join(", ")})`;
@@ -775,37 +797,6 @@ function glslReturnType(t: ShaderType): string {
 }
 
 /** Normalize before forming the Gram matrix, then recover the minor axis from the determinant. */
-function emitFootprint(out: LineBuilder, target: "glsl" | "wgsl", line: number) {
-  const glsl = target === "glsl";
-  const scalar = glsl ? "highp float" : "let";
-  const vector = glsl ? "highp vec2" : "let";
-  const result = glsl ? "vec3" : "vec3f";
-  out.push(
-    glsl
-      ? "highp vec3 tkFootprint(highp vec2 dx, highp vec2 dy, highp vec2 dims, highp float aniso) {"
-      : "fn tkFootprint(dx: vec2f, dy: vec2f, dims: vec2f, aniso: f32) -> vec3f {",
-    line,
-  );
-  out.push(`  ${vector} jx = dx * dims;`, line);
-  out.push(`  ${vector} jy = dy * dims;`, line);
-  out.push(`  ${vector} extent = max(abs(jx), abs(jy));`, line);
-  out.push(`  ${scalar} scale = max(extent.x, extent.y);`, line);
-  out.push(`  if (scale <= 1e-8) { return ${result}(0.0); }`, line);
-  out.push(`  ${vector} x = jx / scale;`, line);
-  out.push(`  ${vector} y = jy / scale;`, line);
-  out.push(`  ${scalar} e = dot(x, x);`, line);
-  out.push(`  ${scalar} g = dot(y, y);`, line);
-  out.push(`  ${scalar} f = dot(x, y);`, line);
-  out.push(
-    `  ${scalar} major = sqrt(0.5 * (e + g + sqrt((e - g) * (e - g) + 4.0 * f * f)));`,
-    line,
-  );
-  out.push(`  ${scalar} pMax = major * scale;`, line);
-  out.push(`  ${scalar} pMin = abs(x.x * y.y - x.y * y.x) / major * scale;`, line);
-  out.push(`  return ${result}(pMax, pMin, max(pMin, pMax / max(1.0, aniso)));`, line);
-  out.push("}", line);
-}
-
 export function emitTargetCode(
   target: "glsl" | "wgsl",
   sourceFile: string,
@@ -817,6 +808,8 @@ export function emitTargetCode(
   uniforms: Uniforms,
   nodeLocations?: ReadonlyMap<number, string>,
   channels?: SurfaceProgram["channels"],
+  post?: CompiledShader["post"],
+  usesMap = false,
 ): { readonly code: string; readonly chunks: readonly GeneratedChunk[] } {
   const out = new LineBuilder();
   const parameters: Record<string, string> = {};
@@ -842,6 +835,7 @@ export function emitTargetCode(
     if (spatial.horizon) parameters.horizonVisibility = "f32";
     if (spatial.color)
       Object.assign(parameters, { tkColor: "texture_2d<f32>", tkColorSampler: "sampler" });
+    if (spatial.colorLod) parameters.tkColorMaxLod = "f32";
     if (spatial.map)
       Object.assign(parameters, { tkMap: "texture_2d<f32>", tkMapSampler: "sampler" });
     if (spatial.detail)
@@ -851,7 +845,105 @@ export function emitTargetCode(
     for (const [name, type] of Object.entries(uniforms))
       parameters[name] = wgslTypeDecl(uniformTypeToShaderType(type));
   }
-  const fns = { spatial: !!spatial, definitions, inputs: Object.keys(parameters) };
+  const scene = post?.stage === "scene";
+  if (scene) {
+    const color = post.reads.includes("color");
+    const depth = post.reads.includes("depth");
+    const world = post.reads.includes("inverseViewProjection");
+    if (target === "wgsl") {
+      Object.assign(parameters, { screenUv: "vec2f", uSize: "vec2f", uTime: "f32" });
+      if (color)
+        Object.assign(parameters, { tkColor: "texture_2d<f32>", tkColorSampler: "sampler" });
+      if (usesMap)
+        Object.assign(parameters, {
+          tkMap: "texture_2d<f32>",
+          tkMapSampler: "sampler",
+          tkMapStraight: "f32",
+        });
+      if (depth) parameters.tkSceneDepth = "texture_depth_2d";
+      if (world) parameters.tkInverse = "mat4x4f";
+      for (const [name, type] of Object.entries(uniforms))
+        parameters[name] = wgslTypeDecl(uniformTypeToShaderType(type));
+      const args = Object.entries(parameters).map(([name, type]) => name + ": " + type);
+      out.push("fn taktenPost(" + args.join(", ") + ") -> vec4f {", entry.line);
+      out.push(
+        "  return effect(screenUv, " + Object.keys(parameters).join(", ") + ");",
+        entry.line,
+      );
+      out.push("}", entry.line);
+      if (color)
+        out.push(
+          "fn source(t: texture_2d<f32>, s: sampler, p: vec2f) -> vec4f { return textureSampleLevel(t,s,p,0.0); }",
+          entry.line,
+        );
+      if (usesMap)
+        out.push(
+          "fn map(t: texture_2d<f32>, s: sampler, straight: f32, p: vec2f, lod: f32) -> vec4f { let c = textureSampleLevel(t,s,p,lod); return vec4f(c.rgb * mix(1.0,c.a,straight),c.a); }",
+          entry.line,
+        );
+      if (depth)
+        out.push(
+          "fn sceneDepth(t: texture_depth_2d, uv: vec2f) -> f32 { let size = vec2i(textureDimensions(t)); return textureLoad(t,clamp(vec2i(uv * vec2f(size)),vec2i(0),size-1),0); }",
+          entry.line,
+        );
+      if (world) {
+        out.push("struct DepthInput { valid: bool, depth: f32, world: vec3f }", entry.line);
+        out.push(
+          "fn worldPosition(t: texture_depth_2d, inverse: mat4x4f, uv: vec2f) -> DepthInput {",
+          entry.line,
+        );
+        out.push("  let d = sceneDepth(t, uv);", entry.line);
+        out.push(
+          "  let q = inverse * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);",
+          entry.line,
+        );
+        out.push(
+          "  if (d == 0.0 || abs(q.w) < 1e-7) { return DepthInput(false, d, vec3f(0.0)); }",
+          entry.line,
+        );
+        out.push("  return DepthInput(true, d, q.xyz / q.w);", entry.line);
+        out.push("}", entry.line);
+      }
+    } else {
+      out.push("uniform vec2 uSize;", entry.line);
+      out.push("uniform float uTime;", entry.line);
+      out.push("varying vec2 screenUv;", entry.line);
+      if (color)
+        out.push(
+          "uniform sampler2D tkColor; vec4 source(vec2 p) { return textureLod(tkColor,vec2(p.x,1.0-p.y),0.0); }",
+          entry.line,
+        );
+      if (usesMap)
+        out.push(
+          "uniform sampler2D tkMap; uniform float tkMapStraight; vec4 map(vec2 p, float lod) { vec4 c = textureLod(tkMap,p,lod); return vec4(c.rgb * mix(1.0,c.a,tkMapStraight),c.a); }",
+          entry.line,
+        );
+      if (depth)
+        out.push(
+          "uniform highp sampler2D tkSceneDepth; float sceneDepth(vec2 uv) { return textureLod(tkSceneDepth,vec2(uv.x,1.0-uv.y),0.0).r; }",
+          entry.line,
+        );
+      if (world) {
+        out.push("uniform mat4 tkInverse;", entry.line);
+        out.push("struct DepthInput { bool valid; float depth; vec3 world; };", entry.line);
+        out.push("DepthInput worldPosition(vec2 uv) {", entry.line);
+        out.push("  float d = sceneDepth(uv);", entry.line);
+        out.push(
+          "  vec4 q = tkInverse * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, tkDepthNdc(d), 1.0);",
+          entry.line,
+        );
+        out.push(
+          "  if (d == tkDepthClear || abs(q.w) < 1e-7) return DepthInput(false, d, vec3(0.0));",
+          entry.line,
+        );
+        out.push("  return DepthInput(true, d, q.xyz / q.w);", entry.line);
+        out.push("}", entry.line);
+      }
+      for (const [name, type] of Object.entries(uniforms))
+        out.push("uniform " + glslVarDecl(uniformTypeToShaderType(type), name) + ";", entry.line);
+    }
+  }
+  const fns = { spatial: !!spatial || scene, scene, definitions, inputs: Object.keys(parameters) };
   if (spatial && target === "glsl") {
     const prefix = [
       "precision highp float;",
@@ -872,6 +964,11 @@ export function emitTargetCode(
       prefix.push(
         "uniform sampler2D tkColor;",
         "vec4 source(vec2 p) { return textureLod(tkColor, vec2(p.x, 1.0-p.y), 0.0); }",
+      );
+    if (spatial.colorLod)
+      prefix.push(
+        "uniform float tkColorMaxLod;",
+        "vec4 sceneColorLod(vec2 p, float lod) { return textureLod(tkColor, vec2(p.x, 1.0-p.y), clamp(lod, 0.0, tkColorMaxLod)); }",
       );
     if (spatial.map)
       prefix.push("uniform sampler2D tkMap;", "vec4 map(vec2 p) { return texture2D(tkMap, p); }");
@@ -932,7 +1029,8 @@ export function emitTargetCode(
       );
   }
 
-  if (spatial && reachableFns.has("uvFootprint")) emitFootprint(out, target, entry.line);
+  if (spatial && reachableFns.has("uvFootprint"))
+    for (const line of footprintShader(target).split("\n")) out.push(line, entry.line);
 
   for (const c of consts) {
     const resolvedType = c.declaredType ?? materializeType(c.init.inferredType ?? TYPE_F32);
@@ -1007,7 +1105,7 @@ export function emitTargetCode(
     out.push("  return effect(tkUv);", entry.line);
     out.push("}", entry.line);
   }
-  return out.finish(sourceFile, !!spatial, nodeLocations);
+  return out.finish(sourceFile, !!spatial || scene, nodeLocations);
 }
 
 const templateText = (text: string): string => text.replace(/[`\\]|\$\{/g, "\\$&");
@@ -1093,6 +1191,11 @@ export function renderShadersModule(shaders: readonly CompiledShader[]): {
       lines.push("}> = {");
     }
     lines.push(`  name: ${JSON.stringify(shader.name)},`);
+    if (shader.post)
+      lines.push(
+        "  post: " + JSON.stringify(shader.post) + ",",
+        "  sourceFile: " + JSON.stringify(shader.sourceFile) + ",",
+      );
     if (!shader.spatial && shader.builtins.map) lines.push("  requiresMap: true,");
     if (shader.spatial) {
       lines.push(

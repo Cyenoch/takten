@@ -426,7 +426,7 @@ async function fixture({
   }
 }
 
-test("Play retains captured heights and shows compatible color strokes through replay and undo", async () => {
+test("Play retains captured heights and shows compatible tint and density through replay and undo", async () => {
   await using h = await fixture({ terrain: terrainProject() });
   const { run, project, host, repro } = h;
   const field = () => terrainSource(run.app, ridge);
@@ -434,7 +434,7 @@ test("Play retains captured heights and shows compatible color strokes through r
     host.connection.set({ data: project.data });
     run.stepFrame(0);
   };
-  const brush = (mode: "raise" | "paint", source = ridge) => {
+  const brush = (mode: "raise" | "paint" | "density", source = ridge) => {
     const stroke = { mode, radius: 0.5, strength: 1, points: [{ x: 0, z: 0 }], color: 0x123456 };
     project.runBatch(
       [{ name: "terrain.stroke", input: { file: "assets/" + source, stroke } }],
@@ -445,6 +445,9 @@ test("Play retains captured heights and shows compatible color strokes through r
   expect(field()).toEqual(grid);
   brush("raise", valley);
   expect(terrainSource(run.app, valley)).toEqual(grid);
+  brush("density");
+  expect(field().density?.[4]).toBe(1);
+  expect(run.exportRepro().bundle.contentHash).toBe(repro.bundle.contentHash);
   brush("paint");
   expect(field().colors?.[4]).toBe(0x123456);
   const painted = field();
@@ -458,8 +461,13 @@ test("Play retains captured heights and shows compatible color strokes through r
   expect(field()).toEqual(painted);
   project.undo("user:test");
   step();
+  expect(field().density?.[4]).toBe(1);
+  expect(field().colors).toBeUndefined();
+  project.undo("user:test");
+  step();
   expect(field()).toEqual(grid);
   expect(run.exportRepro().bundle.contentHash).toBe(repro.bundle.contentHash);
+  brush("density");
   brush("paint");
   await h.play.importReproJson(repro.json);
   const replay = h.play.state.state.run!;

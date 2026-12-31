@@ -43,9 +43,12 @@ export const BACKEND: GpuBackend = new URLSearchParams(location.search).has("web
 export interface SceneOptions {
   readonly particleCompute?: boolean;
   readonly graphics3D?: boolean | "presentation";
+  readonly residency?: PixiRenderOptions["residency"];
+  readonly vertexAnimations?: Readonly<Record<string, Uint8Array>>;
   readonly terrain?: Readonly<Record<string, Heightfield3D>>;
   readonly terrainMaterial?: import("@takten/render").SurfaceProgram;
   readonly maxEntities?: number;
+  readonly seed?: number;
   readonly presentationEntities?: number;
   /** Default: `BACKEND`. */
   readonly backend?: GpuBackend;
@@ -59,6 +62,11 @@ export interface SceneOptions {
   readonly aa?: PixiRenderOptions["aa"];
   readonly contactShadows?: PixiRenderOptions["contactShadows"];
   readonly ssr?: PixiRenderOptions["ssr"];
+  readonly ssil?: PixiRenderOptions["ssil"];
+  readonly deband?: PixiRenderOptions["deband"];
+  readonly spatialHdr?: boolean;
+  readonly autoExposure?: PixiRenderOptions["autoExposure"];
+  readonly colorGrade?: PixiRenderOptions["colorGrade"];
   readonly transparent?: boolean;
   readonly textureFilter?: "linear" | "nearest";
   /** Load images the way a published build does: from atlas pages. */
@@ -88,10 +96,7 @@ export function trackDevices(source = navigator.gpu) {
       if (!adapter) return null;
       const request = adapter.requestDevice.bind(adapter);
       adapter.requestDevice = async (descriptor) => {
-        // To measure with; the engine itself does not ask for it.
-        const timer = (["timestamp-query"] as const).filter((f) => adapter.features.has(f));
-        const requiredFeatures = [...(descriptor?.requiredFeatures ?? []), ...timer];
-        const device = await request({ ...descriptor, requiredFeatures });
+        const device = await request(descriptor);
         devices.push(device);
         return device;
       };
@@ -217,6 +222,7 @@ export async function makeApp(width: number, height: number, options: SceneOptio
       : { backend };
   const builder: AnyAppBuilder = createApp({
     maxEntities: options.maxEntities ?? 4096,
+    seed: options.seed,
     presentationEntities: options.presentationEntities,
   })
     .use(transformPlugin)
@@ -229,6 +235,7 @@ export async function makeApp(width: number, height: number, options: SceneOptio
       graphics3D({
         storage: options.graphics3D === true ? "simulation" : "presentation",
         terrain: options.terrain,
+        vertexAnimations: options.vertexAnimations,
         terrainMaterial: options.terrainMaterial,
       }),
     );
@@ -236,10 +243,16 @@ export async function makeApp(width: number, height: number, options: SceneOptio
     .use(
       pixiRender({
         layers,
+        residency: options.residency,
         antialias,
         aa: options.aa,
         contactShadows: options.contactShadows,
         ssr: options.ssr,
+        ssil: options.ssil,
+        spatialHdr: options.spatialHdr,
+        autoExposure: options.autoExposure,
+        deband: options.deband,
+        colorGrade: options.colorGrade,
         textureFilter,
         transparent: options.transparent,
         ...gpuOptions,

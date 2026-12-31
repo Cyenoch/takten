@@ -5,6 +5,7 @@ import {
   type ModelDescriptor3D,
 } from "@takten/assets";
 import { bindParticles3D, Billboard3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
+import { bindSpatialProgram } from "@takten/particles/spatial";
 import { affine3D, detCos, detSin } from "@takten/math";
 import { blendModes, effectLimits as limits, Render } from "@takten/render";
 import {
@@ -37,7 +38,7 @@ export function rigidGeometry(file: string, model: ModelDescriptor3D, source: Mo
     .optional("nodes", (list) => list.list(), []);
   const visited = new Set<number>();
   let triangles = 0;
-  let drawables = 0;
+  let batches = 0;
   while (pending.length) {
     const id = pending.pop()!.integer(0, model.nodeNames.length - 1);
     if (visited.has(id)) continue;
@@ -69,15 +70,15 @@ export function rigidGeometry(file: string, model: ModelDescriptor3D, source: Mo
         : primitive.at("attributes").at("POSITION");
       const count = accessors.item(index.integer(0)).at("count").integer(3);
       triangles += instances * (count / 3);
-      drawables++;
+      batches++;
     }
   }
-  if (!drawables) throw new Error(`${file} scene "${scene}" has no rigid geometry`);
-  if (drawables > limits.high.drawables || triangles > limits.high.triangles)
+  if (!batches) throw new Error(`${file} scene "${scene}" has no rigid geometry`);
+  if (batches > limits.high.batches || triangles > limits.high.triangles)
     throw new Error(
-      `${file} scene "${scene}" exceeds spatial limits (${drawables} drawables, ${triangles} triangles)`,
+      `${file} scene "${scene}" exceeds spatial limits (${batches} batches, ${triangles} triangles)`,
     );
-  return { drawables, triangles };
+  return { batches, triangles };
 }
 
 // Yaw about world Y, then pitch about local X and roll about local Z.
@@ -106,11 +107,12 @@ export const spatialEffects: SpatialFactory = (app) => {
       texture: number;
       frames?: number[];
       worldSize?: number;
-      drawables: number;
+      batches: number;
       triangles: number;
     }
   >();
   const usage = render.effectUsage;
+  const groups = new Map<string, number>();
   let rejection: string | undefined;
 
   function validate(source: VfxSpatialSource, file: string) {
@@ -135,7 +137,7 @@ export const spatialEffects: SpatialFactory = (app) => {
         texture: frames[0]!,
         frames,
         worldSize,
-        drawables: 1,
+        batches: 1,
         triangles: 2,
       });
       return;
@@ -148,7 +150,7 @@ export const spatialEffects: SpatialFactory = (app) => {
       const cost = rigidGeometry(`${file} model "${source.model}"`, descriptor, source);
       prepared.set(source, { model, texture, ...cost });
     } else {
-      prepared.set(source, { model: 0, texture, drawables: 1, triangles: 2 });
+      prepared.set(source, { model: 0, texture, batches: 1, triangles: 2 });
     }
   }
 
@@ -172,6 +174,7 @@ export const spatialEffects: SpatialFactory = (app) => {
       if (joint) return affine3D.multiply(affine3D.identity(), matrix, joint.global);
       return undefined;
     },
+    bindRecipe: (rows, outputs, layer) => bindSpatialProgram(app, rows, outputs, layer),
     bindProgram(view, output, layer) {
       return bindParticles3D(app, view, [{ kind: "billboard", layer, ...output }]);
     },
@@ -200,11 +203,15 @@ export const spatialEffects: SpatialFactory = (app) => {
       if (!cost) throw new Error("[vfx] spatial source must be validated before playback");
       const world = app.presentation;
       const limit = limits[render.quality];
+      const group = JSON.stringify([layer, source]);
+      const first = !groups.has(group);
       rejection = undefined;
       if (world.aliveCount >= world.maxEntities)
         rejection = `presentationEntities (${world.maxEntities})`;
-      else if (usage.drawables + cost.drawables > limit.drawables)
-        rejection = `${render.quality} drawables (${limit.drawables})`;
+      else if (usage.instances >= limit.instances)
+        rejection = `${render.quality} instances (${limit.instances})`;
+      else if (first && usage.batches + cost.batches > limit.batches)
+        rejection = `${render.quality} batches (${limit.batches})`;
       else if (usage.triangles + cost.triangles > limit.triangles)
         rejection = `${render.quality} triangles (${limit.triangles})`;
       if (rejection) return undefined;
@@ -237,7 +244,9 @@ export const spatialEffects: SpatialFactory = (app) => {
         world.destroyImmediate(entity);
         throw cause;
       }
-      usage.drawables += cost.drawables;
+      groups.set(group, (groups.get(group) ?? 0) + 1);
+      usage.instances++;
+      if (first) usage.batches += cost.batches;
       usage.triangles += cost.triangles;
       const worldSize = cost.worldSize ?? 1;
       return {
@@ -285,7 +294,13 @@ export const spatialEffects: SpatialFactory = (app) => {
         },
         release() {
           if (!world.destroyImmediate(entity)) return;
-          usage.drawables -= cost.drawables;
+          usage.instances--;
+          const left = groups.get(group)! - 1;
+          if (left) groups.set(group, left);
+          else {
+            groups.delete(group);
+            usage.batches -= cost.batches;
+          }
           usage.triangles -= cost.triangles;
         },
       };

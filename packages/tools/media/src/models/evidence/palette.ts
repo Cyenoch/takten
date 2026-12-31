@@ -1,4 +1,4 @@
-import { voxelColors, reduceVoxelColors, type VoxelPalette } from "@takten/voxel";
+import { voxelColor, voxelColors, reduceVoxelColors, type VoxelPalette } from "@takten/voxel";
 import sharp from "sharp";
 import { encodePng, readPng, sheet, putPixel } from "./image";
 import type { PaletteImageOptions } from "./index";
@@ -15,7 +15,7 @@ export async function palettePng(doc: VoxelPalette) {
   const ids = voxelColors(doc);
   if (!ids.length || ids.length > 255) throw new Error("palette: expected 1–255 swatches");
   const bytes = Buffer.alloc(ids.length * 3);
-  ids.forEach((id, i) => bytes.writeUIntBE(rgb(doc.palette[id]!), 3 * i, 3));
+  ids.forEach((id, i) => bytes.writeUIntBE(rgb(voxelColor(doc.palette[id]!)), 3 * i, 3));
   return encodePng(bytes, ids.length, 1, 3);
 }
 

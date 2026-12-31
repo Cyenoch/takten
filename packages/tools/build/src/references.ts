@@ -3,6 +3,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { CLIP_SUFFIX, MACHINE_SUFFIX, TIMELINE_SUFFIX } from "@takten/animation/documents";
 import { VFX_SUFFIX, VFX_LIBRARY_SUFFIX, type VfxUse } from "@takten/animation/vfx";
 import { splitReference } from "@takten/assets";
+import { AudioMixer } from "@takten/audio";
 import type { ParticleProgramData } from "@takten/particles";
 import { sceneAssets } from "@takten/scene/runtime";
 import type { Project, Target } from "@takten/tools-host";
@@ -92,12 +93,13 @@ export function playedByCode(
   });
 }
 
-async function bundledPaths(chunks: readonly Bun.BuildArtifact[]) {
+async function bundledPaths(chunks: readonly Bun.BuildArtifact[], revisions?: ReadonlySet<string>) {
   const paths = new Set<string>();
   for (const chunk of chunks) {
     if (chunk.kind !== "entry-point" && chunk.kind !== "chunk") continue;
     for (const literal of extractJsStringLiterals(await chunk.text())) {
-      if (literal.includes(".")) paths.add(splitReference(literal).file);
+      if (revisions?.has(literal)) paths.add(literal);
+      else if (literal.includes(".")) paths.add(splitReference(literal).file);
     }
   }
   return paths;
@@ -150,7 +152,51 @@ export async function selectEffectAssets(
   for (const path of documents.effectFiles.keys()) {
     if (path.endsWith(VFX_LIBRARY_SUFFIX)) omitted.add(path);
   }
-  const retained = await bundledPaths(chunks);
+  const groups = documents.preparationGroups ?? [];
+  const retained = await bundledPaths(chunks, new Set(groups.map((group) => group.revision)));
+  for (const group of groups) {
+    for (const path of group.candidates) omitted.add(path);
+    if (!retained.has(group.revision)) continue;
+    const where = target + " src/authoring.ts preparationSets." + group.name;
+    for (const variant of group.variants) {
+      const location = where + "." + variant.id;
+      if (!configured.graphics3D) throw new Error(location + " requires graphics3D()");
+      if (
+        target === "native" &&
+        (variant.kind !== "model" ||
+          variant.passes.includes("pick") ||
+          (variant.samples !== undefined && variant.samples !== 1))
+      )
+        throw new Error(
+          location + " requires a native single-sample color or shadow model alternative",
+        );
+      if (variant.passes.includes("pick") && !configured.spatialPicking)
+        throw new Error(location + " requires spatialPicking for the pick pass");
+      if (variant.samples === 2 && configured.spatialWebGPU)
+        throw new Error(location + " requires 2 samples, WebGPU supports 1 or 4");
+      if (
+        variant.kind === "particle" &&
+        configured.spatialPrograms?.get(variant.path) !== variant.programRevision
+      )
+        throw new Error(
+          location +
+            ": register the selected particle recipe " +
+            variant.path +
+            " with spatialParticles",
+        );
+    }
+    for (const { path, clips } of group.pools) {
+      if (!configured.soundPools) throw new Error(where + "." + path + " requires audioPlugin()");
+      if (configured.plan?.services[AudioMixer.key] === "silent")
+        throw new Error(where + "." + path + ": silent audio cannot prepare decoded sound");
+      const members = configured.soundPools.get(path) ?? [path];
+      if (members.length !== clips.length || members.some((clip) => !clips.includes(clip)))
+        throw new Error(
+          where + "." + path + ": mixer pool differs from selected clips " + clips.join(", "),
+        );
+    }
+    for (const path of group.dependencies) retained.add(path);
+  }
   for (const path of configured.includedEffects ?? []) {
     if (!documents.effects.has(path)) {
       throw new Error(`[build] ${target} includedEffects names unknown composition "${path}"`);

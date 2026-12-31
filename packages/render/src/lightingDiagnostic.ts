@@ -95,7 +95,7 @@ export function lightingPixelError(
 export interface SpatialLightDiagnostic extends SpatialLightId {
   readonly intensity?: number;
   readonly emitter?: string;
-  readonly kind: "point" | "spot" | "directional" | "hemisphere" | "ambient";
+  readonly kind: "point" | "spot" | "directional" | "hemisphere" | "ambient" | "rectArea";
   readonly priority: number;
   readonly range?: number;
   readonly occlusion?: "optional" | "required";
@@ -116,9 +116,21 @@ export interface SpatialLightDiagnostic extends SpatialLightId {
 
 type ShadowWork = "reused" | "redrawn" | "empty" | "uncached";
 
+export interface SpatialShadowTileDiagnostic {
+  readonly x: number;
+  readonly y: number;
+  readonly size: number;
+  readonly guard: number;
+  readonly reason?: string;
+  readonly draws: number;
+  readonly copiedBytes: number;
+}
+
 export interface SpatialShadowDiagnostic extends SpatialLightId {
   readonly size: number;
   readonly faces: number;
+  /** One entry per cascade, spot or point-light face, in projection order. */
+  readonly tiles?: readonly SpatialShadowTileDiagnostic[];
   readonly near?: number;
   readonly far?: number;
   readonly static: ShadowWork;
@@ -128,6 +140,7 @@ export interface SpatialShadowDiagnostic extends SpatialLightId {
   readonly dynamicCasters?: number;
   readonly draws?: number;
   readonly composites?: number;
+  /** Reserved texels of this light in the active atlas, at four bytes per texel. */
   readonly bytes?: number;
 }
 
@@ -156,10 +169,11 @@ export interface SpatialLightingCost {
   /** Static probe coefficient and visibility tables, excluding per-view placement uniforms. */
   probeBytes?: number;
   probeUploadBytes?: number;
-  /** Union of local shadow render-pass timestamps. Excludes copies and forward shading. */
+  /** Union of shadow render passes including depth-only blits. Excludes native copies and forward shading. */
   shadowGpuMs?: number;
   compositeGpuMs?: number;
   compilations?: number;
+  /** Physical active and cached depth storage for this view. */
   shadowBytes?: number;
   shadowUploadBytes?: number;
   shadowDraws?: number;
@@ -268,6 +282,13 @@ export interface SpatialLightingDiagnostic {
   readonly shadowLimit?: number;
   readonly lights: readonly SpatialLightDiagnostic[];
   readonly shadows: readonly SpatialShadowDiagnostic[];
+  readonly atlas?: {
+    readonly size: number;
+    /** Allocated texels, including the guard on each side. */
+    readonly usedTexels: number;
+    readonly guard: number;
+    readonly samplers: number;
+  };
   readonly probes: readonly SpatialProbeDiagnostic[];
   readonly clusters?: ClusterSnapshot;
   readonly skippedProbeMaterials?: number;

@@ -3,17 +3,22 @@ import {
   AddEquation,
   AdditiveBlending,
   CustomBlending,
+  FramebufferTexture,
+  type Camera,
+  type Frustum,
   OneFactor,
   OneMinusSrcAlphaFactor,
   OneMinusSrcColorFactor,
   ZeroFactor,
   type Material,
-  type FramebufferTexture,
+  type Texture,
+  type WebGLRenderer,
   type RenderTarget,
   type Scene,
   Mesh,
   DoubleSide,
 } from "three";
+import { receiverFrustum } from "./casters";
 
 export const destinationMode = new WeakMap<Material, number>();
 
@@ -66,7 +71,7 @@ export function setBlend(
     const base = material.customProgramCacheKey();
     const compile = material.onBeforeCompile;
     material.customProgramCacheKey = () => base + "/blend/" + mode;
-    const destination = { value: null as FramebufferTexture | null };
+    const destination = { value: null as Texture | null };
     destinationInputs.set(material, (image) => {
       destination.value = image;
     });
@@ -91,34 +96,67 @@ export function setBlend(
   }
 }
 
-export const destinationInputs = new WeakMap<Material, (image: FramebufferTexture) => void>();
+export const destinationInputs = new WeakMap<Material, (image: Texture) => void>();
 
-/** A destination reader is a submission barrier. Take the copy after the preceding span. */
-export function destinationReaders(scene: Scene) {
+export interface DestinationSnapshot {
+  readonly texture: Texture;
+  copy(): void;
+  dispose(): void;
+}
+
+export function framebufferSnapshot(
+  renderer: WebGLRenderer | import("three/webgpu").WebGPURenderer,
+  source: RenderTarget,
+): DestinationSnapshot {
+  const texture = new FramebufferTexture(source.width, source.height);
+  texture.type = source.texture.type;
+  return {
+    texture,
+    copy: () => renderer.copyFramebufferToTexture(texture),
+    dispose: () => texture.dispose(),
+  };
+}
+
+function readsDestination(material: Material) {
+  return material.visible && destinationMode.has(material);
+}
+
+/** A shadow-only or culled mesh never reaches the camera's color pass. */
+export function destinationReaders(scene: Scene, camera: Camera) {
   const meshes: Mesh[] = [];
+  let frustum: Frustum | undefined;
   scene.traverseVisible((object) => {
     if (!(object instanceof Mesh)) return;
-    const materials = Array.isArray(object.material) ? object.material : [object.material];
-    for (const material of materials)
-      if (material.visible && destinationMode.has(material)) {
-        if (
-          !destinationInputs.has(material) ||
-          (material.side === DoubleSide && !material.forceSinglePass)
-        )
-          throw new Error(
-            "[render-pixi] " +
-              (material.name || object.userData.entity) +
-              " blend requires single-pass destination copy support",
-          );
-        meshes.push(object);
-        break;
-      }
+    const slots = object.material;
+    if (!(Array.isArray(slots) ? slots.some(readsDestination) : readsDestination(slots))) return;
+    if (!object.layers.test(camera.layers)) return;
+    if (object.frustumCulled && !object.intersectsFrustum((frustum ??= receiverFrustum(camera))))
+      return;
+    for (const material of Array.isArray(slots) ? slots : [slots]) {
+      if (!readsDestination(material)) continue;
+      if (
+        !destinationInputs.has(material) ||
+        (material.side === DoubleSide && !material.forceSinglePass)
+      )
+        throw new Error(
+          "[render-pixi] " +
+            (material.name || object.userData.entity) +
+            " blend requires single-pass destination copy support",
+        );
+    }
+    meshes.push(object);
   });
   return meshes;
 }
 
-export function bindDestination(meshes: Mesh[], image: FramebufferTexture, linear: RenderTarget) {
+/** A destination reader is a submission barrier. Take the copy after the preceding span. */
+export function bindDestination(
+  meshes: Mesh[],
+  snapshot: DestinationSnapshot,
+  linear: RenderTarget,
+) {
   const restore = new Map<Mesh, Mesh["onBeforeRender"]>();
+  let copies = 0;
   for (const mesh of meshes) {
     const before = mesh.onBeforeRender;
     restore.set(mesh, before);
@@ -127,12 +165,14 @@ export function bindDestination(meshes: Mesh[], image: FramebufferTexture, linea
       const bind = destinationInputs.get(args[4]);
       // WebGPU also calls onBeforeRender for shadow casters on depth-only targets.
       if (bind && args[0].getRenderTarget() === linear) {
-        args[0].copyFramebufferToTexture(image);
-        bind(image);
+        snapshot.copy();
+        copies++;
+        bind(snapshot.texture);
       }
     };
   }
   return () => {
     for (const [mesh, before] of restore) mesh.onBeforeRender = before;
+    return copies;
   };
 }

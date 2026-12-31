@@ -6,7 +6,13 @@ import {
   type ShaderDef,
 } from "@takten/render";
 
-import { DISPLAY_READERS_WGSL, LUT_WGSL, TONE_WGSL } from "@takten/render/optics";
+import {
+  DEBAND_WGSL,
+  DISPLAY_READERS_WGSL,
+  LUT_WGSL,
+  SRGB_WGSL,
+  TONE_WGSL,
+} from "@takten/render/optics";
 import { paramUniformName } from "./customUniforms";
 import { globalParamUniformName } from "./globalUbo";
 import type { StageColorSpace } from "./postShaders";
@@ -116,15 +122,6 @@ fn read(uv: vec2<f32>) -> vec4<f32> {
   return vec4<f32>(rgb, min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0));
 }`;
 
-const SPATIAL_SRGB = `
-fn tkDecode(c: vec3f) -> vec3f {
-  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
-}
-fn tkEncode(color: vec3f) -> vec3f {
-  let c = saturate(color);
-  return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3f(0.0031308));
-}`;
-
 const colorWgsl = (linear: boolean, spatial: boolean): string => `
 ${LUT_WGSL}
 fn lut(c: vec3f) -> vec3f {
@@ -140,19 +137,13 @@ fn color(rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
       ? ""
       : linear
         ? "c = tkTone(c, grade.w);"
-        : "if (grade.w > 0.0) { c = pow(tkTone(pow(max(c, vec3f(0.0)), vec3f(2.2)), grade.w), vec3f(1.0 / 2.2)); }"
+        : "if (grade.w > 0.0) { c = tkEncode(tkTone(tkDecode(max(c, vec3f(0.0))), grade.w)); }"
   }
-  let pivot = ${spatial ? "0.21404114" : linear ? "0.21763764" : "0.5"};
+  let pivot = ${linear ? "0.21404114" : "0.5"};
   c = (c - pivot) * grade.y + pivot;
   c = max(mix(vec3f(dot(c, vec3f(0.2126, 0.7152, 0.0722))), c, grade.z), vec3f(0.0));
   if (passValues.uLutInfo.x > 0.0) {
-    ${
-      spatial
-        ? "let graded = tkDecode(lut(tkEncode(c)));"
-        : linear
-          ? "let graded = pow(lut(pow(saturate(c), vec3f(1.0 / 2.2))), vec3f(2.2));"
-          : "let graded = lut(c);"
-    }
+    let graded = ${linear ? "tkDecode(lut(tkEncode(c)))" : "lut(c)"};
     c = mix(c, graded, passValues.uLutInfo.y);
   }
   return c;
@@ -211,26 +202,35 @@ ${globals?.assign ?? ""}
     ? `fn source(uv: vec2<f32>) -> vec4<f32> {
   let s = textureSampleLevel(uTexture, uTextureSampler, uv, 0.0);
   let a = max(s.a, 1e-4);
-  return vec4<f32>(pow(max(s.rgb / a, vec3<f32>(0.0)), vec3<f32>(2.2)) * s.a, s.a);
+  return vec4<f32>(tkDecode(max(s.rgb / a, vec3f(0.0))) * s.a, s.a);
 }`
     : "fn source(uv: vec2<f32>) -> vec4<f32> { return textureSampleLevel(uTexture, uTextureSampler, uv, 0.0); }";
   const calls = colors.map((kind) => `  rgb = ${kind}(rgb, in.vUv);`).join("\n");
   const encodeLine =
     colorSpace === "spatial-out"
-      ? "  rgb = tkEncode(rgb);\n"
+      ? "  rgb = select(tkEncode(rgb), vec3f(1.0), rgb >= vec3f(1.0));\n"
       : encodeOutput
-        ? "  rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));\n"
+        ? "  rgb = tkEncode(rgb);\n"
         : "";
-  const ditherBlock = `  if (passValues.uDither > 0.0) {
+  const ditherBlock = spatial
+    ? ""
+    : `  if (passValues.uDither > 0.0) {
     let noise = fract(52.9829189 * fract(dot(in.position.xy, vec2<f32>(0.06711056, 0.00583715))));
     rgb = clamp(rgb + (noise - 0.5) * passValues.uDither, vec3<f32>(0.0), vec3<f32>(1.0));
   }`;
+  const output =
+    colorSpace === "spatial-out"
+      ? "return tkDeband(vec4f(rgb * c.a, c.a), floor(in.vUv * passValues.uViewPixels) + 0.5, passValues.uDither);"
+      : calls || encodeOutput
+        ? "return vec4<f32>(rgb * c.a, c.a);"
+        : "if (passValues.uDither > 0.0) { return vec4<f32>(rgb * c.a, c.a); }\n  return c;";
   const colorCode = colors
     .map((kind) => (kind === "color" ? colorWgsl(linear, spatial) : VIGNETTE_WGSL))
     .join("\n");
   return `
 ${globals?.block ?? ""}
-${spatial ? SPATIAL_SRGB : ""}
+${decodeInput || encodeOutput || colors.includes("color") ? SRGB_WGSL : ""}
+${colorSpace === "spatial-out" ? DEBAND_WGSL : ""}
 ${sourceFn}
 ${read}
 ${colorCode}
@@ -238,7 +238,7 @@ ${colorCode}
   let c = read(in.vUv);
   var rgb = c.rgb / max(c.a, 1e-4);
 ${calls ? `${calls}\n` : ""}${encodeLine}${ditherBlock}
-  ${calls || encodeOutput ? "return vec4<f32>(rgb * c.a, c.a);" : "if (passValues.uDither > 0.0) { return vec4<f32>(rgb * c.a, c.a); }\n  return c;"}
+  ${output}
 }`;
 }
 

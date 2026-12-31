@@ -1478,6 +1478,7 @@ describe("MF-4 & SF-4: Tool/file switch cancels active gesture, pins file, and s
             stopStores: [] as (() => void)[],
             entityToDocId: new Map(),
             log: { inEditView: (fn: () => void) => fn() },
+            platform: { onResize: () => () => {} },
             dataFiles: { sync() {} },
             sync() {},
             shouldDraw: () => false,
@@ -1494,10 +1495,7 @@ describe("MF-4 & SF-4: Tool/file switch cancels active gesture, pins file, and s
               frame() {},
             },
           });
-          (proto["start"] as (platform: { onResize: (cb: () => void) => () => void }) => void).call(
-            view,
-            { onResize: () => () => {} },
-          );
+          (proto["start"] as () => void).call(view);
           try {
             editor.select(["hero"]);
             editor.viewport.set({ tool: "select" });

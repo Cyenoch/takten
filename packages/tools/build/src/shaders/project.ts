@@ -126,9 +126,19 @@ export function compileSpatialShaderSource(source: string, file: string): Surfac
 
 /** Prepare the planar variant of an authored shader or shared surface for live preview. */
 export function compilePlanarShaderSource(source: string, file: string): ShaderDef {
-  const { name, uniforms, fragment, wgsl, spatial, builtins } = compileShaderSource(source, file);
+  const { name, uniforms, fragment, wgsl, spatial, builtins, post } = compileShaderSource(
+    source,
+    file,
+  );
   if (spatial) throw new ShaderCompileError(file, 1, "expected a planar shader or // @material");
-  return { name, uniforms, fragment, wgsl, ...(builtins.map && { requiresMap: true }) };
+  return {
+    name,
+    uniforms,
+    fragment,
+    wgsl,
+    ...(builtins.map && { requiresMap: true }),
+    ...(post && { post, sourceFile: file }),
+  };
 }
 
 function isValidCachedShader(

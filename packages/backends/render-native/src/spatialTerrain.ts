@@ -1,7 +1,7 @@
 import type { App } from "@takten/core";
 import type { ReadonlyCursor } from "@takten/ecs";
 import { terrainSource, type Terrain3D } from "@takten/graphics3d";
-import { heightfieldMesh, type Heightfield3D } from "@takten/math";
+import { heightfieldChangeBounds, heightfieldMesh, type Heightfield3D } from "@takten/math";
 
 import { linearColorChannels3D as colorChannel } from "@takten/graphics3d";
 import type { NativeSpatialGpu } from "./spatialGpu";
@@ -14,7 +14,7 @@ interface Level {
 
 export interface TerrainTile {
   readonly source: string;
-  readonly field: Heightfield3D;
+  field: Heightfield3D;
   readonly levels: readonly Level[];
   readonly bounds: NativeModelBounds;
   readonly band: number;
@@ -102,7 +102,12 @@ export class TerrainMeshes {
       throw cause;
     }
     const cached = this.tiles.get(key);
-    if (cached?.field === field) {
+    if (
+      cached &&
+      cached.field.colors === field.colors &&
+      !heightfieldChangeBounds(cached.field, field)
+    ) {
+      cached.field = field;
       cached.frame = frame;
       return cached;
     }

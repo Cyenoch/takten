@@ -12,6 +12,7 @@ draw before canvas views, sorted by camera order and then entity slot.
 - `height`: integer of at least 1 in px. Default: `256`.
 - `clearAlpha` (Background opacity): number from 0 to 1. Default: `1`. Opacity of the camera's clear colour. 0 keeps only what is drawn, e.g. to fade a group as one.
 - `everyFrames` (Redraw every N frames): integer of at least 0. Default: `1`. 1 redraws every frame, 4 every fourth, 0 keeps the last picture.
+- `samples` (Spatial samples): one of `"four"` (4×), `"one"` (1×), `"two"` (2×). Default: `"one"`. Requested geometry samples per spatial pixel: 1, 2 or 4.
 
 ## Example
 

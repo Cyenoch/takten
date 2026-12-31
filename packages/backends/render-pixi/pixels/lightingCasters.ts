@@ -30,6 +30,7 @@ import { capture, compareLighting, rgb } from "./spatialLighting";
 function pane() {
   const positions: number[] = [];
   const colors: number[] = [];
+  const normals: number[] = [];
   for (const [bottom, top] of [
     [-1, 1],
     [-1.75, -1.05],
@@ -43,10 +44,11 @@ function pane() {
       [-1, top],
     ] as const) {
       positions.push(x, y, 0);
+      normals.push(0, 0, 1);
       colors.push(1, 1, 1, top === 1 ? (x + 1) / 2 : 0.5);
     }
   }
-  const data = new Float32Array([...positions, ...colors]);
+  const data = new Float32Array([...positions, ...colors, ...normals]);
   const descriptor = {
     version: 1,
     scenes: ["Main"],
@@ -60,7 +62,9 @@ function pane() {
       asset: { version: "2.0" },
       scenes: [{ name: "Main", nodes: [0] }],
       nodes: [{ name: "Screen", mesh: 0 }],
-      meshes: [{ primitives: [{ attributes: { POSITION: 0, COLOR_0: 1 }, material: 0 }] }],
+      meshes: [
+        { primitives: [{ attributes: { POSITION: 0, COLOR_0: 1, NORMAL: 2 }, material: 0 }] },
+      ],
       extensionsUsed: ["KHR_materials_unlit"],
       materials: [
         {
@@ -87,6 +91,13 @@ function pane() {
           count: 12,
           bufferView: 0,
           byteOffset: positions.length * 4,
+        },
+        {
+          componentType: 5126,
+          type: "VEC3",
+          count: 12,
+          bufferView: 0,
+          byteOffset: (positions.length + colors.length) * 4,
         },
       ],
       bufferViews: [{ buffer: 0, byteLength: data.byteLength }],
@@ -117,7 +128,7 @@ async function verticalSpot() {
     addTransform3D(world, panel, { scaleX: 0.05, scaleY: 0.025 });
     for (const part of [eye, lamp, slab, panel]) reparent3D(world, part, mount, false);
     world.add(eye, Camera3D, { projection: "orthographic", height: 0.02, near: 0.01, far: 10 });
-    world.add(eye, Environment3D, { localLights: "clustered" });
+    world.add(eye, Environment3D, { localLights: "clustered", toneMapping: "linear" });
     world.add(lamp, Light3D, {
       kind: "spot",
       intensity: 9,
@@ -180,7 +191,7 @@ export async function lightingCasters() {
     world.add(eye, Camera3D, { projection: "orthographic", height: 8, far: 30 });
     world.add(eye, Environment3D, {
       exposure: 1,
-      toneMapping: "neutral",
+      toneMapping: "linear",
       localLights: "clustered",
     });
     const receiver = world.spawn();
@@ -293,6 +304,52 @@ export async function lightingCasters() {
       compareLighting(kind + " wind removal restores the original caster", first, await capture(s));
     }
 
+    // A custom slot still uses the pane's gradient and exact-cutoff sill.
+    const lit = compileSpatialShaderSource(
+      `// @spatial pbr
+fn effect(uv: vec2f) -> vec4f { return vec4f(1.0); }`,
+      "scratch/pane-lit.shader.wgsl",
+    );
+    const unlit = compileSpatialShaderSource(
+      `// @spatial opaque
+fn effect(uv: vec2f) -> vec4f { return vec4f(1.0); }`,
+      "scratch/pane-unlit.shader.wgsl",
+    );
+    if (render.spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+    world.setField(lamp, Light3D, "kind", "point");
+    world.add(model, Surface3D, {
+      slot: "Pane",
+      alphaMode: "mask",
+      side: "double",
+      color: 0x00ff00,
+    });
+    for (const program of [lit, unlit]) {
+      world.set(model, Surface3D, { shader: surfaceHandle(program), alphaCutoff: 0.5 });
+      render.spatial.bindUniforms({ world: "presentation", entity: model }, program).commit();
+      const closed = await capture(s, "lighting-caster-pane-" + program.lighting);
+      // The next float32 cutoff must reject the same sill in both passes.
+      world.setField(model, Surface3D, "alphaCutoff", 0.5 + 2 ** -24);
+      const open = await capture(s);
+      const [red, green] = rgb(closed, 130, 112);
+      const [wallRed, wallGreen] = rgb(open, 130, 112);
+      const hole = rgb(closed, 160, 80)[0];
+      const solid = rgb(closed, 200, 80)[0];
+      const sill = rgb(closed, 200, 140)[0];
+      const clear = rgb(open, 200, 140)[0];
+      check(
+        program.lighting + " matches the displayed sill and point shadow across a one-ulp cutoff",
+        green - red > 0.2 &&
+          Math.abs(wallGreen - wallRed) < 0.005 &&
+          hole > 0.04 &&
+          solid < 0.005 &&
+          sill < 0.005 &&
+          clear > 0.02,
+        { red, green, wallRed, wallGreen, hole, solid, sill, clear },
+      );
+    }
+    world.remove(model, Surface3D);
+    world.setField(lamp, Light3D, "kind", "spot");
+
     // An upright heightfield lets us repaint RGB in place without moving the caster.
     world.setField(model, Model3D, "visible", false);
     const shader = compileSpatialShaderSource(
@@ -309,7 +366,6 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
     addTransform3D(world, panel, { z: 2, qx: Math.SQRT1_2, qw: Math.SQRT1_2 });
     world.add(panel, Terrain3D, { source: "panel", castShadow: true });
     world.add(panel, Surface3D, { shader: surfaceHandle(shader), side: "double", color: 0xff0000 });
-    if (render.spatial.kind !== "rendered") throw new Error("missing spatial renderer");
     render.spatial.bindUniforms({ world: "presentation", entity: panel }, shader).commit();
     const red = await capture(s);
     const held = await capture(s);

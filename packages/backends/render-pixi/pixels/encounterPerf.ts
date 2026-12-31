@@ -15,7 +15,7 @@ import { Render, type QualityTier } from "@takten/render";
 import { Effect } from "effect";
 import { game, layers, rules } from "fixture:encounter";
 import type { PixiRender } from "../src/index";
-import { gpuIdle, GpuTimer, GpuWorkCounter } from "./gpuWork";
+import { gpuIdle, measuredFrame, GpuWorkCounter } from "./gpuWork";
 import { check, shots, summary } from "./report";
 import { BACKEND, deviceChecks, trackDevices } from "./scene";
 
@@ -411,45 +411,21 @@ async function diagnostics(s: Device, visuals: boolean) {
   const gl = BACKEND === "webgl2" ? canvas.getContext("webgl2") : null;
   const wait: number[] = [],
     gpu: number[] = [];
-  const timer = device?.features.has("timestamp-query") ? new GpuTimer(device) : undefined;
-  const elapsed = gl?.getExtension("EXT_disjoint_timer_query_webgl2");
   const renderer = gl?.getExtension("WEBGL_debug_renderer_info");
   const adapter = device?.adapterInfo;
-  const queries: WebGLQuery[] = [];
-  const glTimes: number[] = [];
-  try {
-    if (gl && elapsed) gl.getParameter(elapsed.GPU_DISJOINT_EXT);
-    for (let i = 0; i < 60; i++) {
-      const code = keys[i];
-      if (code) key(code);
-      if (gl && elapsed) {
-        const query = gl.createQuery();
-        if (!query) throw new Error("WebGL timer query allocation failed");
-        queries.push(query);
-        gl.beginQuery(elapsed.TIME_ELAPSED_EXT, query);
-      }
-      app.frame(app.stepDt);
-      if (gl && elapsed) gl.endQuery(elapsed.TIME_ELAPSED_EXT);
-      const start = performance.now();
-      await gpuIdle(s);
-      wait.push(performance.now() - start);
-      if (timer) gpu.push(await timer.take());
-    }
-    if (gl && elapsed) {
-      // Query results become available only after returning to the browser.
-      const last = queries.at(-1)!;
-      while (!gl.getQueryParameter(last, gl.QUERY_RESULT_AVAILABLE)) {
-        if (gl.isContextLost()) throw new Error("WebGL context lost during timing");
-        await nextFrame();
-      }
-      if (!gl.getParameter(elapsed.GPU_DISJOINT_EXT)) {
-        for (const query of queries)
-          glTimes.push(gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6);
-      }
-    }
-  } finally {
-    for (const query of queries) gl?.deleteQuery(query);
-    timer?.stop();
+  const render = app.get(Render);
+  const missing = new Set<string>();
+  for (let i = 0; i < 60; i++) {
+    const code = keys[i];
+    if (code) key(code);
+    const handle = render.requestFrameDiagnostic();
+    app.frame(app.stepDt);
+    const start = performance.now();
+    await gpuIdle(s);
+    wait.push(performance.now() - start);
+    const report = await measuredFrame(render, handle);
+    if (report.gpuMs !== undefined) gpu.push(report.gpuMs);
+    else missing.add(report.gpuUnavailable ?? "unavailable");
   }
   const counter = new GpuWorkCounter();
   let active, work;
@@ -480,15 +456,14 @@ async function diagnostics(s: Device, visuals: boolean) {
         ? gl.getParameter(renderer.UNMASKED_RENDERER_WEBGL)
         : adapter &&
           [adapter.vendor, adapter.architecture, adapter.description].filter(Boolean).join(" "),
-    gpuFrameMs: glTimes.length ? summary(glTimes) : null,
-    gpuRenderPassMs: gpu.length ? summary(gpu) : null,
-    gpuQuery: gl
-      ? elapsed
+    gpuFrameMs: gl && gpu.length ? summary(gpu) : null,
+    gpuRenderPassMs: !gl && gpu.length ? summary(gpu) : null,
+    gpuQuery: gpu.length
+      ? gl
         ? "EXT_disjoint_timer_query_webgl2"
-        : "unavailable"
-      : timer
-        ? "timestamp-query"
-        : "unavailable",
+        : "timestamp-query"
+      : "unavailable",
+    gpuUnavailable: [...missing],
   };
   if (!visuals) return counters;
   const restored = await recovery(s);

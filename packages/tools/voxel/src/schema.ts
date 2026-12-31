@@ -41,7 +41,18 @@ const part = S.Struct({
   ops: optional(S.Array(operation)),
 });
 const group = S.Struct({ id, label: S.String, swatches: ids });
-const colors = S.Record(id, hex);
+const ratio = S.Finite.check(S.isBetween({ minimum: 0, maximum: 1 }));
+const swatch = S.Union([
+  hex,
+  S.Struct({
+    color: hex,
+    roughness: optional(ratio),
+    metalness: optional(ratio),
+    emissive: optional(hex),
+    emissiveIntensity: optional(S.Finite.check(S.isGreaterThanOrEqualTo(0))),
+  }),
+]);
+const colors = S.Record(id, swatch);
 export const voxelPaletteSchema = S.Struct({
   version: S.Literal(1),
   palette: colors,
@@ -53,9 +64,9 @@ const relations = {
   clearances: optional(S.Array(box)),
   contacts: optional(S.Array(S.Struct({ a: id, b: id, minFaces: positive }))),
 };
-const ratio = S.Finite.check(S.isBetween({ minimum: 0, maximum: 1 }));
 export const voxelProfileSchema = S.Struct({
   mode: S.Literals(["exact", "fit"]),
+  ambientOcclusion: optional(S.Struct({ enabled: S.Boolean, strength: optional(ratio) })),
   maxTriangles: optional(positive),
   maxGeometryBytes: optional(positive),
   maxTextureBytes: optional(positive),
@@ -133,7 +144,7 @@ export const voxelChangeSchema = S.Union([
   S.Struct({ kind: S.Literal("scale"), cellSize: S.Finite }),
   S.Struct({ kind: S.Literal("delivery"), delivery: voxelProfileSchema }),
   S.Struct({ kind: S.Literal("trim"), margin: optional(S.Int) }),
-  S.Struct({ kind: S.Literal("swatch"), id, color: hex }),
+  S.Struct({ kind: S.Literal("swatch"), id, color: swatch }),
   S.Struct({ kind: S.Literal("lockSwatch"), id, locked: S.Boolean }),
   S.Struct({ kind: S.Literal("removeSwatch"), id }),
   S.Struct({ kind: S.Literal("groups"), groups: S.Array(group) }),
@@ -206,13 +217,14 @@ export type VoxelOperation = typeof operation.Type;
 export type VoxelCrease = typeof crease.Type;
 export type VoxelPart = Omit<typeof part.Type, "ops"> & { readonly ops: readonly VoxelOperation[] };
 export type VoxelProfile = typeof voxelProfileSchema.Type;
+export type VoxelSwatch = typeof swatch.Type;
 export type VoxelPalette = typeof voxelPaletteSchema.Type;
 export type VoxelDocument = Omit<
   typeof voxelDocumentSchema.Type,
   "parts" | "delivery" | "palette"
 > & {
   readonly parts: Record<string, VoxelPart>;
-  readonly palette: Record<string, string>;
+  readonly palette: Record<string, VoxelSwatch>;
   readonly delivery: VoxelProfile;
 };
 export type VoxelChange = typeof voxelChangeSchema.Type;

@@ -32,6 +32,8 @@ import {
 } from "three";
 import type { SpatialDevice } from "./device";
 import { lightingView } from "./lightingView";
+import { geometryBatches } from "./geometryBatch";
+import { crowds } from "./crowd";
 import { probeNodes } from "./probes";
 import type { SpatialScene } from "./scene";
 import { readShadowPreview } from "./shadowPreview";
@@ -52,19 +54,50 @@ export function receiverReference(
   ray.layers.mask = camera.layers.mask;
   ray.setFromCamera(new Vector2((2 * x + 1) / width - 1, 1 - (2 * y + 1) / height), camera);
   const meshes: Mesh[] = [];
+  const variants = new Map<Mesh, Mesh>();
   for (const root of scene.children) {
     if (!root.visible) continue;
     root.updateMatrixWorld(true);
     root.traverseVisible((object) => {
-      if (object instanceof Mesh && object.geometry.hasAttribute("position")) meshes.push(object);
+      if (
+        !(object instanceof Mesh) ||
+        !object.geometry.hasAttribute("position") ||
+        !object.layers.test(camera.layers)
+      )
+        return;
+      const group = geometryBatches.get(object);
+      const crowd = crowds.get(object);
+      if (group) {
+        // The compact index may still describe the previous camera. Raycast the
+        // original triangles with the same captured world matrices as selection.
+        for (const member of group.members) {
+          const proxy = new Mesh(member.mesh.geometry, object.material);
+          proxy.userData = { world: member.world, entity: member.entity };
+          proxy.layers.mask = object.layers.mask;
+          proxy.receiveShadow = object.receiveShadow;
+          proxy.matrixWorld.copy(group.slots.get(member.mesh.geometry)!.matrix);
+          meshes.push(proxy);
+        }
+      } else if (crowd && !crowd.vertex) {
+        for (const member of crowd.selected) {
+          meshes.push(member.mesh);
+          variants.set(member.mesh, object);
+        }
+      } else meshes.push(object);
     });
   }
-  for (const hit of ray.intersectObjects<Mesh>(meshes, false)) {
+  // The batch owns the camera layer. Its original meshes have their layers
+  // disabled to keep Three from drawing them a second time.
+  const hits: import("three").Intersection<Mesh>[] = [];
+  for (const mesh of meshes) mesh.raycast(ray, hits);
+  hits.sort((a, b) => a.distance - b.distance);
+  for (const hit of hits) {
     const { object, point, face, instanceId } = hit;
     if (!face) continue;
-    const material = Array.isArray(object.material)
-      ? object.material[face.materialIndex]
-      : object.material;
+    const surface = variants.get(object) ?? object;
+    const material = Array.isArray(surface.material)
+      ? surface.material[face.materialIndex]
+      : surface.material;
     if (!material?.visible || !material.colorWrite) continue;
     const depth = -point.clone().applyMatrix4(camera.matrixWorldInverse).z;
     if (depth < camera.near || depth > camera.far) continue;

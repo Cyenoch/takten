@@ -34,6 +34,7 @@ import { ColorMesh, NO_EFFECTS, type BatchEffects } from "./batchNodes";
 import { cutQuads } from "./cut";
 import type { Drawable } from "./device";
 import { activeDiagnostic, type DiagnosticSession } from "./diagnostics";
+import { canvasGroupPipe } from "./groupFade";
 import { programs, webGPUCode } from "./programs";
 import { TextureTables } from "./textureTables";
 
@@ -427,8 +428,8 @@ const erases = (instruction: object): boolean => {
 
 /**
  * Sends everything to the batcher above. An additive sprite leaves the alpha behind it alone when it is merged, while
- * the GPU's additive blending raises it. That is the same where the alpha is 1 already; on other targets every run of
- * additive sprites is a draw call of its own.
+ * the GPU's additive blending raises it. Merge on opaque targets and inside fading groups, where alpha measures
+ * how much of the backdrop the group occludes. On other targets each additive run gets its own draw call.
  */
 export class EngineBatcherPipe extends BatcherPipe {
   private readonly adaptor: BatcherAdaptor;
@@ -544,7 +545,9 @@ export class EngineBatcherPipe extends BatcherPipe {
     const { target } = this;
     const active = this.renderer.renderTarget.renderTarget?.colorTexture;
     if (active && active !== (target ?? this.renderer.view.texture.source)) {
-      return this.filled.get(active) === true;
+      return (
+        canvasGroupPipe(this.renderer)?.isGroupTarget(active) || this.filled.get(active) === true
+      );
     }
     if (!target) return true;
     if (this.erasing.size > 0) this.filled.set(target, false);

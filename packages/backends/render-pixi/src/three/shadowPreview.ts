@@ -1,30 +1,33 @@
 import {
-  DepthTexture,
   Mesh,
   NoBlending,
   OrthographicCamera,
   PlaneGeometry,
   PointLight,
-  RedFormat,
-  RenderTarget,
   ShaderMaterial,
+  Vector4,
   WebGLRenderer,
   WebGLRenderTarget,
   type SpotLight,
 } from "three";
-import { copyDepth } from "./casterCache";
+import { shadowSample } from "./shadowAtlas";
+import type { ShadowDepth } from "./shadowDepth";
 import type { SpatialDevice } from "./device";
 
 // One RGBA row fits a WebGPU copy row exactly.
 const size = 64;
 
-function previewGL(depth: DepthTexture, ratio: number, reversed: boolean, cube: boolean) {
-  return new ShaderMaterial({
+function previewGL(atlas: ShadowDepth, ratio: number, reversed: boolean, bounds: Vector4) {
+  const material = new ShaderMaterial({
     uniforms: {
-      image: { value: depth },
+      tile: {
+        get value() {
+          atlas.bindProgram(material);
+          return bounds;
+        },
+      },
       ratio: { value: ratio },
       reversed: { value: reversed },
-      cubeFace: { value: cube },
     },
     vertexShader: `varying vec2 coord;
       void main() {
@@ -32,39 +35,36 @@ function previewGL(depth: DepthTexture, ratio: number, reversed: boolean, cube: 
         gl_Position = vec4(position.xy, 0.0, 1.0);
       }`,
     fragmentShader: `precision highp float;
-      uniform highp sampler2D image;
+      uniform highp sampler2D tkShadowDepth;
       uniform float ratio;
       uniform bool reversed;
-      uniform bool cubeFace;
+      uniform vec4 tile;
       varying vec2 coord;
       void main() {
-        // Choose the texel before flipping. WebGL reads bottom up and uses the opposite cube up axis.
-        ivec2 extent = textureSize(image, 0);
-        ivec2 pixel = ivec2(coord * vec2(extent));
-        if (cubeFace) pixel.x = extent.x - 1 - pixel.x;
-        else pixel.y = extent.y - 1 - pixel.y;
-        float raw = texelFetch(image, pixel, 0).r;
+        ivec2 pixel = ivec2(tile.xy + coord * tile.zw);
+        pixel.y = int(2.0 * tile.y + tile.w) - 1 - pixel.y;
+        float raw = texelFetch(tkShadowDepth, pixel, 0).r;
         float z = reversed ? raw : 1.0 - raw;
         gl_FragColor = vec4(z / (z * (1.0 - ratio) + ratio), 0.0, 0.0, 1.0);
       }`,
   });
+  return material;
 }
 
 /** Sample the selected projection after replay, before another camera can replace it. */
 export async function readShadowPreview(device: SpatialDevice, light: PointLight | SpotLight) {
-  const { camera, map } = light.shadow;
-  if (!map?.depthTexture) return;
+  const { camera } = light.shadow;
+  const { atlas, bounds } = shadowSample(light);
+  if (!atlas) return;
   const { renderer } = device;
   const gl = renderer instanceof WebGLRenderer;
   const cube = light instanceof PointLight;
-  // Copy a full layer into a non-comparison depth texture. Keep the live map's sampler intact.
-  const depthTexture = new DepthTexture(map.width, map.height, map.depthTexture.type);
-  const depth = gl
-    ? new WebGLRenderTarget(map.width, map.height, { format: RedFormat, depthTexture })
-    : new RenderTarget(map.width, map.height, { count: 0, depthTexture });
+  const tile = new Vector4();
   const output = new WebGLRenderTarget(size, size, { depthBuffer: false });
-  const create = device.createShadowPreview ?? previewGL;
-  const material = create(depthTexture, camera.near / camera.far, camera.reversedDepth, cube);
+  const ratio = camera.near / camera.far;
+  const material = device.createShadowPreview
+    ? device.createShadowPreview(atlas.texture, ratio, camera.reversedDepth, tile)
+    : previewGL(atlas, ratio, camera.reversedDepth, tile);
   material.blending = NoBlending;
   material.depthWrite = material.depthTest = false;
   const plane = new Mesh(new PlaneGeometry(2, 2), material);
@@ -74,11 +74,16 @@ export async function readShadowPreview(device: SpatialDevice, light: PointLight
   try {
     device.enter();
     try {
+      if (gl) atlas.bindSamplers();
       const count = cube ? 6 : 1;
       for (let face = 0; face < count; face++) {
-        // WebGPU's point shadow renders -X first. Publish +X, -X, +Y, -Y, +Z, -Z.
-        const layer = cube && !gl && face < 2 ? 1 - face : face;
-        copyDepth(renderer, map, layer, depth, 0);
+        const { x, y, z, w } = bounds[face]!;
+        tile.set(
+          x * atlas.side - 0.5,
+          y * atlas.side - 0.5,
+          (z - x) * atlas.side + 1,
+          (w - y) * atlas.side + 1,
+        );
         renderer.setRenderTarget(output);
         renderer.render(plane, lens);
         reads.push(
@@ -95,6 +100,7 @@ export async function readShadowPreview(device: SpatialDevice, light: PointLight
         );
       }
     } finally {
+      if (gl) atlas.unbindSamplers();
       device.leave();
     }
     const faces = (await Promise.all(reads)).map((pixels) =>
@@ -107,7 +113,6 @@ export async function readShadowPreview(device: SpatialDevice, light: PointLight
   } finally {
     plane.geometry.dispose();
     material.dispose();
-    depth.dispose();
     output.dispose();
   }
 }

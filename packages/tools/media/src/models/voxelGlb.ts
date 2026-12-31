@@ -1,4 +1,5 @@
 import {
+  ColorUtils,
   Document,
   NodeIO,
   type Node,
@@ -6,6 +7,7 @@ import {
   type GLTF,
   type TypedArray,
 } from "@gltf-transform/core";
+import { KHRMaterialsEmissiveStrength } from "@gltf-transform/extensions";
 import { composePageRgba, maxRectsPacker, sharpImageBackend } from "@takten/atlas/plugin";
 import { affine3D, type Affine3D } from "@takten/math";
 import { VoxelLimitError, type VoxelMesh } from "@takten/voxel/mesh";
@@ -25,14 +27,58 @@ async function atlas(mesh: VoxelMesh) {
   if (pages.length !== 1) throw new VoxelLimitError("texture pages", pages.length, 1);
   const { width, height, rects } = pages[0]!;
   const byId = new Map(rects.map((r) => [r.id, r]));
-  const placements = mesh.charts.map((chart) => ({ ...byId.get(chart.id)!, data: chart.data }));
-  const pixels = composePageRgba(width, height, placements, 1);
-  const png = await sharpImageBackend.encode(pixels, width, height, {
-    format: "png",
-    lossless: true,
-    quality: 100,
-    palette: false,
-  });
+  const placements = mesh.charts.map((chart) => byId.get(chart.id)!);
+  function encode(palette?: number[][]) {
+    const charts = mesh.charts.map((chart, index) => {
+      if (!palette) return { ...placements[index]!, data: chart.data };
+      const data = new Uint8Array(chart.data.length);
+      for (const [i, role] of chart.finishes!.entries()) data.set(palette[role]!, 4 * i);
+      return { ...placements[index]!, data };
+    });
+    return sharpImageBackend.encode(composePageRgba(width, height, charts, 1), width, height, {
+      format: "png",
+      lossless: true,
+      quality: 100,
+      palette: false,
+    });
+  }
+  const used = new Set<number>();
+  for (const chart of mesh.charts)
+    if (chart.finishes) for (const id of chart.finishes) used.add(id);
+  const finishes = Array.from(used, (id) => mesh.materials[id]!);
+  const packed = finishes.some((m) => m.roughness !== 1 || m.metalness !== 0);
+  const strength = Math.max(
+    0,
+    ...finishes.filter((m) => m.emissive !== "#000000").map((m) => m.emissiveIntensity),
+  );
+  const png = await encode();
+  const metallicRoughness = packed
+    ? await encode(
+        mesh.materials.map((m) => [
+          255,
+          Math.round(m.roughness * 255),
+          Math.round(m.metalness * 255),
+          255,
+        ]),
+      )
+    : undefined;
+  // One shared glTF strength scales the atlas. Attenuate each swatch in linear light.
+  const emission =
+    strength > 0
+      ? await encode(
+          mesh.materials.map((m) => {
+            const linear = ColorUtils.hexToFactor(
+              Number.parseInt(m.emissive.slice(1), 16),
+              [0, 0, 0],
+            );
+            const scaled = linear.map(
+              (value) => value * (m.emissiveIntensity / Math.max(1, strength)),
+            );
+            const rgb = ColorUtils.convertLinearToSRGB(scaled, scaled);
+            return [...rgb.map((value) => Math.round(value * 255)), 255];
+          }),
+        )
+      : undefined;
   const uvs = new Float32Array(mesh.uvs.length);
   for (const patch of mesh.patches) {
     const rect = placements[patch.chart]!;
@@ -41,7 +87,7 @@ async function atlas(mesh: VoxelMesh) {
       uvs[i * 2 + 1] = (rect.y + mesh.uvs[i * 2 + 1]! * rect.height) / height;
     }
   }
-  return { png, uvs, width, height };
+  return { png, metallicRoughness, emission, strength, uvs, width, height };
 }
 
 function rebase(values: Float32Array, inverse: Affine3D) {
@@ -142,25 +188,37 @@ function checkRest(
 }
 
 export async function encodeVoxel(mesh: VoxelMesh, rig?: VoxelBinding) {
-  const { png, uvs, width, height } = await atlas(mesh);
+  const { png, metallicRoughness, emission, strength, uvs, width, height } = await atlas(mesh);
   const doc = new Document();
   const scene = doc.createScene("Model");
   doc.getRoot().setDefaultScene(scene);
   const buffer = doc.createBuffer();
   const accessor = (type: GLTF.AccessorType, data: TypedArray) =>
     doc.createAccessor("", buffer).setType(type).setArray(data);
-  const texture = doc.createTexture().setMimeType("image/png").setImage(png);
+  const texture = (bytes: Uint8Array) =>
+    doc.createTexture().setMimeType("image/png").setImage(bytes);
   const material = doc
     .createMaterial("Surface")
-    .setMetallicFactor(0)
+    .setMetallicFactor(metallicRoughness ? 1 : 0)
     .setRoughnessFactor(1)
-    .setBaseColorTexture(texture);
-  material
-    .getBaseColorTextureInfo()!
-    .setMinFilter(9728)
-    .setMagFilter(9728)
-    .setWrapS(33071)
-    .setWrapT(33071);
+    .setBaseColorTexture(texture(png));
+  if (metallicRoughness) material.setMetallicRoughnessTexture(texture(metallicRoughness));
+  if (emission) {
+    material.setEmissiveTexture(texture(emission)).setEmissiveFactor([1, 1, 1]);
+    if (strength > 1) {
+      const extension = doc.createExtension(KHRMaterialsEmissiveStrength);
+      material.setExtension(
+        KHRMaterialsEmissiveStrength.EXTENSION_NAME,
+        extension.createEmissiveStrength().setEmissiveStrength(strength),
+      );
+    }
+  }
+  for (const info of [
+    material.getBaseColorTextureInfo(),
+    material.getMetallicRoughnessTextureInfo(),
+    material.getEmissiveTextureInfo(),
+  ])
+    info?.setMinFilter(9728).setMagFilter(9728).setWrapS(33071).setWrapT(33071);
   const nodes = new Map<string, Node>();
   for (const joint of rig?.joints ?? []) {
     const node = doc
@@ -217,6 +275,11 @@ export async function encodeVoxel(mesh: VoxelMesh, rig?: VoxelBinding) {
       .setAttribute("POSITION", accessor("VEC3", positions))
       .setAttribute("NORMAL", accessor("VEC3", normals))
       .setAttribute("TEXCOORD_0", accessor("VEC2", uvs.subarray(start * 2, end * 2)));
+    if (mesh.colors)
+      primitive.setAttribute(
+        "COLOR_0",
+        accessor("VEC4", mesh.colors.subarray(start * 4, end * 4)).setNormalized(true),
+      );
     if (skinned) {
       const skin = doc.createSkin().setSkeleton(nodes.get(rig.joints[0]!.id)!);
       for (const { id } of rig.joints) skin.addJoint(nodes.get(id)!);
@@ -230,16 +293,19 @@ export async function encodeVoxel(mesh: VoxelMesh, rig?: VoxelBinding) {
     node.setMesh(doc.createMesh().addPrimitive(primitive));
     first = last;
   }
-  const bytes = await new NodeIO().writeBinary(doc);
+  const bytes = await new NodeIO()
+    .registerExtensions([KHRMaterialsEmissiveStrength])
+    .writeBinary(doc);
   const cost = await measureVoxelGlb(bytes, doc.getRoot());
   if (
     cost.triangles !== mesh.triangles ||
     cost.vertices !== mesh.vertices ||
     cost.textureWidth !== width ||
     cost.textureHeight !== height ||
-    cost.pngBytes !== png.byteLength ||
+    cost.pngBytes !==
+      png.byteLength + (metallicRoughness?.byteLength ?? 0) + (emission?.byteLength ?? 0) ||
     cost.inverseBindBytes !== (skinned ? rig.joints.length * 64 : 0) ||
-    cost.vertexBytes !== mesh.vertices * (skinned ? 40 : 32)
+    cost.vertexBytes !== mesh.vertices * ((skinned ? 40 : 32) + (mesh.colors ? 4 : 0))
   ) {
     throw new Error("Voxel GLB geometry, binding or texture readback mismatch");
   }

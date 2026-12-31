@@ -1,4 +1,7 @@
 import type { AnyToolPlugin } from "@takten/tools-host";
+export type { PreparationSets } from "./sceneCompiler";
+export { boxMip } from "./nativeMipmaps";
+export { openModelGeometry } from "./modelGeometry";
 export { isProjectInput, listProjectFiles } from "./projectFiles";
 export {
   isSpriteManifest,
@@ -418,7 +421,11 @@ export {
   type ProjectSnapshot,
 } from "./snapshot";
 export { installedInputHashes } from "./snapshotDependencies";
-export { capturedCameras, type DisplayedFrame } from "./runtime/capturedCameras";
+export {
+  capturedCameras,
+  collectDisplayedFrame,
+  type DisplayedFrame,
+} from "./runtime/capturedCameras";
 export type {
   KeyPlayEvent,
   LogLine,

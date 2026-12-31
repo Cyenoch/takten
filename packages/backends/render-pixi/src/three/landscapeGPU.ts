@@ -29,7 +29,7 @@ export function installLandscapeGPU(
   material: NodeMaterial & { map?: Texture | null },
   inputs: LandscapeInputs,
 ) {
-  const { foliage, detail } = inputs;
+  const { foliage, detail, caster } = inputs;
   if (foliage) {
     const { motion, mask, eye, origin, field, heights, wind } = foliage;
     const base = material.map;
@@ -62,16 +62,22 @@ export function installLandscapeGPU(
       return local.add(modelWorldMatrixInverse.mul(vec4(delta, 0)).xyz);
     })();
   }
-  if (detail) {
-    const data = uniform(detail);
-    const keep = visible({
+  const coverage = (sample: NonNullable<LandscapeInputs["detail"]>) => {
+    const data = uniform(sample);
+    return visible({
       pixel: screenCoordinate.xy.add(data.yz),
       coverage: data.x,
     }) as Node<"bool">;
-    const mask = material.maskNode as Node<"bool"> | null;
+  };
+  const keep = detail && coverage(detail);
+  const inShadow = caster ? coverage(caster) : keep;
+  if (inShadow) {
     const shadow = material.maskShadowNode as Node<"bool"> | null;
+    material.maskShadowNode = shadow ? shadow.and(inShadow) : inShadow;
+  }
+  if (keep) {
+    const mask = material.maskNode as Node<"bool"> | null;
     material.maskNode = mask ? mask.and(keep) : keep;
-    material.maskShadowNode = shadow ? shadow.and(keep) : keep;
     if (material.fragmentNode) {
       const fragment = material.fragmentNode;
       material.fragmentNode = Fn(() => {

@@ -1,16 +1,39 @@
-import { replaceTerrainSource, Terrain3D, terrainSource } from "@takten/graphics3d";
+import type { EntityId } from "@takten/ecs";
+import {
+  replaceTerrainSource,
+  Terrain3D,
+  terrainSource,
+  type TerrainField,
+} from "@takten/graphics3d";
 import { createTerrainStroke, type TerrainStroke } from "@takten/graphics3d/authoring";
-import type { Heightfield3D, Vec2 } from "@takten/math";
+import type { Vec2 } from "@takten/math";
 import type { View3D } from "@takten/render";
-import type { Group, Mesh } from "three";
+import { InstancedMesh, Mesh, type Group, type Object3D } from "three";
 
 import { terrain } from "../messages/terrain";
 import { Store } from "../store";
 import { UserError } from "../userError";
 import type { EditView } from "./editView";
 import { terrainCursor } from "./terrainCursor";
+import { TerrainDensityPreview } from "./terrainDensity";
 import { terrainFiles } from "./terrainFiles";
 import { terrainHit } from "./terrainPick";
+
+// A visible batch retains the individual mesh as a hidden placement.
+function displayedMesh(root: Object3D | undefined) {
+  if (!(root instanceof Mesh) || Array.isArray(root.material) || !root.material.visible) return;
+  if (root.visible && root.layers.isEnabled(0)) return root;
+  return root.parent?.children.some(
+    (item) =>
+      item instanceof InstancedMesh &&
+      item.visible &&
+      item.layers.isEnabled(0) &&
+      item.userData.world === root.userData.world &&
+      item.userData.entities?.includes(root.userData.entity),
+  )
+    ? root
+    : undefined;
+}
 
 function selectedTile(view: EditView, mesh: Mesh | undefined, camera: View3D) {
   const { editor, app } = view;
@@ -56,13 +79,17 @@ function selectedTile(view: EditView, mesh: Mesh | undefined, camera: View3D) {
 }
 
 type Tile = NonNullable<ReturnType<typeof selectedTile>>;
-type Options = Required<Pick<TerrainStroke, "mode" | "shape" | "radius" | "strength" | "color">>;
+type Options = Required<
+  Pick<TerrainStroke, "shape" | "radius" | "strength" | "color" | "density">
+> & {
+  mode: TerrainStroke["mode"] | "erase";
+};
 interface Stroke {
   readonly tile: Tile;
-  readonly field: Heightfield3D;
+  readonly field: TerrainField;
   readonly path: ReturnType<typeof createTerrainStroke>;
   hit: { x: number; z: number } | undefined;
-  preview: Heightfield3D;
+  preview: TerrainField;
 }
 
 /** A provisional stroke belongs only to the edit App. The session sees one path on release. */
@@ -73,11 +100,13 @@ export class TerrainBrush {
     radius: 2,
     strength: 0.5,
     color: 0xb58c55,
+    density: 1,
   });
   private tile?: Tile;
   private source?: string;
   private over?: Vec2;
   private cursor?: ReturnType<typeof terrainCursor>;
+  private plants?: TerrainDensityPreview;
   private active?:
     { kind: "drawing"; pointer: number; stroke: Stroke } | { kind: "saving"; stroke: Stroke };
 
@@ -87,7 +116,9 @@ export class TerrainBrush {
       HTMLElement,
       "setPointerCapture" | "hasPointerCapture" | "releasePointerCapture"
     >,
-  ) {}
+  ) {
+    this.options.subscribe(() => view.spatial?.redraw());
+  }
 
   get pointer() {
     return this.active?.kind === "drawing" ? this.active.pointer : undefined;
@@ -97,8 +128,8 @@ export class TerrainBrush {
     return this.view.editor.viewport.state.tool === "terrain";
   }
 
-  show(mesh: Mesh | undefined, camera: View3D) {
-    if (mesh && (Array.isArray(mesh.material) || !mesh.material.visible)) mesh = undefined;
+  show(root: Object3D | undefined, camera: View3D) {
+    const mesh = displayedMesh(root);
     this.tile = selectedTile(this.view, mesh, camera);
     if (!this.tile) {
       this.clear();
@@ -107,6 +138,7 @@ export class TerrainBrush {
     // A culled tile can reappear while the same stroke is still captured.
     if (!mesh) this.breakLine();
     if (this.source !== this.tile.source) {
+      this.clearPlants();
       this.source = this.tile.source;
       const { field } = this.tile;
       const spacing = Math.max(field.width / field.columns, field.depth / field.rows);
@@ -115,21 +147,34 @@ export class TerrainBrush {
     return true;
   }
 
-  draw(group: Group) {
+  draw(group: Group, roots: ReadonlyMap<EntityId, Object3D>) {
     this.cursor?.mesh.removeFromParent();
-    if (!this.enabled) {
+    if (!this.enabled || !this.tile) {
+      this.clearPlants();
       this.cursor?.dispose();
       this.cursor = undefined;
       return;
     }
-    if (!this.tile?.mesh || !this.over) return;
-    const { mesh, camera } = this.tile;
+    const { mesh, camera, source, field } = this.tile;
     const point =
       this.active?.kind === "drawing"
         ? this.active.stroke.hit
-        : terrainHit(mesh, camera, this.over, this.tile);
-    if (!point) return;
+        : mesh && this.over && terrainHit(mesh, camera, this.over, this.tile);
     const options = this.active?.stroke.path.input ?? this.options.state;
+    if ((options.mode === "density" || options.mode === "erase") && field.density) {
+      const plants = (this.plants ??= new TerrainDensityPreview());
+      const { world } = this.view.app;
+      plants.begin(field, point);
+      for (const [entity, root] of roots) {
+        if (!world.has(entity, Terrain3D)) continue;
+        const tile = world.get(entity, Terrain3D);
+        if (tile.source !== source || !tile.visible) continue;
+        const surface = displayedMesh(root);
+        if (surface) plants.show(group, surface, tile);
+      }
+      plants.end();
+    } else this.clearPlants();
+    if (!mesh || !point) return;
     const color = options.mode === "paint" ? options.color : undefined;
     if (!this.cursor || this.cursor.shape !== options.shape || this.cursor.color !== color) {
       this.cursor?.dispose();
@@ -145,6 +190,11 @@ export class TerrainBrush {
     this.breakLine();
   }
 
+  private clearPlants() {
+    this.plants?.dispose();
+    this.plants = undefined;
+  }
+
   private breakLine() {
     if (this.active?.kind === "drawing" && this.active.stroke.hit) {
       this.active.stroke.hit = undefined;
@@ -154,6 +204,7 @@ export class TerrainBrush {
 
   clear() {
     this.cancel();
+    this.clearPlants();
     this.cursor?.dispose();
     this.cursor = undefined;
     this.tile = undefined;
@@ -172,14 +223,16 @@ export class TerrainBrush {
     const point = terrainHit(tile.mesh, tile.camera, pixel, tile);
     if (!point) return false;
     const field = terrainSource(this.view.app, tile.source);
-    const { mode, shape, radius, strength, color } = this.options.state;
+    const { mode, shape, radius, strength, color, density } = this.options.state;
     const path = createTerrainStroke(field, {
-      mode,
+      mode: mode === "erase" ? "density" : mode,
       shape,
       radius,
       strength,
       bounds: tile.bounds,
       ...(mode === "paint" && { color }),
+      ...(mode === "density" && { density }),
+      ...(mode === "erase" && { density: 0 }),
     });
     path.add(point);
     this.element.setPointerCapture(pointer);

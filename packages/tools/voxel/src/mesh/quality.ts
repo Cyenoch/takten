@@ -1,4 +1,5 @@
 import { axes, voxelBounds, voxelPoint, volume, subtract } from "../geometry";
+import { voxelMaterial } from "../palette";
 import { voxelComponents, voxelFaces } from "../topology";
 import type { VoxelGrid, VoxelPoint, VoxelBox } from "../schema";
 
@@ -18,7 +19,9 @@ export function compareVoxel(source: VoxelGrid, delivery: VoxelGrid, sample?: Fa
   ];
   const colors = (grid: VoxelGrid) => [
     "",
-    ...grid.swatches.map((id) => grid.doc.palette[id]!.toLowerCase()),
+    ...grid.swatches.map((id) =>
+      JSON.stringify(voxelMaterial(grid.doc.palette[id]!)).toLowerCase(),
+    ),
   ];
   const original = colors(source),
     selected = colors(delivery);

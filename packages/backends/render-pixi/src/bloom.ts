@@ -69,7 +69,7 @@ export class BloomPass {
 
   constructor(
     private readonly targets: TargetPool,
-    private readonly halfFloat: boolean,
+    private readonly halfFloat: () => boolean,
   ) {}
 
   /** Computes the mip-chain dimensions & format for `tier`, reusing objects in `out`. */
@@ -149,7 +149,7 @@ export class BloomPass {
   }
 
   private formatFor(tier: QualityTier): TEXTURE_FORMATS & ("rgba8unorm" | "rgba16float") {
-    return qualityRenderProfile(tier, this.halfFloat).bloomFormat;
+    return qualityRenderProfile(tier, this.halfFloat()).bloomFormat;
   }
 
   destroy(): void {

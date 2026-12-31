@@ -3,11 +3,14 @@ import {
   bindWeatherSurface3D,
   buildingPlane3D,
   buildingSpaces3D,
+  Cutaway3D,
   Decal3D,
+  Ink3D,
   Light3D,
   Primitive3D,
   ShoreRipples3D,
   Surface3D,
+  WeatherSurface3D,
   waterPlane3D,
   weatherGround3D,
   windField3D,
@@ -105,6 +108,18 @@ export async function spatialShores() {
         close([dry.water, dry.land], [replay.water, replay.land]),
       { dry, ring, replay },
     );
+    world.add(camera, WeatherSurface3D, { snow: 1, snowColor: 0x90d8ff });
+    world.add(camera, Ink3D);
+    const authored = await sample("weather", 0, 0);
+    check(
+      "authored snow uses the physical roof and water height under projected marks and ink",
+      close([authored.sheltered, authored.water], [dry.sheltered, dry.water]) &&
+        authored.land[2]! > dry.land[2]! + 100 &&
+        authored.paint[0]! > 2 * authored.paint[1]!,
+      { dry, authored },
+    );
+    world.remove(camera, Ink3D);
+    world.remove(camera, WeatherSurface3D);
     cover.release();
     writer.release();
 
@@ -128,6 +143,32 @@ export async function spatialShores() {
         sample,
       );
     }
+    world.add(post, Cutaway3D, { mode: "stencil", fallback: "require", feather: 0 });
+    render.spatial.setCutaway(
+      { world: "game", entity: camera, seat: 0 },
+      {
+        groups: 1,
+        at: { x: 0, y: 0.2, z: 0 },
+        radiusPixels: 7,
+        fadeSeconds: 0,
+      },
+    );
+    s.frame();
+    const aperture = await s.pixels("display");
+    shots["shore-depth-stencil"] = aperture.png;
+    const through = aperture.at(32, 32),
+      solid = aperture.at(44, 32);
+    check(
+      "a scene-depth reader sees the exposed bed through the stencil and the post on either side",
+      close(
+        [through, solid],
+        [
+          [255, 0, 255],
+          [255, 255, 255],
+        ],
+      ),
+      { through, solid },
+    );
     reader.release();
   } finally {
     s.dispose();

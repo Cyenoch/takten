@@ -190,6 +190,22 @@ test("generic writes and indirect edits observe locked recipes, support and appe
   expect(readVoxel(s.data.get(file)).palette.shell).toBe("#FFFFFF");
 });
 
+test("corner occlusion invalidates diagonal preview regions and refreshes after strength edits", () => {
+  const base = prop([box([16, 16, 16], [15, 15, 15])], [32, 32, 32]);
+  const lit = change(base, {
+    kind: "delivery",
+    delivery: { mode: "exact", ambientOcclusion: { enabled: true } },
+  });
+  const updated = replayVoxel(evaluateVoxel(base), lit);
+  expect(updated.dirty).toHaveLength(8);
+  const neighbor = change(lit, {
+    kind: "insert",
+    part: "head",
+    op: { ...box([17, 17, 17], [16, 16, 16]), id: "neighbor" },
+  });
+  expect(replayVoxel(updated, neighbor).dirty).toContainEqual({ min: zero, max: [16, 16, 16] });
+});
+
 test("wide grids support full-span strokes and retain the total cell budget", () => {
   const size = [192, 100, 84] as const;
   const end = [191, 0, 0] as const;
@@ -450,6 +466,58 @@ test("face selection, signed extrusion and anchored stamps retain holes and colo
   expect(voxelRuns(grid.doc.size, subset)).toHaveLength(3);
   expect(voxelBounds(grid.doc.size, subset)).toEqual({ min: [0, 1, 0], max: [3, 3, 1] });
   expect(voxelIndex(grid.doc.size, [1, 1, 0])).toBe(13);
+});
+
+test("voxel material edits survive palette exchange, replay and locked swatch checks", () => {
+  const original = prop([box([2, 1, 1])]);
+  const metal = {
+    color: "#e0ae67",
+    roughness: 0.35,
+    metalness: 1,
+    emissive: "#ab0042",
+    emissiveIntensity: 2,
+  };
+  const doc = change(
+    original,
+    { kind: "swatch", id: "shell", color: metal },
+    {
+      kind: "delivery",
+      delivery: { mode: "exact", ambientOcclusion: { enabled: true, strength: 0.5 } },
+    },
+    { kind: "lockSwatch", id: "shell", locked: true },
+  );
+  const next = readVoxel(JSON.parse(JSON.stringify(doc)));
+  expect(voxelPalette(next).palette.shell).toEqual({
+    ...metal,
+    color: "#E0AE67",
+    emissive: "#AB0042",
+  });
+  expect(next.delivery.ambientOcclusion).toEqual({ enabled: true, strength: 0.5 });
+  const grid = evaluateVoxel(doc);
+  expect(voxelCell(grid, zero)?.color).toBe("#E0AE67");
+  expect(voxelDiff(evaluateVoxel(original), grid, {}).recolored).toBe(2);
+  expect(voxelDiff(grid, evaluateVoxel(next), {}).recolored).toBe(0);
+  expect(change(next, { kind: "swatch", id: "ink", color: "#223344" }).palette.shell).toEqual(
+    next.palette.shell,
+  );
+  expect(() =>
+    change(next, { kind: "swatch", id: "shell", color: { ...metal, metalness: 0 } }),
+  ).toThrow(/locked swatch/);
+  for (const [key, bad] of Object.entries({
+    roughness: -1,
+    metalness: 1.1,
+    emissive: "#abc",
+    emissiveIntensity: -1,
+  }))
+    expect(() => readVoxel({ ...doc, palette: { shell: { ...metal, [key]: bad } } }, file)).toThrow(
+      "/palette/shell/" + key,
+    );
+  expect(() =>
+    readVoxel({
+      ...doc,
+      delivery: { mode: "exact", ambientOcclusion: { enabled: true, strength: 1.1 } },
+    }),
+  ).toThrow("/delivery/ambientOcclusion/strength");
 });
 
 test("palette ramps, checker phase, scoped colors, hidden usages and explicit replacement", () => {

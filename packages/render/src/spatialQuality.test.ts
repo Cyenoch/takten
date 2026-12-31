@@ -9,6 +9,7 @@ import {
   headlessRender,
   resolveSpatialAA,
   spatialAACapabilities,
+  spatialShading,
   spatialCameraPost,
   spatialExposure,
   spatialQualityDiagnostic,
@@ -18,6 +19,20 @@ import {
   view3D,
   Vignette,
 } from "./index";
+
+test("specular variance and block smoothing are tier bounded", () => {
+  expect(spatialShading.low).toMatchObject({
+    specularAaVariance: 0,
+    specularAaThreshold: 0,
+    deblock: false,
+  });
+  for (const tier of ["medium", "high"] as const) {
+    const profile = spatialShading[tier];
+    expect(profile.specularAaVariance).toBeGreaterThan(0);
+    expect(profile.specularAaThreshold).toBeLessThanOrEqual(0.2);
+    expect(profile.deblock).toBe(true);
+  }
+});
 
 test("edge filtering follows effective samples and explicit overrides on each tier", () => {
   expect(resolveSpatialAA("auto", "low", 1)).toBe("fxaa");

@@ -109,8 +109,11 @@ test.each([false, undefined])(
                 return new Uint8Array([1, 0, entitySlot(subject), 255]);
               },
             },
+            prepareViews() {},
             beginFrame() {},
             beginView() {},
+            profile: () => ({ linearHdr: false }),
+            resetExposure() {},
             enter() {},
             leave() {},
             bindSky() {},
@@ -223,13 +226,18 @@ test("120 pick-free refreshes reuse batch and joint storage and preserve the fir
       setClearColor() {},
       clear() {},
       render(selection: Scene) {
-        const last = selection.children[499] as Mesh<BoxGeometry, MeshBasicMaterial>;
-        const actor = selection.children[500] as SkinnedMesh<BoxGeometry, MeshBasicMaterial>;
+        const batch = selection.children[0] as InstancedMesh;
+        const actor = selection.children[1] as SkinnedMesh<BoxGeometry, MeshBasicMaterial>;
+        const rows = batch.geometry.getAttribute("tkCoverage");
+        const ids = batch.geometry.getAttribute("tkPickId");
         recorded.push([
           selection.children.length,
-          last.matrix.elements[12],
-          last.material.opacity,
-          last.material.alphaTest,
+          batch.count,
+          batch.instanceMatrix.array[499 * 16 + 12]!,
+          rows.getX(499),
+          rows.getY(499),
+          Math.round(ids.getX(499) * 255),
+          Math.round(ids.getZ(499) * 255),
           actor.skeleton.bones[0]!.matrixWorld.elements[12],
           cutSample.get(actor.material)!.circle.x,
         ]);
@@ -241,47 +249,34 @@ test("120 pick-free refreshes reuse batch and joint storage and preserve the fir
   } as unknown as SpatialDevice;
   const picker = new SpatialPicker(app, device, () => true);
   const publish = () => {
-    picker.stage(view, scene, camera, 64, 64);
+    const allocations = picker.stage(view, scene, camera, 64, 64);
     picker.commit();
+    return allocations;
   };
-  publish();
-  publish();
-  const original = globalThis.Float32Array;
+  expect(publish()).toBeGreaterThan(0);
+  expect(publish()).toBeGreaterThan(0);
   let buffers = 0;
-  let clones = 0;
-  const clone = Matrix4.prototype.clone;
-  Matrix4.prototype.clone = function () {
-    clones++;
-    return clone.call(this);
-  };
-  globalThis.Float32Array = new Proxy(original, {
-    construct(target, args, newTarget) {
-      buffers++;
-      return Reflect.construct(target, args, newTarget);
-    },
-  });
-  try {
-    for (let i = 0; i < 120; i++) {
-      mesh.instanceMatrix.array[499 * 16 + 12] = i;
-      mesh.userData.entities[499] = i % 2 ? entity2 : entity;
-      coverage.setXY(499, 0.75, 0.25);
-      bone.matrixWorld.elements[12] = i + 2 ** -28;
-      cut.circle.x = i + 0.5;
-      publish();
-    }
-  } finally {
-    globalThis.Float32Array = original;
-    Matrix4.prototype.clone = clone;
+  const before = world.stateHash();
+  for (let i = 0; i < 120; i++) {
+    mesh.instanceMatrix.array[499 * 16 + 12] = i;
+    mesh.userData.entities[499] = i % 2 ? entity2 : entity;
+    coverage.setXY(499, 0.75, 0.25);
+    bone.matrixWorld.elements[12] = i + 2 ** -28;
+    cut.circle.x = i + 0.5;
+    buffers += publish();
   }
   expect(recorded).toEqual([]);
-  expect({ buffers, clones }).toEqual({ buffers: 0, clones: 0 });
+  expect(buffers).toBe(0);
   mesh.instanceMatrix.array.fill(0);
   mesh.userData.entities.fill(entity);
   coverage.setXY(499, 0, 0);
   bone.matrixWorld.identity();
   cut.circle.x = 0;
   expect(await picker.pick(view, 32, 32)).toMatchObject({ kind: "hit", entity: entity2 });
-  expect(recorded).toEqual([[501, 119, 0.75, 0.25, 119 + 2 ** -28, 119.5]]);
+  expect(recorded).toEqual([
+    [2, 500, 119, 0.75, 0.25, 1, entitySlot(entity2), 119 + 2 ** -28, 119.5],
+  ]);
+  expect(world.stateHash()).toBe(before);
   picker.dispose();
   for (const part of [mesh, skin]) {
     part.geometry.dispose();
@@ -336,11 +331,11 @@ test("held and queued picks survive batch growth, discarded draws and later fram
       setClearColor() {},
       clear() {},
       render(selection: Scene) {
-        const sample = selection.children[0] as Mesh<BoxGeometry, MeshBasicMaterial>;
+        const sample = selection.children[0] as InstancedMesh;
         displayed.push([
-          selection.children.length,
-          sample.matrix.elements[12],
-          sample.material.opacity,
+          sample.count,
+          sample.instanceMatrix.array[12]!,
+          sample.geometry.getAttribute("tkCoverage").getX(0),
         ]);
       },
       readRenderTargetPixelsAsync() {

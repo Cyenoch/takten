@@ -1,11 +1,25 @@
 import type { ComponentSnapshot } from "@takten/ecs";
 import { CutawayFoci, type Cutaway3D } from "@takten/graphics3d";
 import { resolveVisualPoint3D, type CutawayFocus, type View3D, type ViewRef } from "@takten/render";
-import { Box3, Matrix4, Vector3, Vector4, type Camera, type Material, type Object3D } from "three";
-import { minSpatialNdc, spatialDepthGLSL } from "./depth";
+import {
+  AlwaysStencilFunc,
+  Box3,
+  Matrix4,
+  Vector3,
+  Vector4,
+  NoBlending,
+  NotEqualStencilFunc,
+  ReplaceStencilOp,
+  type Camera,
+  type Material,
+  type Object3D,
+} from "three";
+import { minSpatialNdc, spatialDepthGLSL, stencilBits } from "./depth";
 
 export type Mark = ComponentSnapshot<typeof Cutaway3D.schema>;
 export interface CoverageSample {
+  /** A straddling mesh can also have fragments behind the focus inside the aperture. */
+  readonly stencil?: "front" | "straddling";
   readonly projection: Matrix4;
   readonly circle: Vector4;
   readonly raster: Vector4;
@@ -94,15 +108,8 @@ export class Cutaways extends CutawayFoci {
       const selected = match(mark.group);
       if (!selected?.circle) return;
       const { circle, amount } = selected;
-      if (mark.mode === "stencil" && mark.fallback !== "dither")
-        throw new Error(
-          "[render-pixi] view " +
-            id +
-            " group " +
-            mark.group +
-            " requires a stencil attachment or explicit dither fallback",
-        );
       if (!amount) return;
+      let front = false;
       const bounds = new Box3().setFromObject(root);
       if (!bounds.isEmpty()) {
         // Reject only when every corner is in front of the near plane.
@@ -114,6 +121,10 @@ export class Cutaways extends CutawayFoci {
         const dx = (closest.x - circle.x) * raster.x,
           dy = (closest.y - circle.y) * raster.y;
         const behind = reversedDepth ? projected.max.z <= circle.z : projected.min.z >= circle.z;
+        front =
+          projected.min.z >= minNdc &&
+          projected.max.z <= 1 &&
+          (reversedDepth ? projected.min.z > circle.z : projected.max.z < circle.z);
         if (
           projected.min.z >= minNdc &&
           projected.max.z <= 1 &&
@@ -122,13 +133,14 @@ export class Cutaways extends CutawayFoci {
           return;
       }
       return {
+        stencil: mark.mode === "stencil" ? (front ? "front" : "straddling") : undefined,
         projection: matrix,
         circle,
         raster,
         edge: new Vector4(
           mark.feather,
           (1 - mark.minCoverage) * amount,
-          Number(mark.mode === "clip"),
+          Number(mark.mode !== "dither"),
           Number(mark.shadow === "match"),
         ),
       };
@@ -139,20 +151,63 @@ export class Cutaways extends CutawayFoci {
 
 export const cutSample = new WeakMap<Material, CoverageSample>();
 
+export const apertureWriter = {
+  colorWrite: false,
+  depthTest: false,
+  depthWrite: false,
+  blending: NoBlending,
+  stencilWrite: true,
+  stencilWriteMask: stencilBits.cutaway,
+  stencilFunc: AlwaysStencilFunc,
+  stencilZPass: ReplaceStencilOp,
+} as const;
+
+/** Each reference lasts until another aperture writes over it. Clear the low
+ * nibble on wrap so any number of independently overlapping foci can be drawn. */
+export class Apertures {
+  private previous?: CoverageSample;
+  private reference = 0;
+
+  reset() {
+    this.previous = undefined;
+    this.reference = 0;
+  }
+
+  apply(receiver: Material, cut: CoverageSample, write: (ref: number) => void) {
+    if (this.previous !== cut) {
+      if (this.reference === stencilBits.cutaway) {
+        this.reference = 0;
+        write(0);
+      }
+      write(++this.reference);
+      this.previous = cut;
+    }
+    receiver.stencilRef = this.reference;
+  }
+}
+
+export function stencilReceiver(material: Material) {
+  material.stencilWrite = true;
+  material.stencilFunc = NotEqualStencilFunc;
+  material.stencilFuncMask = stencilBits.cutaway;
+  material.stencilWriteMask = 0;
+}
+
 /** Project in the original camera even during the shadow or off-axis one-pixel pass. */
-export function installCut(material: Material, sample: CoverageSample) {
+export function installCut(material: Material, sample: CoverageSample, receiver = false) {
   cutSample.set(material, sample);
   const compile = material.onBeforeCompile;
   const program = material.customProgramCacheKey();
-  material.customProgramCacheKey = () => program + "/cut";
+  const front = receiver && sample.stencil === "front";
+  material.customProgramCacheKey = () => program + "/cut/" + front;
   material.onBeforeCompile = function (shader, renderer) {
     compile.call(this, shader, renderer);
-    const cut = cutSample.get(this)!;
+    if (front && !shader.defines?.TK_SURFACE_PASS && !shader.defines?.TK_DIFFUSE_PASS) return;
     Object.assign(shader.uniforms, {
-      tkProjection: { value: cut.projection },
-      tkCircle: { value: cut.circle },
-      tkRaster: { value: cut.raster },
-      tkEdge: { value: cut.edge },
+      tkProjection: { value: sample.projection },
+      tkCircle: { value: sample.circle },
+      tkRaster: { value: sample.raster },
+      tkEdge: { value: sample.edge },
     });
     shader.vertexShader =
       "uniform mat4 tkProjection; varying vec4 tkClip;\n" +
@@ -160,6 +215,9 @@ export function installCut(material: Material, sample: CoverageSample) {
         /\}\s*$/u,
         `
     vec4 tkVertex=vec4(transformed,1.0);
+    #ifdef USE_BATCHING
+      tkVertex=batchingMatrix*tkVertex;
+    #endif
     #ifdef USE_INSTANCING
       tkVertex=instanceMatrix*tkVertex;
     #endif

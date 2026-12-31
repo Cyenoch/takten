@@ -53,7 +53,10 @@ function street(zEye = 0) {
       new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
     );
     sky.beginView("low");
-    select(1, view, camera, frustum, sky, new Map(), () => false);
+    select(1, view, camera, frustum, sky, () => undefined, {
+      unsealedInteriors: 0,
+      portalOverflows: 0,
+    });
     sky.pack(camera);
     const data = sky.table;
     expect(data[0]!).toBeLessThanOrEqual(2);

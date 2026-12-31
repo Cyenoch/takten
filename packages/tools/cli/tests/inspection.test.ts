@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { loadAuthoring } from "@takten/build";
 import { openEditor } from "@takten/editor";
 import { openWebView } from "@takten/tools-host";
-import { serializeDocument } from "@takten/scene";
+import { buildResolvedScene, buildScene, parseDocument, serializeDocument } from "@takten/scene";
 import { openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import { cliIn, connectAgent, openTestTools } from "./testbed";
 
@@ -107,6 +107,22 @@ export const configure = Effect.fn("LampInspect.configure")(function* () {
   );
 }
 
+function editorSession(live: { url: string; token: string }) {
+  const socket = new URL(SOCKET_PATH, live.url);
+  socket.protocol = "ws:";
+  return new SessionClient(
+    openWebSocket(
+      socket,
+      live.token,
+      (url, protocols) =>
+        new WebSocket(url, {
+          headers: { Origin: new URL(live.url).origin },
+          protocols: [...protocols],
+        } as never),
+    ),
+  );
+}
+
 test("Editor, CLI and MCP follow the same eight prefab occurrences through preview, commit and undo", async () => {
   const temp = await mkdtemp(join(tmpdir(), "takten-inspect-"));
   try {
@@ -114,19 +130,7 @@ test("Editor, CLI and MCP follow the same eight prefab occurrences through previ
     await createLampProject(root);
     const tools = await openTestTools(root);
     const live = await tools.serveLive({ port: 0, authoring: await loadAuthoring(tools.project) });
-    const socket = new URL(SOCKET_PATH, live.url);
-    socket.protocol = "ws:";
-    const editor = new SessionClient(
-      openWebSocket(
-        socket,
-        live.token,
-        (url, protocols) =>
-          new WebSocket(url, {
-            headers: { Origin: new URL(live.url).origin },
-            protocols: [...protocols],
-          } as never),
-      ),
-    );
+    const editor = editorSession(live);
     const { client, json, call } = await connectAgent(root);
     try {
       await editor.ready();
@@ -254,6 +258,161 @@ test("Editor, CLI and MCP follow the same eight prefab occurrences through previ
       verify();
       await live.documents.undo(session.history.at(-1)!.source);
       expect(bytes()).toEqual(original);
+    } finally {
+      await client.close();
+      editor.dispose();
+      await live.stop();
+      await tools.dispose();
+    }
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 60000);
+
+test("nested room edits preserve opening, chunk and zone references across the editor, CLI and MCP", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "takten-openings-"));
+  try {
+    const { engine, newProject } = cliIn(() => temp);
+    const root = await newProject("openings");
+    const file = "scenes/main.scene";
+    const prefab = "prefabs/room.prefab";
+    const write = (path: string, data: unknown) =>
+      Bun.write(join(root, path), JSON.stringify(data));
+    await Bun.write(
+      join(root, "src/authoring.ts"),
+      [
+        'import { ComponentRegistry } from "@takten/scene";',
+        'import { authoring as transform } from "@takten/transform/authoring";',
+        'import { authoring as camera } from "@takten/camera/authoring";',
+        'import { authoring as graphics } from "@takten/graphics3d/authoring";',
+        'export const registry = new ComponentRegistry({ names:{ layer:["world"] } }).use(transform, camera, graphics);',
+      ].join("\n"),
+    );
+    const child = { domain: "presentation", parent: "cell" };
+    await write(prefab, {
+      root: "cell",
+      entities: {
+        cell: { domain: "presentation", Transform3D: {}, Interior3D: { front: "wall" } },
+        wall: { ...child, Transform3D: { z: 0.5 }, Primitive3D: {} },
+        next: { ...child, Transform3D: { z: 1 }, Interior3D: {} },
+        door: { ...child, Opening3D: { from: "cell", to: "next", face: "front", width: 0.5 } },
+        desk: {
+          ...child,
+          Transform3D: { scaleX: 2 },
+          Primitive3D: {},
+          Surface3D: {},
+          VisibilityRange3D: { zone: "cell", chunk: "cell" },
+        },
+      },
+    });
+    await write("prefabs/wing.prefab", {
+      root: "wing",
+      entities: {
+        wing: { domain: "presentation", Transform3D: { scaleX: 2, scaleZ: 3, qz: 0.6, qw: 0.8 } },
+        hall: { parent: "wing", prefab: "prefabs/room" },
+      },
+    });
+    await write(file, {
+      entities: {
+        east: { prefab: "prefabs/wing" },
+        west: { prefab: "prefabs/wing", overrides: { wing: { Transform3D: { x: -6 } } } },
+      },
+    });
+    const tools = await openTestTools(root);
+    const authoring = await loadAuthoring(tools.project);
+    const live = await tools.serveLive({ port: 0, authoring });
+    const editor = editorSession(live);
+    const { client, call, json } = await connectAgent(root);
+    try {
+      await editor.ready();
+      const { session } = live.documents;
+      const { registry } = session;
+      const door = { file, entity: "east/hall/door", component: "Opening3D" };
+      const inspect = (width: number) => {
+        const resolved = session.resolve(file);
+        expect(resolved.diagnostics).toEqual([]);
+        const current = buildResolvedScene(resolved, registry);
+        expect(current).toEqual(buildScene(file, { documents: session.documents, registry }));
+        const parts = current.presentation!.entities;
+        for (const side of ["east", "west"]) {
+          const index = (part: string) =>
+            parts.findIndex(({ id }) => id === side + "/hall/" + part);
+          const room = index("cell");
+          expect(room).toBeGreaterThanOrEqual(0);
+          expect(parts[room]!.components.Interior3D?.front).toBe(index("wall"));
+          expect(parts[index("door")]!.components.Opening3D).toMatchObject({
+            from: room,
+            to: index("next"),
+            width: side === "east" ? width : 0.5,
+          });
+          expect(parts[index("desk")]!.components.VisibilityRange3D).toMatchObject({
+            chunk: room,
+            zone: room,
+          });
+        }
+        return current;
+      };
+      const original = inspect(0.5);
+      const commands = [{ name: "component.set", input: { ...door, fields: { width: 0.25 } } }];
+      const operations = join(root, "ops.json");
+      await write("ops.json", { commands });
+      const apply = () => engine("apply", operations, root, "--source", "session", "--json");
+      const preview = await json("edit", { commands, dryRun: true });
+      expect(preview.revision).toBe((await editor.request({ type: "list" })).revision);
+      expect((await apply()).code).toBe(0);
+      const narrowed = inspect(0.25);
+      expect(narrowed.presentation!.revision).not.toBe(original.presentation!.revision);
+      expect(narrowed.entities).toEqual(original.entities);
+      await editor.request({ type: "save" });
+      const reopened = parseDocument(await Bun.file(join(root, file)).text(), file, registry);
+      const documents = new Map(session.documents).set(file, reopened);
+      expect(buildScene(file, { documents, registry })).toEqual(narrowed);
+      const revert = await call("edit", {
+        commands: [{ name: "override.revert", input: { ...door, field: "width" } }],
+      });
+      expect(revert.failed).toBe(false);
+      expect(inspect(0.5)).toEqual(original);
+      const { revision } = await editor.request({ type: "list" });
+      await editor.request({
+        type: "edit",
+        label: "Move desk",
+        expectedRevision: revision,
+        commands: [
+          {
+            name: "component.set",
+            input: { file, entity: "east/hall/desk", component: "Transform3D", fields: { x: -2 } },
+          },
+          {
+            name: "component.set",
+            input: {
+              file,
+              entity: "east/hall/desk",
+              component: "Surface3D",
+              fields: { color: "#ffeedd" },
+            },
+          },
+        ],
+      });
+      expect(inspect(0.5).presentation!.revision).not.toBe(original.presentation!.revision);
+      await editor.request({ type: "undo" });
+      expect(inspect(0.5)).toEqual(original);
+      const history = session.history.slice();
+      const remove = {
+        name: "component.remove",
+        input: { file, entity: "east/hall/next", component: "Interior3D" },
+      };
+      await write("ops.json", { commands: [remove] });
+      const cli = await apply();
+      const agent = await call("edit", { commands: [remove] });
+      expect(cli.code).toBe(1);
+      expect(agent.failed).toBe(true);
+      for (const message of [cli.stdout, agent.text]) {
+        expect(message).toContain(prefab);
+        expect(message).toContain("east/hall/door");
+        expect(message).toContain("east/hall/next");
+      }
+      expect(session.history).toEqual(history);
+      expect(inspect(0.5)).toEqual(original);
     } finally {
       await client.close();
       editor.dispose();

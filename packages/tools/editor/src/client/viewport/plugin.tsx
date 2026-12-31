@@ -2,7 +2,7 @@ import type { ModelDescriptor3D } from "@takten/assets";
 import type { ModelSample3D } from "@takten/graphics3d";
 import { logger } from "@takten/log";
 import type { Vec2, Vec3 } from "@takten/math";
-import type { DebugDraw } from "@takten/render";
+import { renderDebugModes, type RenderDebugMode, type DebugDraw } from "@takten/render";
 import { UiApi } from "@takten/ui";
 import { definePlugin } from "@takten/tools-host/plugins";
 import * as stylex from "@stylexjs/stylex";
@@ -63,10 +63,11 @@ import { frameHandles } from "./frameHandles";
 import { DragHudPill, ViewportStatusHud } from "./hud";
 import { modelChoices } from "./modelChoices";
 import { NavigationPreview, PlayNavigation } from "./navigationPanel";
-import type { SpatialView } from "./spatialView";
+import type { SpatialPlace, SpatialView } from "./spatialView";
 import type { TerrainBrush } from "./terrainBrush";
 import { Values } from "./values";
 import { CollisionReview } from "./collisionReview";
+import { LightReview } from "./lightReview";
 
 declare const ENGINE_GRAPHICS3D: boolean;
 
@@ -722,8 +723,36 @@ function coordinates({ x, y, z }: Vec3) {
   return [x, y, z].map((n) => n.toFixed(2)).join(", ");
 }
 
-function TerrainTint({ brush }: { brush: TerrainBrush }) {
-  const { mode, color } = useStore(brush.options, (s) => s);
+function TerrainTarget({ brush }: { brush: TerrainBrush }) {
+  const { mode, color, density } = useStore(brush.options, (s) => s);
+  if (mode === "density" || mode === "erase") {
+    const erase = mode === "erase";
+    const change = (density: number) => brush.options.set({ density, mode: "density" });
+    return (
+      <>
+        <FieldRow alone="one">
+          <NumberField
+            label={t.terrain.target}
+            unit="%"
+            unitPlacement="input"
+            min={0}
+            max={1}
+            step={0.01}
+            scale={100}
+            value={erase ? 0 : density}
+            onChange={change}
+            onDrag={() => dragValue(erase ? 0 : density, change)}
+          />
+        </FieldRow>
+        <IconButton
+          icon="eraser"
+          label={t.terrain.erase}
+          pressed={erase}
+          onClick={() => brush.options.set({ mode: erase ? "density" : "erase" })}
+        />
+      </>
+    );
+  }
   if (mode !== "paint") return null;
   const hex = "#" + color.toString(16).padStart(6, "0");
   const tint = (value: string) => brush.options.set({ color: Number.parseInt(value.slice(1), 16) });
@@ -748,13 +777,13 @@ function TerrainOptions({ brush }: { brush: TerrainBrush }) {
   return (
     <Toolbar label={words.tool} style={styles.brushOptions}>
       <div {...stylex.props(styles.brushModes)}>
-        {(["raise", "lower", "level", "smooth", "paint"] as const).map((value) => (
+        {(["raise", "lower", "level", "smooth", "paint", "density"] as const).map((value) => (
           <Button
             key={value}
             look="quiet"
             style={styles.brushMode}
             title={value === "level" ? words.levelHint : undefined}
-            pressed={mode === value}
+            pressed={mode === value || (value === "density" && mode === "erase")}
             onClick={() => brush.options.set({ mode: value })}
           >
             {words[value]}
@@ -808,6 +837,24 @@ function TerrainOptions({ brush }: { brush: TerrainBrush }) {
   );
 }
 
+const debugTitles: Record<RenderDebugMode, string> = {
+  none: "Shaded",
+  albedo: "Albedo",
+  normal: "Normals",
+  roughness: "Roughness",
+  metalness: "Metalness",
+  linearDepth: "Linear depth",
+  shadowCascades: "Shadow cascades",
+  lightClusters: "Light clusters",
+  overdraw: "Overdraw",
+  mipDensity: "Mip density",
+  aoBentNormal: "Bent normals",
+  ssil: "Indirect light",
+  ssr: "Reflections",
+  wireframe: "Wireframe",
+};
+const debugChoices = renderDebugModes.map((value) => ({ value, title: debugTitles[value] }));
+
 function SpatialTools({
   view,
   spatial,
@@ -820,10 +867,8 @@ function SpatialTools({
   right: number;
 }) {
   const editor = useEditor();
-  const { mode, camera, projection, space, anchor, editShape, shot, terrainAvailable } = useStore(
-    spatial.settings,
-    (s) => s,
-  );
+  const { mode, debugView, camera, projection, space, anchor, editShape, shot, terrainAvailable } =
+    useStore(spatial.settings, (s) => s);
   const open = useDocument();
   const id = useUi((state) => state.selection[0]);
   const selected = open.kind === "ok" && id ? open.resolved.entities.get(id) : undefined;
@@ -960,7 +1005,18 @@ function SpatialTools({
             onClick={() => spatial.setMode(mode === "camera" ? "3d" : "camera")}
           />
         )}
-        {painting && <TerrainTint brush={brush} />}
+        {!painting && (
+          <Select
+            label="Render view"
+            value={debugView}
+            items={debugChoices}
+            onChange={(debugView) => {
+              spatial.settings.set({ debugView });
+              spatial.redraw();
+            }}
+          />
+        )}
+        {painting && <TerrainTarget brush={brush} />}
       </Toolbar>
       {painting && <TerrainOptions brush={brush} />}
     </>
@@ -1067,6 +1123,7 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
   const [failure, setFailure] = useState<string | null>(null);
   const [failureDismissed, setFailureDismissed] = useState(false);
   const [bootAttempt, setBootAttempt] = useState(0);
+  const spatialPlace = useRef<SpatialPlace>(undefined);
   const edit = useRef<HTMLDivElement>(null);
   const gameHost = useRef<HTMLDivElement>(null);
   const game = useRef<HTMLDivElement>(null);
@@ -1081,6 +1138,16 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
   );
   const left = useStore(editor.workspace, viewportOverlayLeft);
   const right = useStore(editor.workspace, viewportOverlayRight);
+  const showSelectionName = useStore(
+    editor.workspace,
+    ({ regions, floats, away }) =>
+      !["entities", "components"].some(
+        (id) =>
+          away.has(id) ||
+          Object.values(floats).includes(id) ||
+          Object.values(regions).some(({ groups }) => groups.some(({ shown }) => shown === id)),
+      ),
+  );
 
   useEffect(() => {
     dropPreview.setView(run === null ? view : null);
@@ -1114,6 +1181,7 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
     log.restarts("edit");
     EditView.open({
       editor,
+      spatialPlace: spatialPlace.current,
       container,
       camera,
       log,
@@ -1135,6 +1203,8 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
       });
     return () => {
       disposed = true;
+      if (opened && editor.view.state.current === opened)
+        spatialPlace.current = opened.rememberSpatialPlace();
       editor.view.set({ current: null });
       opened?.dispose();
     };
@@ -1307,10 +1377,15 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
         ) : (
           <ToolBar camera={camera} wheel={wheel} spatial={view?.spatial} />
         ))}
+      {!run &&
+        (typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) &&
+        (!view || mode === "3d" || mode === "camera") && (
+          <LightReview view={view} left={left} right={right} aboveSelection={showSelectionName} />
+        )}
       {!run && view && (mode === "2d" || mode === "3d") && (
         <CollisionReview view={view} mode={mode} right={right} />
       )}
-      <SelectionName />
+      {showSelectionName && <SelectionName />}
       {!run && failure !== null && !failureDismissed && (
         <div data-viewport-fatal-error="" {...stylex.props(styles.fatalWrap)}>
           <div role="alert" {...stylex.props(styles.fatalCard)}>
@@ -1402,16 +1477,8 @@ function SelectionName() {
   const selection = useUi((state) => state.selection);
   const left = useStore(editor.workspace, viewportOverlayLeft);
   const right = useStore(editor.workspace, viewportOverlayRight);
-  const isShown = useStore(editor.workspace, ({ regions, floats, away }) =>
-    ["entities", "components"].some(
-      (id) =>
-        away.has(id) ||
-        Object.values(floats).includes(id) ||
-        Object.values(regions).some(({ groups }) => groups.some(({ shown }) => shown === id)),
-    ),
-  );
   const [id] = selection;
-  if (isShown || id === undefined || open.kind !== "ok") return null;
+  if (id === undefined || open.kind !== "ok") return null;
   const { resolved } = open;
   const isOne = selection.length === 1;
   const isInstance = isOne && instanceRoots(resolved).has(id);

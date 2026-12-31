@@ -80,6 +80,8 @@ import {
   Debug,
   debugPlugin,
   evaluateMobileIntervals,
+  compareMobileRepetitions,
+  type MobileRepetition,
   FRAME_HISTORY,
   FrameHistory,
   summarizeWindow,
@@ -1395,6 +1397,8 @@ describe("Physical resource attribution & async GPU timing (BUG-001)", () => {
             expect(debug.frame3D()?.resources.views.length).toBeGreaterThan(0);
             const pending = capture();
             expect(debug.frame3D()?.gpuUnavailable).toBe("pending");
+            expect(capture().gpuUnavailable).toBe("pending");
+            expect(capture().gpuUnavailable).toBe("pending");
             const skipped = capture();
             expect(skipped.gpuUnavailable).toBe("busy_skipped");
             expect(debug.frame3D()?.gpuUnavailable).toBe("busy_skipped");
@@ -1423,6 +1427,107 @@ describe("Physical resource attribution & async GPU timing (BUG-001)", () => {
 });
 
 describe("Comparable spatial workload measurements (PERF-001..PERF-010)", () => {
+  test("sustained playback retains stalls, separates explicit gaps and requires comparable warmed endpoints", () => {
+    const workload = {
+      scene: "control",
+      seed: 42,
+      units: 32,
+      steps: 60,
+      quality: "medium" as const,
+      actionDigest: "actions",
+      layoutHash: "layout",
+      stateHash: "state",
+      visibleCount: 32,
+      eventCount: 2,
+      collisionCount: 1,
+      resolution: { width: 1280, height: 720, dpr: 1 },
+    };
+    const early: MobileRepetition = { phase: "complete", workload, intervals: [16, 16, 16, 16] };
+    const late: MobileRepetition = { ...early, intervals: [18, 18, 40] };
+    const loss = { reason: "device-loss" as const, gapMs: 200, reentryMs: 27 };
+    const pause = { reason: "background" as const, gapMs: 9000, reentryMs: 43 };
+    const partial: MobileRepetition = { ...early, intervals: [12, 125, pause, loss, 17] };
+    const report = compareMobileRepetitions([
+      { ...early, phase: "warmup", intervals: [1000] },
+      early,
+      partial,
+      late,
+      { ...early, phase: "incomplete", intervals: [20] },
+    ]);
+    expect(report.active).toMatchObject({ samples: 11, max: 125, missedPeriodsShare: 2 / 11 });
+    expect(report.windows.map((w) => w.samples)).toEqual([4, 3, 3, 1]);
+    expect(report.incomplete).toEqual([3, 5]);
+    expect(report.interruptions).toEqual([
+      { ...pause, repetition: 3, afterSamples: 2 },
+      { ...loss, repetition: 3, afterSamples: 2 },
+    ]);
+    expect(report.comparison).toEqual({
+      status: "compared",
+      first: 2,
+      last: 4,
+      p95DeltaMs: 24,
+      missedShareDelta: 1 / 3,
+      temperature: "unavailable",
+    });
+    expect(compareMobileRepetitions([early, partial]).comparison.status).toBe("inconclusive");
+    expect(
+      compareMobileRepetitions([
+        early,
+        { ...partial, workload: { ...workload, quality: "low" } },
+        late,
+      ]).comparison.status,
+    ).toBe("inconclusive");
+    for (const change of [
+      { quality: "low" as const },
+      { resolution: { ...workload.resolution, dpr: 2 } },
+      { actionDigest: "different" },
+      { visibleCount: 31 },
+    ]) {
+      expect(
+        compareMobileRepetitions([early, { ...late, workload: { ...workload, ...change } }])
+          .comparison.status,
+      ).toBe("inconclusive");
+    }
+    const warmedRuns: BenchmarkRun[] = [
+      {
+        round: 1,
+        coldSamples: 0,
+        warmedSamples: 60,
+        workload,
+        step: summarizeWindow([1]),
+        frame: summarizeWindow([2]),
+        unavailable: [],
+      },
+    ];
+    const result = createBenchmarkReport({
+      recipe: "mobile",
+      environment: {
+        host: "test",
+        os: "test",
+        arch: "test",
+        runtime: "test",
+        build: "test",
+        revision: "test",
+        canvasWidth: 1280,
+        canvasHeight: 720,
+        dpr: 1,
+        viewWidth: 1280,
+        viewHeight: 720,
+      },
+      coldRuns: [],
+      warmedRuns,
+      mobileRepetitions: [
+        { ...early, temperatureC: 30 },
+        { ...late, temperatureC: 35 },
+      ],
+    });
+    expect(result.playback?.comparison).toMatchObject({
+      status: "compared",
+      temperature: "measured",
+    });
+    expect(result.playback?.windows.map((w) => w.temperatureC)).toEqual([30, 35]);
+  });
+
   test("computes nearest-rank ceil(p * samples), compares 5 warmed rounds of 32-unit seed 42 workload, and rejects degraded comparisons", async () => {
     // Verify nearest-rank ceil(p * samples) directly on 100 values [1..100].
     const seq = Array.from({ length: 100 }, (_, i) => i + 1);

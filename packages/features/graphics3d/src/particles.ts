@@ -16,6 +16,8 @@ import { sampleDrawable3D, sampleSocket3D } from "./pose";
 /** The read-only part of a particle program view used by spatial outputs. */
 export interface ParticleRows3D {
   readonly emitter?: string;
+  /** True when the program already owns its live slots in Render.effectUsage. */
+  readonly reservedInstances?: boolean;
   /** Stable across compaction. Custom rows without birth IDs can only be inspected in the current capture. */
   birthId?(row: number): number;
   readonly priority?: "impact" | "secondary" | "ambient";
@@ -57,8 +59,9 @@ interface Appearance extends BlendOptions {
 export type ParticleOutput3D =
   | (Appearance & {
       readonly kind: "mesh" | "quad" | "billboard";
-      /** Fraction of the current tier's drawable budget for individually drawn particles. */
-      readonly drawableShare?: number;
+      /** Rigid model geometry, optionally restricted to one material slot. */
+      readonly model?: number;
+      readonly slot?: string;
       readonly shape?: "box" | "sphere" | "cylinder";
       readonly size?: Scalar | Readonly<Vec3>;
       /** XYZ angles in radians. Billboards use the Z rotation about the view axis. */
@@ -76,7 +79,15 @@ export type ParticleOutput3D =
       readonly flipbookFrame?: Scalar;
       /** Cross-fade from the integer frame to its successor. */
       readonly flipbookBlend?: boolean;
+      /** RG data sheet with signed motion encoded in [0, 1], positive Y up. */
+      readonly flowMap?: number;
+      /** Motion in tile UV units per frame. Defaults to 1. */
+      readonly flowStrength?: number;
       readonly lit?: boolean;
+      /** Diffuse wrap in [0, 1] for the primary directional light. */
+      readonly wrap?: number;
+      /** Henyey-Greenstein intensity for the primary directional light (g = 0.6). */
+      readonly forwardScatter?: number;
       /** Upper bound on vertex displacement in world units, added to the culling sphere. */
       readonly displacement?: number;
     })
@@ -89,10 +100,15 @@ export type ParticleOutput3D =
     })
   | (Appearance & {
       readonly kind: "ribbon";
+      readonly maxPoints?: number;
       readonly segment?: string;
       readonly breakDistance?: number;
     } & (
-        | { /** Other edge in world space. */ readonly edge: string; readonly width?: never }
+        | {
+            /** Other edge in world space. */ readonly edge: string;
+            readonly edgeWidth?: number;
+            readonly width?: never;
+          }
         | {
             /** Camera-facing full width in world units. */ readonly width: Scalar;
             readonly edge?: never;
@@ -153,6 +169,44 @@ export type ParticleBinding3D =
       readonly points: readonly RibbonPoint3D[];
       readonly time: number;
     });
+
+/** An explicit edge can give a direction at a fixed world width or a second endpoint. */
+export function sampleParticleRibbon3D(
+  binding: Extract<ParticleBinding3D, { kind: "strip" | "ribbon" }>,
+  row: number,
+): RibbonPoint3D {
+  if (binding.kind === "strip") return binding.points[row]!;
+  const { particles, edge, segment, color, opacity } = binding;
+  const from = particles.worldPosition(row);
+  let to = from;
+  if (edge !== undefined) {
+    const target = particles.value(edge, row);
+    if (typeof target === "number")
+      throw new Error("[graphics3D] expected a vector for " + edge + " at row " + row);
+    to = target;
+    if (binding.edgeWidth !== undefined) {
+      const x = target.x - from.x,
+        y = target.y - from.y,
+        z = target.z - from.z;
+      const length = Math.sqrt(x * x + y * y + z * z);
+      const scale = length ? binding.edgeWidth / length : 0;
+      to = { x: from.x + x * scale, y: from.y + y * scale, z: from.z + z * scale };
+    }
+  }
+  function scalar(value: Scalar) {
+    const n = typeof value === "number" ? value : particles.value(value, row);
+    if (typeof n !== "number" || !Number.isFinite(n))
+      throw new Error("[graphics3D] expected a finite scalar for " + value + " at row " + row);
+    return n;
+  }
+  return {
+    from,
+    to,
+    segment: scalar(segment ?? 0),
+    color: scalar(color ?? 0xffffff),
+    opacity: scalar(opacity ?? 1),
+  };
+}
 
 export function sampleParticleMaterial3D(
   binding: Exclude<ParticleBinding3D, { kind: "light" }>,
@@ -228,6 +282,19 @@ function validateOutput(binding: Exclude<ParticleBinding3D, { kind: "light" }>) 
       );
   }
   if (binding.kind === "ribbon" || binding.kind === "strip") {
+    if (binding.kind === "ribbon") {
+      if (
+        binding.maxPoints !== undefined &&
+        (!Number.isInteger(binding.maxPoints) || binding.maxPoints < 2)
+      )
+        invalid("maxPoints", "must be at least two points");
+      if (
+        binding.edge !== undefined &&
+        binding.edgeWidth !== undefined &&
+        (!Number.isFinite(binding.edgeWidth) || binding.edgeWidth <= 0)
+      )
+        invalid("edgeWidth", "must be a finite positive distance");
+    }
     const edge = binding.kind === "ribbon" ? binding.edge : binding.to;
     const { width } = binding;
     if ((edge === undefined) === (width === undefined))
@@ -271,6 +338,29 @@ function validateOutput(binding: Exclude<ParticleBinding3D, { kind: "light" }>) 
     if (typeof flipbookFrame === "string" ? !flipbookFrame.length : !Number.isFinite(flipbookFrame))
       invalid("flipbookFrame", "must be a finite number or a named scalar attribute");
     if (typeof flipbookBlend !== "boolean") invalid("flipbookBlend", "must be boolean");
+    const { flowMap, flowStrength, wrap, forwardScatter } = binding;
+    if (flowMap !== undefined) {
+      if (!Number.isSafeInteger(flowMap) || flowMap < 1)
+        invalid("flowMap", "requires a texture handle");
+      if (!flipbookBlend) invalid("flowMap", "requires flipbookBlend");
+    }
+    if (flowStrength !== undefined) {
+      if (!flowMap) invalid("flowStrength", "requires flowMap");
+      if (!Number.isFinite(flowStrength) || flowStrength < 0)
+        invalid("flowStrength", "must be finite and nonnegative");
+    }
+    for (const [field, value] of Object.entries({ wrap, forwardScatter })) {
+      if (value === undefined) continue;
+      if (
+        !binding.lit ||
+        binding.material ||
+        binding.blend === "multiply" ||
+        binding.blend === "subtract"
+      )
+        invalid(field, "requires a standard lit instanced material");
+      if (!Number.isFinite(value) || value < 0) invalid(field, "must be finite and nonnegative");
+    }
+    if (wrap !== undefined && wrap > 1) invalid("wrap", "must be at most 1");
     if (flipbookCols > 1 || flipbookRows > 1) {
       if (!binding.texture)
         invalid(flipbookCols > 1 ? "flipbookCols" : "flipbookRows", "requires a texture");
@@ -284,7 +374,8 @@ function validateOutput(binding: Exclude<ParticleBinding3D, { kind: "light" }>) 
   }
 }
 
-function register(app: App, bindings: ParticleBinding3D[]) {
+/** Check offscreen output bindings without publishing them to any view. */
+export function validateParticleBindings3D(app: App, bindings: readonly ParticleBinding3D[]) {
   const layers = app.get(Render).layers;
   for (const binding of bindings) {
     if (layers.defs[binding.layer ?? 0]?.space !== "world")
@@ -310,12 +401,6 @@ function register(app: App, bindings: ParticleBinding3D[]) {
     if (binding.kind === "light" && (!Number.isInteger(binding.limit) || binding.limit < 1))
       throw new RangeError("[graphics3D] light.limit must be a positive integer");
     if (
-      "drawableShare" in binding &&
-      binding.drawableShare !== undefined &&
-      !(binding.drawableShare > 0 && binding.drawableShare <= 1)
-    )
-      throw new RangeError("[graphics3D] drawableShare must be in (0, 1]");
-    if (
       "displacement" in binding &&
       binding.displacement !== undefined &&
       (!Number.isFinite(binding.displacement) || binding.displacement < 0)
@@ -330,6 +415,10 @@ function register(app: App, bindings: ParticleBinding3D[]) {
     )
       throw new RangeError("[graphics3D] ribbon.breakDistance must be positive");
   }
+}
+
+function register(app: App, bindings: ParticleBinding3D[]) {
+  validateParticleBindings3D(app, bindings);
   let entries = outputs.get(app);
   if (!entries) outputs.set(app, (entries = new Map()));
   const current = trackRenderTimeline(app);

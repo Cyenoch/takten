@@ -30,9 +30,9 @@ declare const ENGINE_SMAA: boolean | undefined;
 
 export type AAMode = "fxaa" | "smaa";
 
-// The spatial renderer has already resolved geometry before Pixi copies the
-// image. Only an additional scene feature can still rasterize into this target.
-export function spatialPictureAA(options: CompositorOptions, view: View3D, tier: QualityTier) {
+// Warm the possible raster pipeline without recording user passes during
+// preparation. The graph chooses storage from the surviving writers at draw time.
+function spatialPictureAA(options: CompositorOptions, view: View3D, tier: QualityTier) {
   return (
     options.antialias &&
     !!options
@@ -143,7 +143,8 @@ export class SpatialFilter {
     const size = { width: 1, height: 1 };
     const { app, halfFloat } = this.options;
     const chains = postVariants(worldOfCamera(view, app.world), view.camera, tier, true);
-    const profile = qualityRenderProfile(tier, halfFloat, view.kind);
+    const profile =
+      this.options.spatialProfile?.(tier) ?? qualityRenderProfile(tier, halfFloat, view.kind);
     const rgba = this.pool.get("aa.rgba", size);
     const gpu = this.renderer.name === "webgpu";
     const output =
@@ -170,10 +171,9 @@ export class SpatialFilter {
     // The last post stage normally targets the canvas (often BGRA or 4x).
     // With AA it writes a single-sample RGBA texture instead.
     if (chains.some((chain) => chain.length > 0)) {
-      const display =
-        profile.dither && halfFloat
-          ? this.pool.get("aa.display", { ...size, format: "rgba16float" })
-          : rgba;
+      const display = halfFloat
+        ? this.pool.get("aa.display", { ...size, format: "rgba16float" })
+        : rgba;
       for (const chain of chains)
         drawables.push(...this.post.drawables(planPost(chain), display, tier, true));
       if (gpu) {

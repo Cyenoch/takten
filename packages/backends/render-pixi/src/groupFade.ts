@@ -309,6 +309,14 @@ export class CanvasGroupPipe implements InstructionPipe<CanvasGroupInstruction> 
     this.uniformCursor = 0;
   }
 
+  isGroupTarget(source: TextureSource): boolean {
+    for (let i = this.activeStack.length - 1; i >= 0; i--) {
+      const rt = this.activeStack[i]!.rt;
+      if (rt) return rt.source === source;
+    }
+    return false;
+  }
+
   fillActiveBackdropLayers(out: BackdropGroupLayer[]): number {
     let n = 0;
     for (let i = 0; i < this.activeStack.length; i++) {
@@ -512,7 +520,13 @@ export class CanvasGroupPipe implements InstructionPipe<CanvasGroupInstruction> 
     const texW = nextBucketPixels(Math.ceil(w * resolution)) / resolution;
     const texH = nextBucketPixels(Math.ceil(h * resolution)) / resolution;
     const pool = this.activePool();
-    const rt = pool.acquire({ width: texW, height: texH, resolution, format, antialias: false });
+    const rt = pool.acquire({
+      width: texW,
+      height: texH,
+      resolution,
+      format,
+      antialias: outerSource.antialias,
+    });
     try {
       const { owner, reason } = instruction.effect;
       if (owner) {

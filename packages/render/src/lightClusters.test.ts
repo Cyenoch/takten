@@ -98,6 +98,27 @@ test("all 256 lights can overlap, then two views can shrink and reuse their own 
   expect(inset.includes(0, 0.5, 0.5, 5)).toBe(true);
 });
 
+test("all eight frustum corners use finite, clamped cells at both clip planes", () => {
+  const grid = new LightClusters();
+  for (const ortho of [false, true]) {
+    grid.begin(256, ortho, 0.125, 4096, 1, 1);
+    let slot = 248;
+    for (const depth of [0.125, 4096]) {
+      const scale = ortho ? 1 : depth;
+      const slice = LightClusters.depthSlice(depth, ortho, 0.125, grid.depthScale, grid.depthBias);
+      expect(slice).toBe(depth === 0.125 ? 0 : 23);
+      for (const x of [-1, 1]) {
+        for (const y of [-1, 1]) {
+          grid.add(slot, x * scale, y * scale, depth, 0.001);
+          expect(grid.includes(slot, x, y, depth)).toBe(true);
+          expect(grid.includes(slot, -x, -y, depth)).toBe(false);
+          slot++;
+        }
+      }
+    }
+  }
+});
+
 test("f32 rounding at tile and depth boundaries cannot hide a light", () => {
   const grid = new LightClusters();
   grid.begin(1, true, 1, 25, 1, 1);

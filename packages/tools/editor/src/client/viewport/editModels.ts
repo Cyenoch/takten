@@ -1,6 +1,6 @@
 import { machineClipRefs, type MachineDoc } from "@takten/animation/documents";
 import { Animations } from "@takten/animation";
-import { Assets, type AssetRegistry } from "@takten/assets";
+import { Assets, type AssetRegistry, type AssetReplacement } from "@takten/assets";
 import { siblingSource } from "@takten/build/runtime";
 import type { ModelLevel } from "@takten/build/model-level";
 import type { DataRoot } from "@takten/commands";
@@ -8,25 +8,74 @@ import type { App } from "@takten/core";
 import { PlatformError } from "@takten/platform";
 import { RequestError, type ClientState } from "@takten/session/client";
 import type { Problem } from "@takten/tools-host";
-import { Effect } from "effect";
+import { Deferred, Effect, Result } from "effect";
 import type { EditorService } from "../editor";
+import { runEditorPromise } from "../runtime";
 
 import type { ModelGeneration } from "../../modelGeneration";
 
-interface Loading {
-  readonly kind: "loading";
+interface ModelSelection {
+  readonly family: readonly string[];
   readonly revision: number;
   readonly controller: AbortController;
+}
+
+interface ModelRequest {
+  readonly selection: ModelSelection;
   readonly result: Promise<ModelGeneration>;
+  /** Only the registry's current replacement roots can read private bytes. */
+  staged?: ModelGeneration;
+  /** Readers waiting for this publication have no usable previous generation. */
+  firstRead?: Deferred.Deferred<ModelGeneration, unknown>;
+  clearDeferral?: () => void;
 }
 
 interface ModelEntry {
   active?: ModelGeneration;
-  pending?: Loading | { readonly kind: "staged"; readonly generation: ModelGeneration };
+  pending?: ModelRequest;
+}
+
+function awaitPublication(pending: ModelRequest) {
+  pending.firstRead ??= Deferred.makeUnsafe<ModelGeneration, unknown>();
+  return Deferred.await(pending.firstRead);
+}
+
+function install(entry: ModelEntry, generation: ModelGeneration) {
+  const pending = entry.pending;
+  entry.active = generation;
+  delete entry.pending;
+  pending?.clearDeferral?.();
+  if (pending?.firstRead) Deferred.doneUnsafe(pending.firstRead, Effect.succeed(generation));
+}
+
+function cancel(entry: ModelEntry, error?: unknown) {
+  const pending = entry.pending;
+  if (!pending) return;
+  delete entry.pending;
+  const { controller } = pending.selection;
+  controller.abort(error);
+  pending.clearDeferral?.();
+  if (pending.firstRead)
+    Deferred.doneUnsafe(pending.firstRead, Effect.fail(controller.signal.reason));
 }
 
 function isModel(path: string) {
   return path.endsWith(".voxel") || /\.(?:glb|lod)$/i.test(path);
+}
+
+function ownsAnimations(generation: ModelGeneration) {
+  return Object.keys(generation.clips).length > 0 || Object.keys(generation.machines).length > 0;
+}
+
+function animationData(generations: Iterable<ModelGeneration | undefined>) {
+  const clips = new Map<string, ModelGeneration["clips"][string]>();
+  const machines = new Map<string, ModelGeneration["machines"][string]>();
+  for (const generation of generations) {
+    if (!generation) continue;
+    for (const [name, clip] of Object.entries(generation.clips)) clips.set(name, clip);
+    for (const [name, machine] of Object.entries(generation.machines)) machines.set(name, machine);
+  }
+  return { clips, machines };
 }
 
 function sourceOf(file: string, value: DataRoot) {
@@ -117,32 +166,43 @@ export class EditModels {
     return data;
   }
 
-  private request(model: string, entry: ModelEntry): Loading {
+  private selection(family: readonly string[]): ModelSelection {
+    return { family, revision: this.revision, controller: new AbortController() };
+  }
+
+  private request(model: string, entry: ModelEntry, selection: ModelSelection): ModelRequest {
     this.invalidated.delete(model);
-    const controller = new AbortController();
-    const result = this.fetch(model, controller.signal);
-    return (entry.pending = { kind: "loading", revision: this.revision, controller, result });
+    const result = this.fetch(model, selection.controller.signal);
+    return (entry.pending = { selection, result });
   }
 
-  private rejected(model: string, entry: ModelEntry, request: Loading, error: unknown) {
-    delete entry.pending;
+  private rejected(model: string, entry: ModelEntry, request: ModelRequest, error: unknown) {
+    cancel(entry, error);
     if (!(error instanceof RequestError)) return;
-    this.invalidated.set(model, request.revision);
+    this.invalidated.set(model, request.selection.revision);
     // The input that blocked this request may have changed before the error arrived.
-    if (request.revision !== this.revision) this.redraw();
+    if (request.selection.revision !== this.revision) this.redraw();
   }
 
-  private async load(model: string): Promise<ModelGeneration> {
-    const entry = this.entry(model);
-    if (entry.pending?.kind === "staged") return entry.pending.generation;
-    if (entry.active) return entry.active;
-    if (entry.pending) return entry.pending.result;
-    const pending = this.request(model, entry);
+  private load(model: string) {
+    return Effect.suspend(() => {
+      const entry = this.entry(model);
+      const available = entry.pending?.staged ?? entry.active;
+      if (available) return Effect.succeed(available);
+      if (entry.pending) return awaitPublication(entry.pending);
+      return Effect.tryPromise({
+        try: () => this.initial(model, entry),
+        catch: (error) => error,
+      });
+    });
+  }
+
+  private async initial(model: string, entry: ModelEntry) {
+    const pending = this.request(model, entry, this.selection([model]));
     try {
       const generation = await pending.result;
-      pending.controller.signal.throwIfAborted();
-      entry.active = generation;
-      delete entry.pending;
+      pending.selection.controller.signal.throwIfAborted();
+      install(entry, generation);
       return generation;
     } catch (error) {
       if (entry.pending === pending) this.rejected(model, entry, pending, error);
@@ -161,10 +221,9 @@ export class EditModels {
     return Effect.forEach(
       models,
       (model) =>
-        Effect.tryPromise({
-          try: () => this.load(model),
-          catch: (error) => error,
-        }).pipe(Effect.catch((error) => Effect.sync(() => this.editor.report(error)))),
+        this.load(model).pipe(
+          Effect.catch((error) => Effect.sync(() => this.editor.report(error))),
+        ),
       { concurrency: 2, discard: true },
     );
   }
@@ -172,33 +231,25 @@ export class EditModels {
   start(app: App) {
     const animations = app.tryGet(Animations);
     if (!animations) return;
-    const clips = new Map<string, ModelGeneration["clips"][string]>();
-    const machines = new Map<string, ModelGeneration["machines"][string]>();
-    for (const { active } of this.entries.values()) {
-      if (active)
-        for (const [name, machine] of Object.entries(active.machines)) machines.set(name, machine);
-      if (active) for (const [name, clip] of Object.entries(active.clips)) clips.set(name, clip);
-    }
+    const { clips, machines } = animationData(
+      Array.from(this.entries.values(), ({ active }) => active),
+    );
     animations.replaceClips(clips, machines);
   }
 
   text(path: string) {
     if (!isModel(path)) return;
-    return Effect.tryPromise({
-      try: async () => (await this.load(path)).descriptor,
-      catch: (error) => new PlatformError({ detail: `${path}: ${String(error)}` }),
-    });
+    return this.load(path).pipe(
+      Effect.map((generation) => generation.descriptor),
+      Effect.mapError((error) => new PlatformError({ detail: `${path}: ${String(error)}` })),
+    );
   }
 
   url(path: string) {
     const source = siblingSource(path);
     const entry = source && this.entries.get(source);
     if (!entry) return;
-    const next = entry.pending;
-    return (
-      (next?.kind === "staged" ? next.generation.parts[path] : undefined) ??
-      entry.active?.parts[path]
-    );
+    return entry.pending?.staged?.parts[path] ?? entry.active?.parts[path];
   }
 
   private collect(state: ClientState, file: string, changed: Set<string>) {
@@ -267,11 +318,7 @@ export class EditModels {
       if (!/\.(?:motion3d|machine|clip)\.json$/.test(file)) continue;
       const name = this.editor.assetPathOf(file);
       for (const [path, { active, pending }] of this.entries) {
-        if (
-          uses(active, file, name) ||
-          (pending?.kind === "staged" && uses(pending.generation, file, name))
-        )
-          changed.add(path);
+        if (uses(active, file, name) || uses(pending?.staged, file, name)) changed.add(path);
       }
     }
     if (assets !== previous.assets) {
@@ -280,65 +327,98 @@ export class EditModels {
     }
     for (const model of changed) {
       const entry = this.entry(model);
-      if (entry.pending?.kind === "loading") entry.pending.controller.abort();
-      delete entry.pending;
+      // An edit to one candidate supersedes the entire unpublished family.
+      if (entry.pending) for (const sibling of entry.pending.selection.family) changed.add(sibling);
+      cancel(entry);
       this.invalidated.set(model, undefined);
     }
   }
 
   sync(app: App) {
-    if (this.editor.connection.state.status.busy) return;
+    const { data, status } = this.editor.connection.state;
+    if (status.busy || !this.invalidated.size) return;
+    const assets = app.tryGet(Assets);
+    const families = new Map<string, string[]>();
     for (const [model, refusedAt] of this.invalidated) {
-      if (refusedAt !== this.revision) void this.refresh(app, model);
+      if (refusedAt === this.revision) continue;
+      // An animation library still belongs to its levels after its mesh is evicted.
+      const state = assets?.status(assets.declare("model3d", model)).state;
+      const { active } = this.entry(model);
+      if (state === "released" && active && !ownsAnimations(active)) {
+        // Forget cached bytes of an evicted display model. A later visit will
+        // resolve the current edit without waking an excluded group now.
+        this.entries.delete(model);
+        this.invalidated.delete(model);
+        continue;
+      }
+      const level = model.endsWith(".lod")
+        ? (data.get(this.editor.assetFileOf(model)) as ModelLevel | undefined)
+        : undefined;
+      const source = level?.source ?? model;
+      const family = families.get(source);
+      if (family) family.push(model);
+      else families.set(source, [model]);
     }
+    for (const family of families.values()) void this.refresh(app, family);
   }
 
-  private async refresh(app: App, model: string) {
-    const entry = this.entry(model);
-    const pending = this.request(model, entry);
+  private async refresh(app: App, paths: readonly string[]) {
+    const selection = this.selection(paths);
+    const requests = paths.map((model) => {
+      const entry = this.entry(model);
+      return { model, entry, pending: this.request(model, entry, selection) };
+    });
+    const current = () => requests.every(({ entry, pending }) => entry.pending === pending);
+    const clear = (error?: unknown) => {
+      for (const { model, entry, pending } of requests) {
+        if (entry.pending === pending) this.rejected(model, entry, pending, error);
+      }
+    };
+    const failed = (error: unknown) => {
+      const report = current();
+      clear(error);
+      if (report) this.editor.report(error);
+    };
     try {
-      const generation = await pending.result;
-      if (entry.pending !== pending) return;
-      const staged = { kind: "staged", generation } as const;
-      entry.pending = staged;
+      const generations = await Promise.all(requests.map(({ pending }) => pending.result));
+      if (!current()) return clear();
+      const registry = app.tryGet(Assets) as AssetRegistry | undefined;
       const animations = app.tryGet(Animations);
-      const clips = new Map(Object.entries(generation.clips));
-      const machines = new Map(Object.entries(generation.machines));
-      const cancelled = () => {
-        if (entry.pending === staged) delete entry.pending;
-      };
-      const failed = (error: unknown) => {
-        if (entry.pending !== staged) return;
-        cancelled();
-        this.editor.report(error);
-      };
+      const { clips, machines } = animationData(generations);
       const commit = () => {
-        if (entry.pending !== staged) return false;
+        if (!current()) return false;
         animations?.replaceClips(clips, machines);
-        entry.active = generation;
-        delete entry.pending;
+        for (const [index, { model, entry }] of requests.entries()) {
+          const generation = generations[index]!;
+          install(entry, generation);
+          if (
+            registry?.status(registry.declare("model3d", model)).state === "released" &&
+            !ownsAnimations(generation)
+          )
+            this.entries.delete(model);
+        }
         this.redraw();
         return true;
       };
-      try {
-        const registry = app.tryGet(Assets) as AssetRegistry | undefined;
-        if (
-          !registry?.reload("model3d", model, {
-            related: { clips, machines, animations },
-            ready: this.redraw,
-            commit,
-            failed,
-            cancelled,
-          })
-        )
-          commit();
-      } catch (error) {
-        failed(error);
+      if (!registry) {
+        commit();
+        return;
       }
+      const members = requests.map((request, index) => ({
+        ...request,
+        generation: generations[index]!,
+        handle: registry.declare("model3d", request.model),
+      }));
+      stageFamily(registry, selection, members, {
+        current,
+        commit,
+        failed,
+        cancelled: clear,
+        ready: this.redraw,
+        related: { clips, machines, animations },
+      });
     } catch (error) {
-      if (entry.pending !== pending) return;
-      this.rejected(model, entry, pending, error);
-      this.editor.report(error);
+      failed(error);
     }
   }
 
@@ -346,10 +426,111 @@ export class EditModels {
     this.unsubscribe();
     this.invalidated.clear();
     for (const entry of this.entries.values()) {
-      if (entry.pending?.kind === "loading") entry.pending.controller.abort();
-      delete entry.pending;
+      cancel(entry);
       delete entry.active;
     }
     this.entries.clear();
   }
+}
+
+interface ModelCandidate {
+  readonly model: string;
+  readonly handle: number;
+  readonly entry: ModelEntry;
+  readonly pending: ModelRequest;
+  readonly generation: ModelGeneration;
+}
+
+/** One compiled family may outlive several sets of installed levels. */
+function stageFamily(
+  registry: AssetRegistry,
+  { family, revision, controller }: ModelSelection,
+  members: readonly ModelCandidate[],
+  edit: Required<AssetReplacement<"model3d">> & { current(): boolean },
+) {
+  const state = ({ handle }: ModelCandidate) => registry.status(handle).state;
+  const returning = (member: ModelCandidate) =>
+    member.entry.active && !member.pending.firstRead && state(member) === "pending";
+  const stage = async () => {
+    if (!edit.current()) return;
+    try {
+      // A first reader must not occupy the loader slot needed to stage its
+      // siblings. A previous failed decode can still have cached bytes.
+      for (const member of members) {
+        const { entry, pending, handle } = member;
+        if (!entry.active || state(member) === "failed")
+          pending.clearDeferral ??= registry.deferLoad(handle, awaitPublication(pending));
+      }
+      const loading = members.filter(returning);
+      if (loading.length) {
+        // whenLoaded starts released files. Only join readers still in flight.
+        const ready = Effect.suspend(() =>
+          registry.whenLoaded(loading.filter(returning).map(({ handle }) => handle)),
+        );
+        const result = await runEditorPromise(Effect.result(ready), controller.signal);
+        if (!edit.current()) return;
+        if (Result.isFailure(result)) {
+          const error = result.failure;
+          if (error._tag === "NoLoaderError") {
+            if (error.files.every(({ kind }) => kind === "model3d")) return edit.cancelled();
+            return edit.failed(error);
+          }
+          // A failed read of the previous revision can now be repaired. A
+          // failed dependency outside this edit still blocks publication.
+          const repairable = error.failures.every(({ handle }) =>
+            loading.some((member) => member.handle === handle && state(member) === "failed"),
+          );
+          if (!repairable) return edit.failed(error);
+        }
+        void stage();
+        return;
+      }
+      const roots = members.filter((member) => state(member) === "loaded");
+      const group = members.length > 1 && roots.length > 0;
+      if (!roots.length) {
+        const first = members.find((member) => state(member) !== "released");
+        if (!first) {
+          edit.commit();
+          return;
+        }
+        roots.push(first);
+      }
+      for (const { pending, generation } of roots) pending.staged = generation;
+      let rejoined = false;
+      const commit = () => {
+        if (!edit.current()) return false;
+        // Reject a partial swap before regrouping. The registry discards the
+        // old batch and calls cancelled only after detaching all its roots.
+        rejoined = members.some(
+          (member) => !member.pending.staged && (state(member) === "loaded" || returning(member)),
+        );
+        if (rejoined || !edit.commit()) return false;
+        // A failed first load has no installed value to swap. Only the newly
+        // published bytes can repair it alongside its displayed siblings.
+        for (const member of members) if (state(member) === "failed") registry.retry(member.handle);
+        return true;
+      };
+      const cancelled = () => {
+        if (!edit.current()) return;
+        for (const { pending } of roots) delete pending.staged;
+        if (rejoined || roots.some((member) => state(member) === "released")) void stage();
+        else edit.cancelled();
+      };
+      const callbacks = { ready: edit.ready, failed: edit.failed, commit, cancelled };
+      const accepted = group
+        ? registry.reloadGroup(
+            {
+              id: family.join(", "),
+              revision: String(revision),
+              roots: roots.map(({ model }) => ({ asset: "model3d", path: model })),
+            },
+            { ...callbacks, related: { model3d: edit.related } },
+          )
+        : registry.reload("model3d", roots[0]!.model, { ...callbacks, related: edit.related });
+      if (!accepted) edit.cancelled();
+    } catch (error) {
+      if (edit.current()) edit.failed(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+  void stage();
 }

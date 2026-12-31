@@ -28,6 +28,7 @@ import type { Drawable } from "./instances";
 import { spatialDepthTexture } from "./depth";
 import type { SurfaceGeometry } from "./surface";
 import { bytesOf } from "./measure";
+import { skinAttributes } from "./crowd";
 
 interface Draw {
   readonly mesh: Mesh;
@@ -69,7 +70,7 @@ export function selectOutlines(
       !material.depthWrite ||
       mesh.geometry.index?.count === 0 ||
       mesh.geometry.drawRange.count === 0 ||
-      !inView(mesh)
+      (!instance?.batch.geometry.hasAttribute("tkClipTime") && !inView(mesh))
     )
       return;
     const ranges = style.part
@@ -96,14 +97,20 @@ export function selectOutlines(
     const world: World = root.userData.world;
     const requests = active.get(world);
     if (!requests) continue;
-    if (members && root instanceof InstancedMesh) {
+    if (members && root instanceof Mesh) {
       if (!root.layers.test(camera.layers)) continue;
       for (let index = 0; index < members.length; index++) {
         const { mesh, entity, draw } = members[index]!;
         const style = requests.get(entity);
         if (!style || draw.billboard || draw.terrain) continue;
         validate(draw.root, entity, style);
-        add(mesh, root.material, style, world, { batch: root, index });
+        add(
+          mesh,
+          root.material,
+          style,
+          world,
+          root instanceof InstancedMesh ? { batch: root, index } : undefined,
+        );
       }
     } else {
       const entity: EntityId = root.userData.entity;
@@ -145,7 +152,8 @@ function rangeView({ mesh, material, instance, ranges }: Draw) {
   geometry.setIndex(source.index);
   for (const [name, attribute] of Object.entries(source.attributes))
     geometry.setAttribute(name, attribute);
-  geometry.morphAttributes = source.morphAttributes;
+  if (!instance?.batch.geometry.hasAttribute("tkClipTime"))
+    geometry.morphAttributes = source.morphAttributes;
   geometry.morphTargetsRelative = source.morphTargetsRelative;
   geometry.setDrawRange(source.drawRange.start, source.drawRange.count);
   if (ranges) for (const { start, count } of ranges) geometry.addGroup(start, count, 0);
@@ -153,12 +161,17 @@ function rangeView({ mesh, material, instance, ranges }: Draw) {
     ? new InstancedBufferAttribute(new Float32Array(2), 2)
     : undefined;
   if (row) geometry.setAttribute("tkCoverage", row);
+  const baked = !!instance?.batch.geometry.hasAttribute("tkClipTime");
+  const skin = instance?.batch.geometry.hasAttribute("tkSkinRow")
+    ? skinAttributes(geometry, new Float32Array(baked ? 9 : 13), baked)
+    : undefined;
   const proxy = instance ? new InstancedMesh(geometry, material, 1) : undefined;
   return {
     proxy,
     source,
     geometry,
     row,
+    skin,
     ranges,
     id: undefined as number | undefined,
     dispose(ledger?: PhysicalResourceLedger) {
@@ -229,7 +242,10 @@ export class OutlineTargets<T extends RenderTarget> {
         view.id = ledger.create({
           resourceClass: "buffer",
           owner: "spatial.outline.instance",
-          bytes: view.proxy.instanceMatrix.array.byteLength + (view.row?.array.byteLength ?? 0),
+          bytes:
+            view.proxy.instanceMatrix.array.byteLength +
+            (view.row?.array.byteLength ?? 0) +
+            (view.skin?.array.byteLength ?? 0),
           pass: "world3D",
         });
     }
@@ -245,6 +261,9 @@ export class OutlineTargets<T extends RenderTarget> {
       view.source !== mesh.geometry ||
       !!view.proxy !== !!instance ||
       !!view.row !== !!instance?.batch.geometry.hasAttribute("tkCoverage") ||
+      !!view.skin !== !!instance?.batch.geometry.hasAttribute("tkSkinRow") ||
+      view.geometry.hasAttribute("tkClipTime") !==
+        !!instance?.batch.geometry.hasAttribute("tkClipTime") ||
       view.ranges?.length !== ranges?.length ||
       view.ranges?.some((range, i) => range !== ranges?.[i])
     ) {
@@ -265,6 +284,15 @@ export class OutlineTargets<T extends RenderTarget> {
         matrix.copyAt(0, batch.instanceMatrix, index);
         matrix.needsUpdate = true;
         break;
+      }
+      if (view.skin) {
+        const values = batch.geometry.getAttribute("tkSkinRow").array;
+        const start = view.skin.stride * index;
+        for (let i = 0; i < view.skin.stride; i++) {
+          if (values[start + i] === view.skin.array[i]) continue;
+          view.skin.array[i] = values[start + i]!;
+          view.skin.needsUpdate = true;
+        }
       }
       if (row) {
         const original = batch.geometry.getAttribute("tkCoverage");

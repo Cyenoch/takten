@@ -3,6 +3,7 @@ import { BuildServiceKey, listProjectFiles, type ModuleContext } from "@takten/b
 import {
   collisionKind,
   collisionLimits,
+  placementGeometry,
   registerCollisionOutput,
   type CollisionRecipe,
 } from "@takten/build/collision";
@@ -33,7 +34,11 @@ export async function collisionModule(project: Project, context?: ModuleContext)
       file,
     ) as CollisionRecipe;
     registerCollisionOutput(names, recipe.name, file);
-    if (context?.authoringOnly && recipe.kind === "mask") continue;
+    // Placed recipes carry the accepted shapes even during a proxy reimport.
+    if (context?.authoringOnly && (recipe.placement || recipe.kind === "mask")) {
+      shapes.push(...placementGeometry(recipe));
+      continue;
+    }
     const { placement, ...input } = recipe;
     const source = read(recipe.source, recipe.limits?.sourceBytes ?? collisionLimits.sourceBytes);
     // Budget diagnostics in the cached result identify the source recipe by file.
@@ -42,7 +47,7 @@ export async function collisionModule(project: Project, context?: ModuleContext)
     );
     const result: Bake = deserialize(payload);
     if (result.issues.length && !context?.authoringOnly) throw new Error(result.issues.join("\n"));
-    if (placement && !context?.authoringOnly) {
+    if (placement) {
       const document = JSON.parse(new TextDecoder().decode(read(placement.file)));
       verifyPlacement(file, recipe, result, document);
     }

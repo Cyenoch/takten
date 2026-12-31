@@ -21,6 +21,12 @@ import {
 } from "./events";
 import { Emission, HZ } from "./emission";
 export interface ProgramPlayOptions {
+  readonly onEvent?: (event: ProgramEvent) => void;
+  readonly rateScale?: () => number;
+  readonly countScale?: number;
+  readonly speedScale?: number;
+  readonly sizeScale?: number;
+  readonly tint?: number;
   /** Absolute scene time in seconds. Omit to start on the next simulation tick. */
   readonly start?: number;
   /** Parent placement at a time in seconds relative to the start of the play. */
@@ -39,7 +45,8 @@ export interface ProgramPlayOptions {
 export interface ProgramView {
   readonly emitter: string;
   readonly priority: ParticlePriority;
-  readonly reason: "capacity" | "particles" | "priority" | undefined;
+  readonly reason: "capacity" | "particles" | "priority" | "instances" | undefined;
+  readonly reservedInstances: boolean;
   readonly count: number;
   readonly admitted: number;
   readonly dropped: number;
@@ -72,6 +79,9 @@ class Emitter implements ProgramView {
   get emitter() {
     return this.plan.def.id;
   }
+  get reservedInstances() {
+    return !!this.plan.def.outputs;
+  }
   get priority() {
     return this.plan.def.priority ?? "secondary";
   }
@@ -80,6 +90,11 @@ class Emitter implements ProgramView {
   readonly received: { at: number; event: ProgramEvent }[] = [];
   private readonly origins: (ProgramEvent | undefined)[] = [];
   count = 0;
+  // A source callback may cancel the play or clear all controls before this row is published.
+  private pendingBirth = false;
+  get occupied() {
+    return this.count + Number(this.pendingBirth);
+  }
   admitted = 0;
   dropped = 0;
   ordinal = 0;
@@ -99,6 +114,7 @@ class Emitter implements ProgramView {
 
   reset() {
     this.ordinal = this.count = this.dropped = this.admitted = 0;
+    this.pendingBirth = false;
     this.reason = undefined;
     this.global.values.fill(0);
     this.emission = new Emission(
@@ -123,16 +139,33 @@ class Emitter implements ProgramView {
     if (!attribute || !Number.isInteger(row) || row < 0 || row >= this.count)
       throw new Error(this.plan.path + ": missing " + name + " at row " + row);
     const i = attribute.index;
-    if (!this.columns[i]) {
-      const v = this.frame.values;
-      return attribute.width === 1 ? v[i]! : { x: v[i]!, y: v[i + 1]!, z: v[i + 2]! };
+    const values = this.frame.values;
+    const x = this.columns[i]?.[row] ?? values[i]!;
+    if (attribute.width === 1) {
+      if (this.plan.def.outputs) {
+        const { tint, sizeScale } = this.play.options;
+        if (name === "color" && tint !== undefined) return tint;
+        if (name === "size" && sizeScale !== undefined) return x * sizeScale;
+      }
+      return x;
     }
-    if (attribute.width === 1) return this.columns[i]![row]!;
-    return {
-      x: this.columns[i]![row]!,
-      y: this.columns[i + 1]![row]!,
-      z: this.columns[i + 2]![row]!,
+    const point = {
+      x,
+      y: this.columns[i + 1]?.[row] ?? values[i + 1]!,
+      z: this.columns[i + 2]?.[row] ?? values[i + 2]!,
     };
+    if (
+      this.plan.def.outputs &&
+      attribute.unit === "m" &&
+      attribute.space === "local" &&
+      name !== "position"
+    )
+      affine3D.transformPoint(point, this.display, point);
+    return point;
+  }
+  release(budget: ParticleBudget, count = this.occupied) {
+    budget.release(count);
+    if (this.reservedInstances) budget.releaseSpatial(count);
   }
 
   placeLocal() {
@@ -175,9 +208,11 @@ class Emitter implements ProgramView {
   }
 
   private publish(kind: EventKind, at: number, normal?: Vec3) {
+    if (!this.play.attached) return;
     const { def } = this.plan;
     const channel = def.publish?.[kind];
-    if (!channel || !this.play.scene.running) return;
+    const notify = this.play.options.onEvent;
+    if ((!channel && !notify) || !this.play.scene.running) return;
     const v = this.frame.values;
     const position = { x: v[slot.position]!, y: v[slot.position + 1]!, z: v[slot.position + 2]! };
     const velocity = { x: v[slot.velocity]!, y: v[slot.velocity + 1]!, z: v[slot.velocity + 2]! };
@@ -188,21 +223,24 @@ class Emitter implements ProgramView {
       affine3D.transformPoint(velocity, basis, velocity);
       if (normal) normal = affine3D.transformPoint({ ...normal }, basis, normal);
     }
-    this.play.scene.channels.publish(
-      channel,
-      this.play.plan.channels[channel]!,
-      cloneSourceValue({
-        emitter: def.id,
-        producer: this.play.id,
-        particle: v[slot.id]!,
-        at: at + this.play.start / HZ,
-        ordinal: kind === "birth" ? 0 : kind === "contact" ? 1 : 2,
-        kind,
-        position,
-        velocity,
-        normal,
-      }),
-    );
+    const event: ProgramEvent = {
+      emitter: def.id,
+      producer: this.play.id,
+      particle: v[slot.id]!,
+      at: at + this.play.start / HZ,
+      ordinal: kind === "birth" ? 0 : kind === "contact" ? 1 : 2,
+      kind,
+      position,
+      velocity,
+      normal,
+    };
+    if (channel)
+      this.play.scene.channels.publish(
+        channel,
+        this.play.plan.channels[channel]!,
+        cloneSourceValue(event),
+      );
+    if (notify) this.play.scene.notify(this.play, event);
   }
   private collide(from: Vec3, start: number, dt: number) {
     const { plan, frame } = this;
@@ -210,19 +248,41 @@ class Emitter implements ProgramView {
     const p = slot.position,
       s = slot.velocity;
     const to = { x: v[p]!, y: v[p + 1]!, z: v[p + 2]! };
-    const hit = firstContact(frame.samples.get(plan.contacts!)(from, to), plan.path);
-    if (!hit) return;
-    const { fraction, normal } = hit;
-    v[plan.contacted] = 1;
+    const collision = plan.def.collision!;
+    let fraction: number, normal: Readonly<Vec3>;
+    const plane =
+      "plane" in collision
+        ? collision.plane
+        : frame.samples.revisions.get(collision.source) === "plane:alternative"
+          ? collision.alternative
+          : undefined;
+    if (plane) {
+      normal = plane.normal;
+      const distance = (point: Vec3) =>
+        point.x * normal.x + point.y * normal.y + point.z * normal.z - plane.offset;
+      const before = distance(from),
+        after = distance(to);
+      if (before < -1e-8 || after > 0 || before <= after) return;
+      fraction = Math.max(0, before / (before - after));
+    } else if ("source" in collision) {
+      this.play.queries++;
+      const hit = firstContact(frame.samples.get(plan.contacts!)(from, to, collision), plan.path);
+      if (!hit) return;
+      fraction = hit.fraction;
+      normal = hit.normal;
+      // Full programs may request a single event for the whole particle lifetime.
+      if (collision.radius === undefined) v[plan.contacted] = 1;
+    } else return;
     v[p] = from.x + (to.x - from.x) * fraction;
     v[p + 1] = from.y + (to.y - from.y) * fraction;
     v[p + 2] = from.z + (to.z - from.z) * fraction;
     this.publish("contact", start + dt * fraction, normal);
     const dot = normal.x * v[s]! + normal.y * v[s + 1]! + normal.z * v[s + 2]!;
-    const response = (1 + plan.def.collision!.bounce) * Math.min(0, dot);
-    v[s]! -= response * normal.x;
-    v[s + 1]! -= response * normal.y;
-    v[s + 2]! -= response * normal.z;
+    const tangent = 1 - (collision.friction ?? 0);
+    const response = (tangent + collision.bounce) * Math.min(0, dot);
+    v[s] = v[s]! * tangent - response * normal.x;
+    v[s + 1] = v[s + 1]! * tangent - response * normal.y;
+    v[s + 2] = v[s + 2]! * tangent - response * normal.z;
     for (let i = 0; i < 3; i++) v[p + i]! += v[s + i]! * dt * (1 - fraction);
   }
   private advance(row: number, time: number, elapsed: number) {
@@ -232,7 +292,7 @@ class Emitter implements ProgramView {
     const dt = Math.min(elapsed, v[slot.lifetime]! - v[slot.age]!);
     if (dt > 0) {
       const from =
-        this.plan.contacts && !v[this.plan.contacted]
+        this.plan.def.collision && !v[this.plan.contacted]
           ? { x: v[slot.position]!, y: v[slot.position + 1]!, z: v[slot.position + 2]! }
           : undefined;
       v[slot.age]! += dt;
@@ -274,24 +334,32 @@ class Emitter implements ProgramView {
     this.frame.values.set(global.registers, plan.emitterOffset);
     this.births.length = 0;
     if (this.play.scene.running) {
-      this.emission.schedule(tick, this.births);
+      this.emission.schedule(
+        tick,
+        this.births,
+        this.play.options.rateScale?.() ?? this.play.options.countScale,
+      );
       this.placeLocal();
     }
     let kept = 0;
     for (let row = 0; row < this.count; row++) {
       this.load(row);
-      if (this.advance(kept, time, dt)) {
+      const alive = this.advance(kept, time, dt);
+      if (!this.play.attached) return;
+      if (alive) {
         if (this.origins.length) this.origins[kept] = this.origins[row];
         kept++;
       }
     }
-    budget.release(this.count - kept);
+    this.release(budget, this.count - kept);
     this.count = kept;
     if (this.origins.length > kept) this.origins.length = kept;
     if (!this.play.scene.running) return;
     for (const burst of plan.def.bursts ?? []) {
       if (Math.ceil(burst.at * HZ - 1e-9) === tick) {
-        for (let i = 0; i < burst.count; i++) this.births.push(burst.at);
+        const count = Math.round(burst.count * (this.play.options.countScale ?? 1));
+        if (count > 65536) throw new RangeError(plan.path + ": scaled burst exceeds 65536");
+        for (let i = 0; i < count; i++) this.births.push(burst.at);
       }
     }
     this.births.sort((a, b) => a - b);
@@ -318,53 +386,74 @@ class Emitter implements ProgramView {
           affine3D.invert(affine3D.identity(), this.emission.world),
           launch.position,
         );
+      if (!this.play.attached) return;
       if (!launch) continue;
-      if (this.count === plan.def.capacity || !budget.take(this.priority)) {
+      if (
+        this.count === plan.def.capacity ||
+        !(this.reservedInstances ? budget.takeSpatial(this.priority) : budget.take(this.priority))
+      ) {
         this.reason =
           this.count === plan.def.capacity
             ? "capacity"
-            : budget.remaining("impact")
-              ? "priority"
-              : "particles";
+            : this.reservedInstances && !budget.spatialRemaining
+              ? "instances"
+              : budget.remaining("impact")
+                ? "priority"
+                : "particles";
         this.dropped++;
         continue;
       }
-      this.admitted++;
-      const v = frame.values;
-      for (const index of plan.persistent) v[index] = 0;
-      v[slot.id] = id;
-      const { position, velocity } = launch;
-      v.set(
-        [position.x, position.y, position.z, velocity.x, velocity.y, velocity.z],
-        slot.position,
-      );
-      v[slot.lifetime] = plan.def.lifetime;
-      frame.run(plan.spawn, at, 0, this.seed ^ id);
-      if (occurrence) {
-        const { position: p, velocity: s, normal: n } = occurrence;
-        if (plan.def.listen?.length || plan.event.length)
-          v.set(
-            [
-              p.x,
-              p.y,
-              p.z,
-              s?.x ?? 0,
-              s?.y ?? 0,
-              s?.z ?? 0,
-              n?.x ?? 0,
-              n?.y ?? 0,
-              n?.z ?? 0,
-              occurrence.at,
-            ],
-            plan.eventOffset,
-          );
-        frame.run(plan.event, at, 0, this.seed ^ id);
+      this.pendingBirth = true;
+      try {
+        const v = frame.values;
+        for (const index of plan.persistent) v[index] = 0;
+        v[slot.id] = id;
+        const { position, velocity } = launch;
+        v.set(
+          [position.x, position.y, position.z, velocity.x, velocity.y, velocity.z],
+          slot.position,
+        );
+        v[slot.lifetime] = plan.def.lifetime;
+        frame.run(plan.spawn, at, 0, this.seed ^ id);
+        if (occurrence) {
+          const { position: p, velocity: s, normal: n } = occurrence;
+          if (plan.def.listen?.length || plan.event.length)
+            v.set(
+              [
+                p.x,
+                p.y,
+                p.z,
+                s?.x ?? 0,
+                s?.y ?? 0,
+                s?.z ?? 0,
+                n?.x ?? 0,
+                n?.y ?? 0,
+                n?.z ?? 0,
+                occurrence.at,
+              ],
+              plan.eventOffset,
+            );
+          frame.run(plan.event, at, 0, this.seed ^ id);
+        }
+        if (this.play.options.speedScale !== undefined)
+          for (let axis = 0; axis < 3; axis++)
+            v[slot.velocity + axis]! *= this.play.options.speedScale;
+        if (!this.play.attached) return;
+        this.publish("birth", at);
+        const alive = this.advance(this.count, tick / HZ, tick / HZ - at);
+        if (!this.play.attached) return;
+        this.admitted++;
+        if (alive) {
+          if (occurrence) this.origins[this.count] = occurrence;
+          this.count++;
+          this.pendingBirth = false;
+        }
+      } finally {
+        if (this.pendingBirth) {
+          this.pendingBirth = false;
+          this.release(budget, 1);
+        }
       }
-      this.publish("birth", at);
-      if (this.advance(this.count, tick / HZ, tick / HZ - at)) {
-        if (occurrence) this.origins[this.count] = occurrence;
-        this.count++;
-      } else budget.release();
     }
   }
 }
@@ -372,6 +461,8 @@ class Emitter implements ProgramView {
 export interface ParticleProgramPlay {
   /** Allocated grid buffers, frames and persistent attribute columns. */
   readonly allocatedBytes: number;
+  readonly queries: number;
+  readonly revisionBytes: number;
   readonly passes: readonly ProgramWork[];
   readonly revisions: ReadonlyMap<string, string>;
   view(emitter: string): ProgramView;
@@ -383,6 +474,10 @@ export interface ParticleProgramPlay {
 }
 
 class Play implements ParticleProgramPlay {
+  get attached() {
+    return this.scene.owns(this);
+  }
+  queries = 0;
   displayAnchor: Readonly<Affine3D> | undefined;
   simulation: ReturnType<CompiledParticleProgram["preparePasses"]>;
   get allocatedBytes() {
@@ -393,12 +488,16 @@ class Play implements ParticleProgramPlay {
   }
   reset() {
     this.tick = -1;
+    this.queries = 0;
     this.system.values.fill(0);
     this.simulation = this.plan.preparePasses();
     this.samples.revisions.clear();
     for (const emitter of this.emitters) emitter.reset();
   }
   readonly samples: Samples;
+  get revisionBytes() {
+    return this.samples.revisionBytes;
+  }
   get revisions() {
     return this.samples.revisions;
   }
@@ -428,6 +527,7 @@ class Play implements ParticleProgramPlay {
   readonly cancel = () => this.detach("cancel");
   tick = -1;
   get complete() {
+    if (!this.attached) return true;
     if (!this.scene.running) return this.emitters.every((e) => e.count === 0);
     return (
       this.tick >= 0 &&
@@ -515,6 +615,13 @@ export class ProgramScene implements ParticleProgramScene {
     return this.channels.overflow;
   }
   private readonly plays = new Map<string, Play>();
+  owns(play: Play) {
+    return this.plays.get(play.id) === play;
+  }
+  private readonly events: { play: Play; event: ProgramEvent }[] = [];
+  notify(play: Play, event: ProgramEvent) {
+    this.events.push({ play, event });
+  }
   private tick = -1;
   private readonly clock = new ParticleClock();
   private state: "running" | "draining" | "cancelled" = "running";
@@ -540,7 +647,10 @@ export class ProgramScene implements ParticleProgramScene {
         this.plays.delete(id);
         release();
         if (reason === "cancel") this.channels.remove(id);
-        for (const emitter of play.emitters) emitter.reset();
+        for (const emitter of play.emitters) {
+          emitter.release(this.budget);
+          emitter.reset();
+        }
       });
       this.plays.set(id, play);
       return play;
@@ -568,14 +678,16 @@ export class ProgramScene implements ParticleProgramScene {
   get particles() {
     let total = 0;
     for (const play of this.plays.values())
-      for (const emitter of play.emitters) total += emitter.count;
+      for (const emitter of play.emitters) total += emitter.occupied;
     return total;
   }
   rewind() {
     if (this.clock.target >= this.tick) return;
-    this.budget.release(this.particles);
     this.channels.clear();
-    for (const play of this.plays.values()) play.reset();
+    for (const play of this.plays.values()) {
+      for (const emitter of play.emitters) emitter.release(this.budget);
+      play.reset();
+    }
     this.tick = -1;
   }
   get pending() {
@@ -594,17 +706,30 @@ export class ProgramScene implements ParticleProgramScene {
   }
   admit(priority: ParticlePriority) {
     if (!this.running) return;
-    for (const play of this.plays.values())
-      if (this.tick >= play.start)
+    for (const play of this.plays.values()) {
+      if (this.tick < play.start) continue;
+      try {
         for (const emitter of play.emitters) {
+          if (!play.attached) break;
           if (emitter.priority === priority) emitter.admit(play.tick, this.budget);
         }
+      } catch (error) {
+        // Discard deliveries from the incomplete tick alongside the failed play.
+        play.cancel();
+        throw error;
+      }
+    }
   }
   finish() {
     for (const play of this.plays.values()) {
       if (this.tick < play.start || (!this.running && play.complete)) continue;
       play.simulation.run(play.emitters);
       for (const emitter of play.emitters) emitter.runPass(emitter.plan.render);
+    }
+    // A listener can cancel the play. Deliver only after live rows and reservations agree.
+    if (this.events.length) {
+      const pending = this.events.splice(0);
+      for (const { play, event } of pending) if (play.attached) play.options.onEvent!(event);
     }
   }
   stop() {
@@ -617,6 +742,7 @@ export class ProgramScene implements ParticleProgramScene {
     if (this.state === "cancelled") return;
     for (const play of this.plays.values()) play.cancel();
     this.channels.clear();
+    this.events.length = 0;
     this.state = "cancelled";
     this.remove();
   }

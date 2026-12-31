@@ -1,5 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import {
+  voxelColor,
   voxelPaletteSchema,
   type VoxelChange,
   type VoxelDocument,
@@ -404,7 +405,7 @@ export function ImportColors({
     const palette = {
       file: path,
       ...(extract && { maxColors: limit }),
-      ...(flatten && { background: doc.palette[bg] }),
+      ...(flatten && bg && { background: voxelColor(doc.palette[bg]!) }),
     };
     try {
       const data = inspectPalette(
@@ -480,7 +481,7 @@ export function ImportColors({
               <span
                 key={id}
                 title={id}
-                {...stylex.props(styles.swatch(proposed.value.palette[id]!))}
+                {...stylex.props(styles.swatch(voxelColor(proposed.value.palette[id]!)))}
               />
             ))}
           </div>

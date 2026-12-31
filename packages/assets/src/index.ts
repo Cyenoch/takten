@@ -94,7 +94,10 @@ export {
   type DataFiles,
 } from "./dataAssets";
 export { DataError, DataReader, type DataPath } from "./dataReader";
+export { astcBlocks, packAstc, readAstc, type AstcImage, type AstcLevel } from "./astc";
 export { imageSize, type ImageSize } from "./imageSize";
+export { MODEL_MESHOPT, modelBuffers3D, modelInput3D } from "./modelBuffers";
+export { MODEL_MATERIAL_TEXTURES, modelColorTexture } from "./modelMaterials";
 export {
   MODEL_SELECTOR_BYTES,
   modelParts3D,
@@ -109,10 +112,14 @@ export {
 export { fitsOutfitBatch3D, outfitFlags3D, prepareOutfit3D, selectOutfit3D } from "./outfit";
 export {
   AssetLoadError,
+  AssetCapacityError,
   prepareScoped,
   prepared,
   PreparationFailure,
   type AssetGroup,
+  type AssetGroupReplacement,
+  type AssetDemand,
+  compareAssetDemand,
   type Prepared,
   type Preparation,
   type PreparationState,
@@ -132,6 +139,12 @@ export {
   type LoaderBinding,
   type MissingAsset,
 } from "./registry";
+export {
+  decodeEnvironment,
+  environmentFormat,
+  readEnvironmentHeader,
+  type EnvironmentFormat,
+} from "./environment";
 export {
   materialTextureKind,
   type MaterialTextureKind,

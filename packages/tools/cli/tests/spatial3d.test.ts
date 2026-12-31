@@ -341,7 +341,7 @@ async function lightingRoom() {
       eye: {
         Transform3D: { z: 10 },
         Camera3D: { projection: "orthographic", height: 8, far: 30 },
-        Environment3D: { exposure: 1, toneMapping: "neutral", localLights: "clustered" },
+        Environment3D: { exposure: 1, toneMapping: "linear", localLights: "clustered" },
       },
       wall: {
         Transform3D: { scaleX: 15, scaleY: 8 },
@@ -515,7 +515,7 @@ describe("rendered lighting", () => {
   test("an overlay and a concurrent inspector leave each requested point intact", async () => {
     const { overlay, blocked, pixel, lighting, sample, args } = fixture;
     const helpers = await sample(overlay);
-    expect(helpers.code).toBe(0);
+    expect(helpers.code, helpers.stderr || helpers.stdout).toBe(0);
     const clean = JSON.parse(helpers.stdout).diagnostic.spatial.views[0].lighting;
     expect(clean.overlay).toBe(true);
     expect(clean.pixel).toEqual(blocked);

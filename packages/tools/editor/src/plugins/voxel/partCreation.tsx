@@ -3,6 +3,7 @@ import {
   handExtent,
   selectVoxel,
   voxelBounds,
+  voxelColor,
   voxelColors,
   type VoxelAxis,
   type VoxelChange,
@@ -168,7 +169,9 @@ function Hand({
       <FieldRow>
         <FieldLabel>{handWords.accent}</FieldLabel>
         <div {...stylex.props(styles.line)}>
-          {accent && <span {...stylex.props(styles.swatch(grid.doc.palette[accent]!))} />}
+          {accent && (
+            <span {...stylex.props(styles.swatch(voxelColor(grid.doc.palette[accent]!)))} />
+          )}
           <Select
             label={handWords.accent}
             value={accent}

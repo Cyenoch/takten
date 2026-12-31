@@ -8,7 +8,7 @@ export type ProgramShape =
   | { readonly kind: "point" }
   | { readonly kind: "sphere"; readonly radius: number }
   | { readonly kind: "box"; readonly halfSize: Readonly<Vec3> }
-  | { readonly kind: "cone"; readonly halfAngle: number }
+  | { readonly kind: "cone"; readonly halfAngle: number; readonly direction?: Readonly<Vec3> }
   | { readonly kind: "spline" | "model"; readonly source: string };
 
 const origin: Pose3D = {
@@ -34,9 +34,19 @@ export function compileEmission(def: ProgramEmitter, path: string, bindings: Bin
   const inherit = reader.optional("inheritVelocity", (r) => r.number(), 0);
   const shape = def.shape ?? { kind: "point" };
   const r = reader.at("shape");
+  let axis: Vec3 | undefined;
   switch (shape.kind) {
     case "cone":
       r.at("halfAngle").number(0, Math.PI);
+      if (shape.direction) {
+        const d = r.at("direction");
+        const x = d.at("x").number(),
+          y = d.at("y").number(),
+          z = d.at("z").number();
+        const length = Math.sqrt(x * x + y * y + z * z);
+        if (!length || !Number.isFinite(length)) d.fail("expected a nonzero direction");
+        axis = { x: x / length, y: y / length, z: z / length };
+      }
       break;
     case "sphere":
       r.at("radius").number(0);
@@ -63,13 +73,14 @@ export function compileEmission(def: ProgramEmitter, path: string, bindings: Bin
     ? bindings.require(def.transform, "transform", path + ".transform", "world")
     : undefined;
   const mask = def.mask ? bindings.require(def.mask, "mask", path + ".mask", "local") : undefined;
-  return { rate, distance, speed, inherit, shape, spline, surface, transform, mask };
+  return { rate, distance, speed, inherit, shape, spline, surface, transform, mask, axis };
 }
 
 export class Emission {
   private previous = origin;
   private current = origin;
   private carry = 0;
+  private rateCarry = 0;
   private readonly matrix = affine3D.identity();
   private readonly movement = { x: 0, y: 0, z: 0 };
   readonly world = affine3D.identity();
@@ -84,7 +95,7 @@ export class Emission {
     if (anchor) affine3D.multiply(out, anchor, out);
   }
 
-  schedule(tick: number, births: number[]) {
+  schedule(tick: number, births: number[], scale?: number) {
     const { rate, distance, transform } = this.plan;
     const next = transform && this.samples.get(transform);
     const pose = next ? { ...next } : origin;
@@ -97,7 +108,14 @@ export class Emission {
     this.movement.y = reset ? 0 : this.world.m13 - m13;
     this.movement.z = reset ? 0 : this.world.m23 - m23;
     if (!tick) return;
-    if (rate) {
+    if (rate && scale !== undefined) {
+      const amount = (rate * scale) / HZ;
+      const count = Math.floor(this.rateCarry + amount + 1e-9);
+      if (!Number.isSafeInteger(count) || count > 65536 || !(scale >= 0))
+        throw new RangeError("rateScale exceeds the per-tick emission limit");
+      for (let i = 1; i <= count; i++) births.push((tick - 1 + (i - this.rateCarry) / amount) / HZ);
+      this.rateCarry = Math.max(0, this.rateCarry + amount - count);
+    } else if (rate) {
       const first = Math.floor(((tick - 1) * rate) / HZ + 1e-9) + 1;
       const last = Math.floor((tick * rate) / HZ + 1e-9);
       for (let i = first; i <= last; i++) births.push(i / rate);
@@ -135,6 +153,19 @@ export class Emission {
         velocity.x = horizontal * detCos(2 * Math.PI * b);
         velocity.y = y;
         velocity.z = horizontal * detSin(2 * Math.PI * b);
+        const axis = this.plan.axis;
+        if (axis) {
+          // Rotate +Y onto the axis using an orthonormal basis around it.
+          const horizontalAxis = Math.sqrt(axis.x * axis.x + axis.z * axis.z);
+          const cos = horizontalAxis ? axis.x / horizontalAxis : 1;
+          const sin = horizontalAxis ? axis.z / horizontalAxis : 0;
+          const x = velocity.x,
+            z = velocity.z;
+          const radial = x * axis.y + y * horizontalAxis;
+          velocity.x = radial * cos - z * sin;
+          velocity.y = y * axis.y - x * horizontalAxis;
+          velocity.z = radial * sin + z * cos;
+        }
         if (shape.kind === "sphere") {
           position.x = velocity.x * shape.radius;
           position.y = y * shape.radius;

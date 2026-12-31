@@ -3,9 +3,9 @@ export type QualityTier = "low" | "medium" | "high";
 
 /** Per spatial view. Each point light uses six faces and one local shadow slot. */
 export const spatialLightLimits = {
-  low: { lights: 4, localShadows: 0, spotSize: 0, pointSize: 0, cascades: 1 },
-  medium: { lights: 8, localShadows: 2, spotSize: 512, pointSize: 0, cascades: 2 },
-  high: { lights: 16, localShadows: 4, spotSize: 1024, pointSize: 512, cascades: 4 },
+  low: { lights: 4, areaLights: 0, localShadows: 0, spotSize: 0, pointSize: 0, cascades: 1 },
+  medium: { lights: 8, areaLights: 4, localShadows: 2, spotSize: 512, pointSize: 0, cascades: 2 },
+  high: { lights: 16, areaLights: 8, localShadows: 4, spotSize: 1024, pointSize: 512, cascades: 4 },
 } as const;
 
 /** Local light capacity for both clustered shading and its all-lights reference. */
@@ -28,7 +28,8 @@ export const spatialOcclusionLimits = {
 /** Per renderer, except for rolling history which is allocated once per controlled play. */
 export const effectLimits = {
   low: {
-    drawables: 32,
+    instances: 256,
+    batches: 32,
     triangles: 16_384,
     lights: 2,
     trailPoints: 16_384,
@@ -38,7 +39,8 @@ export const effectLimits = {
     history: { seconds: 2, bytes: 256 * 1024, samples: 256 },
   },
   medium: {
-    drawables: 64,
+    instances: 512,
+    batches: 64,
     triangles: 65_536,
     lights: 4,
     trailPoints: 65_536,
@@ -48,7 +50,8 @@ export const effectLimits = {
     history: { seconds: 4, bytes: 512 * 1024, samples: 512 },
   },
   high: {
-    drawables: 128,
+    instances: 1024,
+    batches: 128,
     triangles: 262_144,
     lights: 8,
     trailPoints: 262_144,
@@ -67,7 +70,15 @@ export const qualityLevel = (tier: QualityTier): number =>
 
 export interface GpuCaps {
   /** The active spatial device stores the near plane at one in floating-point depth. */
-  readonly reversedDepth: boolean;
+  readonly reversedZ: boolean;
+  readonly maxTextureImageUnits: number;
+  readonly maxTextureSize: number;
+  readonly float32Filterable: boolean;
+  readonly parallelShaderCompile: boolean;
+  readonly timestampQuery: boolean;
+  readonly drawBuffersIndexed: boolean;
+  readonly multiDraw: boolean;
+  readonly depthStencilTexture: boolean;
   /** A phone or tablet: many pixels, little memory bandwidth. */
   readonly mobile: boolean;
   /** Can draw into and blend 16-bit float textures. */
@@ -76,16 +87,26 @@ export interface GpuCaps {
   readonly maxAnisotropy: number;
 }
 
+export const spatialShading = {
+  low: { deblock: false, specularAaVariance: 0, specularAaThreshold: 0 },
+  medium: { deblock: true, specularAaVariance: 0.15, specularAaThreshold: 0.18 },
+  high: { deblock: true, specularAaVariance: 0.2, specularAaThreshold: 0.2 },
+} as const;
+
 const anisotropyLimits = { low: 1, medium: 4, high: 8 } as const;
 
 /** Zero uses the tier default. A surface may lower the limit, including disabling it at one. */
-export function spatialAnisotropy(tier: QualityTier, caps: GpuCaps, requested = 0): number {
+export function spatialAnisotropy(
+  tier: QualityTier,
+  caps: Pick<GpuCaps, "maxAnisotropy">,
+  requested = 0,
+): number {
   const limit = anisotropyLimits[tier];
   return Math.min(limit, caps.maxAnisotropy, requested || limit);
 }
 
 /** Phones start low whatever they claim to support; a game that measured its frame time can raise it. */
-export function pickQuality(caps: GpuCaps): QualityTier {
+export function pickQuality(caps: Pick<GpuCaps, "mobile" | "halfFloatTargets">): QualityTier {
   if (caps.mobile) return "low";
   return caps.halfFloatTargets ? "high" : "medium";
 }

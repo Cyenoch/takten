@@ -54,18 +54,22 @@ const sources = new WeakMap<
   App,
   {
     entries: Map<string, Source>;
+    world: World;
     query: ReturnType<typeof bindVolumes> | undefined;
   }
 >();
 
+/** Edit scenes merge both domains into the main World, even when Play has a separate one. */
+export function probeWorld3D(app: App) {
+  return app.hasPresentation && !app.isEditorPreview ? app.presentation : app.world;
+}
+
 export function registerLightProbes(app: App, initial?: Readonly<Record<string, Uint8Array>>) {
   const entries = new Map<string, Source>();
-  const world = app.hasPresentation ? app.presentation : app.world;
-  const query =
-    app.hasPresentation || app.components.has(LightProbeVolume3D.name)
-      ? bindVolumes(world)
-      : undefined;
-  sources.set(app, { entries, query });
+  const world = probeWorld3D(app);
+  const components = world === app.world ? app.components : app.presentationComponents;
+  const query = components.has(LightProbeVolume3D.name) ? bindVolumes(world) : undefined;
+  sources.set(app, { entries, world, query });
   app.onDispose(() => {
     entries.clear();
     sources.delete(app);
@@ -242,12 +246,14 @@ export class LightProbeView3D {
     quality: QualityTier,
     capture?: SpatialLightingCapture,
   ) {
-    const query = sources.get(app)?.query;
+    const source = sources.get(app);
+    const query = source?.query;
     const count = query?.count() ?? 0;
     if (!query || !count) return this.clear();
     this.enabled = true;
     this.missing = this.culled = this.omitted = 0;
-    const world = app.hasPresentation ? app.presentation : app.world;
+    const { world } = source;
+    const domain = world === app.world ? undefined : "presentation";
     const render = app.tryGet(Render);
     const limit = lightProbeLimits[quality];
     const [volume] = query.cursors;
@@ -259,11 +265,7 @@ export class LightProbeView3D {
       const intensity = volume.intensity;
       if (!Number.isFinite(intensity) || intensity < 0)
         throw new Error("[graphics3D] entity " + id + " invalid LightProbeVolume3D.intensity");
-      if (
-        !volume.enabled ||
-        !intensity ||
-        render?.isEntityVisible?.(id, app.hasPresentation ? "presentation" : undefined) === false
-      ) {
+      if (!volume.enabled || !intensity || render?.isEntityVisible?.(id, domain) === false) {
         capture?.probe({ entity: id, source: volume.source, intensity, decision: "disabled" });
         continue;
       }

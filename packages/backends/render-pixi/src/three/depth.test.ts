@@ -93,7 +93,7 @@ for (const [name, renderer] of [
   });
 
   test(name + " keeps upstream casters for each receiver slice and follows camera cuts", () => {
-    const shadow = new CascadedShadow(2, renderer.coordinateSystem === WebGPUCoordinateSystem);
+    const shadow = new CascadedShadow(2);
     shadow.direction.set(0, 1, 0);
     shadow.mapSize.setScalar(1024);
     shadow.radius = 2;
@@ -129,7 +129,7 @@ for (const [name, renderer] of [
   test(name + " projects each sun cascade into the same device depth range", () => {
     const view = new PerspectiveCamera(60, 1, 0.1, 2000);
     prepareSpatialCamera(view, renderer);
-    const shadow = new CascadedShadow(4, renderer.coordinateSystem === WebGPUCoordinateSystem);
+    const shadow = new CascadedShadow(4);
     shadow.direction.set(0.5, 1, 1).normalize();
     shadow.fit(view, 500, { splitLambda: 0.5, blend: 0.1, margin: 10 });
     shadow.updateMatrices();

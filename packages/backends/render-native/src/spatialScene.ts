@@ -53,7 +53,7 @@ import { CMD_KIND_HOLD_SPATIAL, CMD_STRIDE_WORDS, type NativeBatchBuffer } from 
 import { bindSpatialWorlds, samplePose } from "./spatialActors";
 import { NativeCutaways } from "./spatialCutaway";
 import { SpatialDecals } from "./spatialDecals";
-import { SpatialDiagnostics } from "./spatialDiagnostics";
+import { SpatialDiagnostics, type SpatialReport } from "./spatialDiagnostics";
 import { SpatialDraws } from "./spatialDraws";
 import { NativeSpatialGpu, type NativeSurfaceProgram } from "./spatialGpu";
 import { viewLighting, type Lamp } from "./spatialLights";
@@ -258,16 +258,23 @@ export class NativeSpatialScene {
         const { deviceGeneration, quality: tier } = render;
         if (
           !variants.length ||
-          variants.some((v) => v.kind !== "model" || !v.passes.length || v.passes.includes("pick"))
+          variants.some(
+            (v) =>
+              v.kind !== "model" ||
+              !v.passes.length ||
+              v.passes.includes("pick") ||
+              (v.samples !== undefined && v.samples !== 1),
+          )
         ) {
           return yield* new PreparationFailure({
             subject,
             reason: "capability",
-            detail: "Native preparation requires model color or shadow passes",
+            detail: "Native preparation requires single-sample model color or shadow passes",
           });
         }
         const source = yield* this.assets.prefetch({
           id: subject,
+          priority: "preparation",
           revision: variants.map((v) => v.revision).join(", "),
           roots: variants.map((variant) => ({ asset: "model3d", path: variant.path })),
         });
@@ -295,7 +302,14 @@ export class NativeSpatialScene {
                 cause,
               }),
           });
-          proofs.push({ ...variant, backend: "webgpu", deviceGeneration, tier });
+          proofs.push({
+            ...variant,
+            projection: variant.projection ?? "perspective",
+            samples: 1,
+            backend: "webgpu",
+            deviceGeneration,
+            tier,
+          });
           onProgress?.(proofs.length / variants.length);
         }
         return prepared(proofs, () => {
@@ -508,6 +522,7 @@ export class NativeSpatialScene {
       end: batch.commandCount * CMD_STRIDE_WORDS,
       width,
       height,
+      requestedSamples: output?.target.samples ?? 1,
       draws: batch.drawCalls - before,
       drawn: this.drawn - drawnBefore,
       triangles: (batch.spatialIndices - indices) / 3,
@@ -539,7 +554,7 @@ export class NativeSpatialScene {
     stats: RenderStats,
     presented: boolean,
     targetBytes: number | undefined,
-  ) {
+  ): SpatialReport {
     stats.programsCompiled = this.gpu.programsCompiled - this.framePrograms;
     stats.uploadBytes += this.gpu.uploadedBytes;
     return diagnostic.finish(this.render.host!, this.gpu, batch, stats, presented, targetBytes);

@@ -31,7 +31,7 @@ import {
 import type { NativeSpatialGpu, SpatialLight, SpatialLighting } from "./spatialGpu";
 import type { LocalShadows } from "./spatialShadows";
 
-type SpatialReport = NonNullable<RenderFrameDiagnostic["spatial"]>;
+export type SpatialReport = NonNullable<RenderFrameDiagnostic["spatial"]>;
 type ViewReport = SpatialReport["views"][number];
 
 interface ViewRecord {
@@ -43,6 +43,7 @@ interface ViewRecord {
   end: number;
   width: number;
   height: number;
+  requestedSamples: number;
   draws: number;
   drawn: number;
   triangles: number;
@@ -387,6 +388,7 @@ export class SpatialDiagnostics {
         commands[record.end] !== CMD_KIND_SET_RENDER_TARGET
       )
         frame.passes++;
+      const skipped = record.skippedSceneInputs ?? [];
       this.costs.push({
         view: ref,
         hdr: true,
@@ -402,7 +404,7 @@ export class SpatialDiagnostics {
         intermediateBytes:
           depthBytes + width * height * (reads & 32 ? 17 : 9) + outlineBytes + record.postBytes,
         depthBytes,
-        reasons: [],
+        reasons: record.requestedSamples > 1 ? [...skipped, "samplesReduced"] : skipped,
       });
       views.push({
         camera: ref.entity,

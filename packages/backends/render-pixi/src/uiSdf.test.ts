@@ -685,6 +685,7 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
       minify: true,
       define: {
         ENGINE_WEBGPU: "false",
+        ENGINE_RENDER_DEBUG: "false",
       },
       external: ["@takten/*", "effect", "pixi.js"],
     });
@@ -695,6 +696,7 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
     expect(js).not.toContain("@location(0)");
     expect(js).not.toContain("fn mainFragment");
     expect(js).not.toContain("dpdx(");
+    expect(js).not.toContain("tkDebug(");
     expect(js).not.toMatch(/\.toSorted\(|\.toReversed\(|\.findLast\(/);
     expect(js).not.toMatch(/\(\?<[=!]/);
   });

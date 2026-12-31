@@ -22,10 +22,11 @@ import {
   buildScene,
   parseDocument,
   serializeDocument,
+  type DocumentSet,
 } from "@takten/scene";
 import { authoring as transforms } from "@takten/transform/authoring";
 import { bake, physical, type Bake } from "./bake";
-import { planPlacement, verifyPlacement } from "./placement";
+import { planPlacements, verifyPlacement } from "./placement";
 import { modelTools, runModelTool } from "../models/tools";
 
 const file = "head.collision.json";
@@ -33,6 +34,23 @@ const prefab = "head.prefab";
 const scene = "main.scene";
 const actor = "user:designer";
 const target = { file: prefab, body: "root" };
+function planPlacement(
+  file: string,
+  recipe: CollisionRecipe,
+  result: Bake,
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  destination?: typeof target,
+  remap?: Readonly<Record<string, string>>,
+) {
+  const { commands, affected, placements } = planPlacements(
+    [{ file, recipe, result, destination, remap }],
+    documents,
+    collisionRegistry(registry, recipe),
+    new Map([[file, recipe]]),
+  );
+  return { commands, affected: affected.get(file)!, placement: placements.get(file) };
+}
 const registryFor = (result: Bake) =>
   new ComponentRegistry({ names: { physics3d: ["world"] } }).use(
     transforms,

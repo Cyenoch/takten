@@ -83,7 +83,14 @@ export function resolveVisualPoint3D(
 
 export interface View3DInit extends Pick<
   View3D,
-  "viewport" | "clearColor" | "pose" | "projection" | "range"
+  | "viewport"
+  | "clearColor"
+  | "pose"
+  | "projection"
+  | "range"
+  | "debugView"
+  | "transparency"
+  | "occlusionCulling"
 > {
   readonly camera?: EntityId;
   readonly seat?: number;

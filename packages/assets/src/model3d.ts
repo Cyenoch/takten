@@ -1,6 +1,7 @@
 import { utf8Length } from "@takten/platform";
 
 import { DataReader } from "./dataReader";
+import { modelBuffers3D } from "./modelBuffers";
 import { fitsOutfitBatch3D, outfitFlags3D } from "./outfit";
 
 export const MODEL_SELECTOR_BYTES = 255;
@@ -20,6 +21,14 @@ export interface ModelDescriptor3D {
   readonly bounds: null;
   /** Peak decoded image bytes, one RGBA8 allocation per source. */
   readonly imageBytes?: number;
+  /** Combined bytes of the binary resources transferred by the platform. */
+  readonly bufferBytes: number;
+  /** Decoded vertex and index views, including interleaved padding, before backend widening. */
+  readonly decodedBufferBytes: number;
+  /** Total Meshopt output allocated during loading, including non-geometry streams. */
+  readonly meshoptDecodedBytes?: number;
+  /** Bytes of tangent attributes generated during compilation. */
+  readonly generatedTangentBytes?: number;
 }
 
 export interface ModelSelection3D {
@@ -29,6 +38,8 @@ export interface ModelSelection3D {
   readonly clip?: string;
   readonly material?: string;
   readonly blend?: boolean;
+  readonly uv?: boolean;
+  readonly normal?: boolean;
 }
 
 /** A named span of final glTF index entries, or vertices for nonindexed triangles. */
@@ -191,27 +202,31 @@ function readSelectors(root: DataReader, key: string, definitions: DataReader[])
 }
 
 function readResources(path: string, root: DataReader, gltf: DataReader) {
-  const buffers = entries(gltf, "buffers");
+  const {
+    physical: buffers,
+    bufferBytes,
+    decodedBufferBytes,
+    meshoptDecodedBytes,
+  } = modelBuffers3D(gltf);
+  if (meshoptDecodedBytes && buffers.length !== 1)
+    gltf.at("buffers").fail("a compressed model must have one physical buffer");
+  if (root.has("bufferBytes")) root.at("bufferBytes").integer(bufferBytes, bufferBytes);
+  if (root.has("decodedBufferBytes"))
+    root.at("decodedBufferBytes").integer(decodedBufferBytes, decodedBufferBytes);
+  if (root.has("meshoptDecodedBytes"))
+    root.at("meshoptDecodedBytes").integer(meshoptDecodedBytes, meshoptDecodedBytes);
   const images = entries(gltf, "images");
   const parts = [...buffers, ...images];
   const resources = root.at("resources").list();
   if (parts.length !== resources.length)
     root.at("resources").fail("expected one entry per buffer and image");
-  const lengths = buffers.map((buffer) =>
-    buffer.at("byteLength").integer(1, Number.MAX_SAFE_INTEGER),
-  );
-  for (const view of entries(gltf, "bufferViews")) {
-    const buffer = view.at("buffer").integer(0, lengths.length - 1);
-    const offset = view.optional("byteOffset", (field) => field.integer(0), 0);
-    view.at("byteLength").integer(1, lengths[buffer]! - offset);
-  }
   const samplers = entries(gltf, "samplers");
   for (const texture of entries(gltf, "textures")) {
     texture.at("source").integer(0, images.length - 1);
     if (texture.has("sampler")) texture.at("sampler").integer(0, samplers.length - 1);
   }
   let generation: string | undefined;
-  return resources.map((resource, index) => {
+  const resolved = resources.map((resource, index) => {
     const part = parts[index]!;
     const uri = resource.at("uri").string();
     const image = index >= buffers.length;
@@ -231,6 +246,12 @@ function readResources(path: string, root: DataReader, gltf: DataReader) {
     }
     return { uri, path: key };
   });
+  return {
+    resources: resolved,
+    bufferBytes,
+    decodedBufferBytes,
+    ...(meshoptDecodedBytes && { meshoptDecodedBytes }),
+  };
 }
 
 /** Validate metadata and resource closure before any platform I/O. */
@@ -269,7 +290,10 @@ export function readModelDescriptor3D(path: string, value: unknown): ModelDescri
     materials,
     clips,
     nodeNames,
-    resources: readResources(path, root, gltf),
+    ...readResources(path, root, gltf),
+    ...(root.has("generatedTangentBytes") && {
+      generatedTangentBytes: root.at("generatedTangentBytes").integer(0, Number.MAX_SAFE_INTEGER),
+    }),
     ...(root.has("imageBytes") && {
       imageBytes: root.at("imageBytes").integer(0, Number.MAX_SAFE_INTEGER),
     }),
@@ -295,7 +319,9 @@ export function validateModelSelection3D(
     !selection.part &&
     !selection.outfit &&
     selection.material === undefined &&
-    !selection.blend
+    !selection.blend &&
+    !selection.uv &&
+    !selection.normal
   )
     return;
   const gltf = new DataReader(model.gltf, path);
@@ -337,7 +363,8 @@ export function validateModelSelection3D(
         `${path} Outline3D.part: unknown part "${selection.part}" in scene "${scene}"`,
       );
   }
-  if (selection.material === undefined && !selection.blend) return;
+  if (selection.material === undefined && !selection.blend && !selection.uv && !selection.normal)
+    return;
   const slot =
     selection.material === undefined ? undefined : model.materials.indexOf(selection.material);
   let found = false;
@@ -348,6 +375,10 @@ export function validateModelSelection3D(
     for (const primitive of mesh.at("primitives").list()) {
       if (slot !== undefined && primitive.at("material").value !== slot) continue;
       found = true;
+      if (selection.uv && !primitive.at("attributes").has("TEXCOORD_0"))
+        primitive.fail(`Surface3D.slot "${selection.material}" requires TEXCOORD_0`);
+      if (selection.normal && !primitive.at("attributes").has("NORMAL"))
+        primitive.fail(`Surface3D.slot "${selection.material}" requires NORMAL`);
       if (
         selection.blend &&
         node.has("extensions") &&

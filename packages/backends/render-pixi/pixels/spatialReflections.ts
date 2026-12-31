@@ -1,6 +1,7 @@
 import { Camera2D, Camera3D } from "@takten/camera";
 import { Environment3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import {
+  Render,
   effectLimits,
   RenderTarget2D,
   surfaceHandle,
@@ -9,6 +10,7 @@ import {
 } from "@takten/render";
 import { Transform3D, addTransform3D } from "@takten/transform";
 import { Effect } from "effect";
+import { measuredFrame } from "./gpuWork";
 import { check, shots } from "./report";
 import { makeApp } from "./scene";
 
@@ -18,9 +20,26 @@ async function polishedFloor() {
   let enabled = true;
   let selections = 0;
   let maxDistance = 24;
+  let inspect = false;
   const s = await makeApp(193, 129, {
     graphics3D: true,
     aa: "auto",
+    plugins: [
+      {
+        name: "reflection-inspector",
+        build(builder) {
+          builder.presentationFrame("reflection-inspection", (app) => () => {
+            if (!inspect) return;
+            const render = app.get(Render);
+            render.setViews(
+              render.views.map((view) =>
+                view.kind === "3d" ? { ...view, debugView: "ssr" } : view,
+              ),
+            );
+          });
+        },
+      },
+    ],
     ssr: () => {
       selections++;
       return enabled && { maxDistance };
@@ -109,7 +128,46 @@ async function polishedFloor() {
       first.passes - disabled.passes === 10 && repeat.passes === first.passes,
       { first, repeat, disabled },
     );
+    inspect = true;
+    app.frame(0);
+    for (let i = 0; i < 60 && render.pending; i++) {
+      await new Promise(requestAnimationFrame);
+      app.frame(0);
+    }
+    const trace = await s.pixels("display");
+    shots["spatial-reflection-inspect"] = trace.png;
+    const reflection = trace.at(96, 81);
+    check(
+      "SSR inspection exposes the reflected red panel without changing the camera policy",
+      !render.pending && reflection[0]! > 100 && reflection[1]! < 10 && trace.png !== on.png,
+      reflection,
+    );
+    inspect = false;
     enabled = true;
+    const capture = render.requestFrameDiagnostic();
+    app.frame(0);
+    const report = await measuredFrame(render, capture);
+    const view = report.spatial!.views[0]!;
+    const timing = report.passes.find((pass) => pass.gpuTimings?.hizSsr !== undefined)?.gpuTimings;
+    check(
+      "reflection telemetry matches the allocated targets and supported native stages",
+      view.targetBytes!.ssr > 0 &&
+        view.targetBytes!.hiz > 0 &&
+        view.targetBytes!.surface > 0 &&
+        view.peakSamplers! > 0 &&
+        view.peakSamplers! <= report.spatial!.caps!.maxTextureImageUnits &&
+        (report.spatial!.caps!.timestampQuery
+          ? timing?.depthNormalPrepass !== undefined &&
+            timing.opaque !== undefined &&
+            timing.postProcess !== undefined
+          : report.gpuUnavailable === "unsupported" && !timing),
+      {
+        targets: view.targetBytes,
+        peak: view.peakSamplers,
+        timing,
+        unavailable: report.gpuUnavailable,
+      },
+    );
     const beforeLoss = measure();
     await s.loseGpu();
     await Effect.runPromise(render.prepare("startup"));
@@ -217,6 +275,7 @@ async function polishedFloor() {
     world.destroyImmediate(glass);
     world.add(camera, Environment3D, {
       image: sky,
+      toneMapping: "linear",
       intensity: 0.4,
       aoStrength: 0.5,
       aoRadius: 0.5,
@@ -275,7 +334,12 @@ async function splitViews(antialias: boolean) {
         order: eye === target ? -1 : 1,
       });
     }
-    world.add(target, RenderTarget2D, { texture, width: 128, height: 96 });
+    world.add(target, RenderTarget2D, {
+      texture,
+      width: 128,
+      height: 96,
+      samples: antialias ? 4 : 1,
+    });
     world.set(inset, Camera3D, { viewportX: 0.5, viewportWidth: 0.5 });
     // Target handles have no image metadata. The fixture uses 64 for unit scale.
     s.sprite("target:mirror", 64, 48, 64, 64);
@@ -345,7 +409,7 @@ async function admission() {
       const camera = world.spawn();
       addTransform3D(world, camera, { z: 4 });
       world.add(camera, Camera3D, { order: i, viewportX: i / count, viewportWidth: 1 / count });
-      world.add(camera, Environment3D, { aoStrength: 0.5, aoRadius: 1 });
+      world.add(camera, Environment3D, { aoStrength: 0.5, aoRadius: 1, toneMapping: "linear" });
     }
     const sphere = world.spawn();
     addTransform3D(world, sphere);

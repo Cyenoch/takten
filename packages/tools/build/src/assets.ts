@@ -8,7 +8,12 @@ import {
   type OpaqueBounds,
   type OpaqueBoundsManifest,
 } from "@takten/atlas/plugin";
-import { materialTextureKind, validateTextureRegion, type TextureRegion } from "@takten/assets";
+import {
+  environmentFormat,
+  materialTextureKind,
+  validateTextureRegion,
+  type TextureRegion,
+} from "@takten/assets";
 import type { SceneData } from "@takten/scene";
 import {
   configFile,
@@ -89,10 +94,23 @@ export interface ImportedFile {
   readonly content: Blob;
   /** Game animation data from exactly the bytes used to create this descriptor. */
   readonly modelAnimation?: ModelAnimationData;
+  /** Frozen sources of a prepared model. A different target may require
+   * another encoding even when a save has already replaced the files. */
+  readonly modelInput?: {
+    readonly target: AssetTarget;
+    readonly bytes: Uint8Array<ArrayBuffer>;
+    readonly levelBytes?: Uint8Array;
+    readonly motion?: MotionDocument;
+    readonly readModelAnimation?: boolean;
+  };
   /** The exact logical GLB used to generate a display level. */
   readonly levelSource?: string;
   /** Private outputs at `<logical source>.parts/<revision>/<file>`, already converted. */
-  readonly siblings?: readonly { readonly path: string; readonly bytes: Uint8Array }[];
+  readonly siblings?: readonly {
+    readonly path: string;
+    readonly bytes: Uint8Array;
+    readonly compressed?: Uint8Array;
+  }[];
   /** What the game has to load, if the platform adds something to the name itself. */
   readonly loadAs?: string;
   /**
@@ -108,6 +126,7 @@ export interface ConvertedAsset {
 }
 
 export interface PreparedModels {
+  readonly spatialIndex?: import("./spatialLevels").SpatialIndex;
   readonly sprites?: readonly Asset[];
   readonly assets: ReadonlyMap<string, ConvertedAsset>;
   /** Game clips and controllers linked to model curves, also usable without a renderer. */
@@ -550,7 +569,10 @@ function createAssetsService(): AssetsServiceShape {
       if (!next) continue;
       const { name, compressed } = next;
       const siblingBytes =
-        next.siblings?.reduce((total, part) => total + part.bytes.byteLength, 0) ?? 0;
+        next.siblings?.reduce(
+          (total, part) => total + part.bytes.byteLength + (part.compressed?.byteLength ?? 0),
+          0,
+        ) ?? 0;
       changes.push({
         by,
         from: [path],
@@ -568,7 +590,7 @@ function createAssetsService(): AssetsServiceShape {
       };
       if (kind === "model3d") break;
     }
-    if (recipe && !changes.length) {
+    if ((recipe || environmentFormat(path)) && !changes.length) {
       throw new Error(
         `[assets] ${path}: enable @takten/media/models in takten.json to import .${extensionOf(path)} files`,
       );
@@ -664,7 +686,9 @@ function createAssetsService(): AssetsServiceShape {
     const excluded = modelExtensions();
     return assets.filter(
       ({ path }) =>
-        !excluded.has(extensionOf(path)) && (animation || !models?.animations.has(path)),
+        !excluded.has(extensionOf(path)) &&
+        !environmentFormat(path) &&
+        (animation || !models?.animations.has(path)),
     );
   };
 
@@ -947,7 +971,19 @@ function createAssetsService(): AssetsServiceShape {
           ...(scenes !== undefined && { scenes }),
           ...(i18n !== undefined && { i18n }),
         };
-        const converted = generation?.assets.get(name) ?? (await convert(name, content, context));
+        const preparedAsset = generation?.assets.get(name);
+        const input = preparedAsset?.file.modelInput;
+        let converted = preparedAsset;
+        if (input && input.target !== target) {
+          const levelBytes = input.levelBytes;
+          converted = await convert(name, new Blob([input.bytes]), {
+            ...context,
+            ...(input.motion && { motion: input.motion }),
+            ...(input.readModelAnimation && { readModelAnimation: true }),
+            ...(levelBytes && { readModelSource: async () => levelBytes }),
+          });
+        }
+        converted ??= await convert(name, content, context);
         const layers = modelUsers?.get(name);
         if (layers) await checkEffectModel(name, converted, layers);
         changes.push(...converted.changes);
@@ -972,6 +1008,15 @@ function createAssetsService(): AssetsServiceShape {
             { name: part.path, content: new Blob([new Uint8Array(part.bytes)]) },
             asset,
           );
+          if (part.compressed) {
+            const variant = compressedPath(part.path);
+            await write(
+              variant,
+              { name: variant + ".bin", content: new Blob([new Uint8Array(part.compressed)]) },
+              asset,
+            );
+            compressed.push(part.path);
+          }
         }
         await write(path, file, asset);
         if (materialTextureKind(path)) compressed.push(path);

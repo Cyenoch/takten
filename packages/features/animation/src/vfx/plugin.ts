@@ -15,7 +15,11 @@ import { createControl } from "./control";
 import { compileComposition, createPlayer, reached, type Composition } from "./player";
 import type { SpatialFactory, VfxDoc, VfxOptions, VfxStartOptions } from "./types";
 
-function checkOptions({ doc, file }: Composition, options: VfxOptions, controlled: boolean) {
+function checkOptions(
+  { doc, file, resources }: Composition,
+  options: VfxOptions,
+  controlled: boolean,
+) {
   const r = new DataReader(options, file + " play");
   const planar = doc.space === "planar";
   r.only(
@@ -26,7 +30,8 @@ function checkOptions({ doc, file }: Composition, options: VfxOptions, controlle
     "layer",
     "placementScale",
     ...(controlled ? ["anchor", "parameters"] : []),
-    ...(planar ? ["zIndex", "overrides"] : ["z"]),
+    planar ? "zIndex" : "z",
+    "overrides",
   );
   r.at("seed").integer();
   for (const key of ["x", "y", "z", "zIndex"]) r.optional(key, (v) => v.number(), 0);
@@ -34,7 +39,9 @@ function checkOptions({ doc, file }: Composition, options: VfxOptions, controlle
   r.optional("placementScale", (v) => v.number(0), 1);
   r.optional("clock", (v) => v.oneOf(["real", "scaled"]), "real");
   if (!r.has("overrides")) return;
-  const ids = doc.layers.map((layer) => layer.id);
+  const ids = doc.layers
+    .filter(({ id }) => planar || resources.graphs.programs.get(id)?.emitters[0]?.def.outputs)
+    .map(({ id }) => id);
   const overrides = r.at("overrides").only(...ids);
   for (const id of ids)
     if (overrides.has(id)) {
@@ -66,7 +73,16 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
     const handles = new Map<string, number>();
     const dependencies: number[] = [];
     for (const { source, id } of doc.layers) {
-      if ("program" in source) continue;
+      if ("program" in source) {
+        for (const profile of resources.profiles.values()) {
+          const outputs = profile.graphs.programs.get(id)?.emitters[0]?.def.outputs;
+          for (const output of outputs ?? []) {
+            if (output.kind === "mesh") dependencies.push(assets.byPath("model3d", output.model));
+            else if (output.texture) dependencies.push(assets.byPath("texture", output.texture));
+          }
+        }
+        continue;
+      }
       if ("recipe" in source || "particle" in source) {
         const effects = app.get(Particles).effects;
         const handle =
@@ -115,6 +131,27 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
       if (!options.spatial) throw new Error(file + " requires spatial effects");
       spatial ??= options.spatial(app);
       const disabled = app.tryGet(Render)?.spatial.kind === "disabled";
+      for (const { graphs, doc: profile } of resources.profiles.values()) {
+        for (const { id, source } of profile.layers) {
+          if (!("program" in source)) continue;
+          const outputs = graphs.programs.get(id)?.emitters[0]?.def.outputs;
+          if (!outputs) continue;
+          if (disabled || !spatial.bindRecipe)
+            throw new Error(file + " layer " + id + " requires spatial recipe rendering");
+          const definition =
+            (source.program.library ?? file) +
+            ".definitions." +
+            source.program.id +
+            ".recipe.outputs";
+          for (const [index, output] of outputs.entries()) {
+            if (output.kind === "mesh")
+              spatial.validate(
+                { model: output.model, slot: output.slot },
+                definition + "[" + index + "].slot",
+              );
+          }
+        }
+      }
       if (disabled || !spatial.bindProgram) {
         for (const { doc } of resources.profiles.values()) {
           for (const { source, id } of doc.layers) {
@@ -186,7 +223,7 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
     const portable = instance.resources.portable;
     if (mode === "play" && composition.doc.lifetime)
       throw new Error(composition.file + ": sustained effects require start()");
-    checkOptions(composition, input, mode === "controlled" || mode === "replay");
+    checkOptions(instance, input, mode === "controlled" || mode === "replay");
     validate(instance, input);
     if (composition.doc.space === "spatial")
       spatial!.validateLayer(input.layer ?? 0, composition.file);
@@ -262,7 +299,9 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
   let quality: ReturnType<SpatialFactory>["quality"] | undefined;
   // All plays share admission. Settle births before each window boundary, then
   // release expired windows before allowing births exactly at that instant.
-  function settleParticleBoundaries(scaledRate: number) {
+  let sampleSpatial: ((real: number, scaled: number, last: boolean) => void) | undefined;
+  function settleParticleBoundaries(real: number, scaled: number, scaledRate: number) {
+    let previous = 0;
     for (;;) {
       let fraction = Infinity;
       for (const [player, clock] of clocks) {
@@ -271,11 +310,15 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
           continue;
         fraction = Math.min(fraction, (end - clock.from) / clock.elapsed);
       }
-      if (!Number.isFinite(fraction)) return;
+      if (!Number.isFinite(fraction)) return previous;
+      fraction = Math.min(1, Math.max(previous, fraction));
       for (const [player, clock] of clocks) {
         if (!clock.elapsed || !player.usesParticles) continue;
         player.sampleBefore(clock.from + fraction * clock.elapsed, clock.scaled ? scaledRate : 1);
       }
+      const span = fraction - previous;
+      if (span > 0) sampleSpatial?.(span * real, span * scaled, false);
+      previous = fraction;
       app.get(Particles).flushControls();
       for (const [player, clock] of clocks) {
         if (!clock.elapsed || !player.usesParticles) continue;
@@ -295,7 +338,10 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
             : real;
       clock.control?.prepareAnchor(clock.elapsed, real, last);
     }
-    if (detachParticles && (!last || clocks.size > 1)) settleParticleBoundaries(scaledRate);
+    const settled =
+      detachParticles && (!last || clocks.size > 1 || sampleSpatial)
+        ? settleParticleBoundaries(real, scaled, scaledRate)
+        : 0;
     for (const [player, clock] of clocks) {
       // A newly triggered play first appears at age zero on the displayed frame.
       const first = clock.age === undefined;
@@ -309,6 +355,7 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
       if (last) player.sample(clock.age, undefined, rate);
       else if (clock.elapsed && player.usesParticles) player.sampleBefore(clock.age, rate);
     }
+    sampleSpatial?.((1 - settled) * real, (1 - settled) * scaled, last);
     if (!last && detachParticles) app.get(Particles).flushControls();
   }
   function frame(frame: FrameInfo) {
@@ -329,6 +376,8 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
             player.releaseSpatial();
       quality = spatial?.quality;
     }
+    sampleSpatial =
+      detachParticles && clocks.size ? app.get(Particles).beginSpatialFrame?.(frame) : undefined;
     if (step || app.executionPhase !== "playing") advanceClocks(step, step, true);
     else if (clocks.size) app.time.forEachFramePart(advanceClocks);
     step = 0;

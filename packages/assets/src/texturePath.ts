@@ -1,4 +1,5 @@
 import { splitReference } from "./assetPath";
+import { environmentFormat } from "./environment";
 
 export interface TextureRegionTrim {
   readonly trimX: number;
@@ -140,6 +141,7 @@ export function parseTexturePath(path: string): TexturePath {
   const { file: url, fragment } = splitReference(path);
   if (url === "") throw new Error(`[assets] texture path "${path}" has no file`);
   if (fragment === undefined) return { url };
+  if (environmentFormat(url)) throw new Error(`[assets] ${path}: HDR panoramas have no regions`);
   if (materialTextureKind(url))
     throw new Error(`[assets] ${path}: material textures have no regions`);
   const m = /^xywh=(\d+),(\d+),(\d+),(\d+)(?:&trim=(\d+),(\d+),(\d+),(\d+))?$/.exec(fragment);

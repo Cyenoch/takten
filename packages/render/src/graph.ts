@@ -32,6 +32,8 @@ export interface TransientTextureDesc extends Partial<ViewAttachment> {
   readonly height: number;
   readonly resolution: number;
   readonly format: TargetFormat;
+  /** The producer supplies the sampled image and owns its lifetime outside the graph pool. */
+  readonly external?: boolean;
   readonly mipLevelCount?: number;
   readonly arrayLayerCount?: number;
   readonly viewDimension?: "2d" | "2d-array" | "cube";
@@ -51,9 +53,12 @@ export interface RenderPassSpec {
   readonly execute: (ctx: RenderPassContext) => void;
 }
 
+type TexturePlan =
+  TransientTextureDesc | ((passes: readonly RenderPassSpec[]) => TransientTextureDesc);
+
 export interface RenderGraphBuilder {
-  /** Allocates a transient texture handle valid only within the current view execution. */
-  createTexture(debugName: string, desc: TransientTextureDesc): number;
+  /** A view-local handle. A storage callback runs once after dead-pass culling and before aliasing. */
+  createTexture(debugName: string, desc: TexturePlan): number;
   /** Declares a pass reading and writing texture handles for dead-pass culling and aliasing. */
   declarePass(spec: RenderPassSpec): void;
 }
@@ -112,7 +117,7 @@ export interface CompiledRenderGraph {
 interface PendingTexture {
   readonly handle: number;
   readonly debugName: string;
-  readonly desc: TransientTextureDesc;
+  readonly desc: TexturePlan;
 }
 
 interface PhysicalSlot {
@@ -275,7 +280,9 @@ export function buildRenderGraph(
   const textures: CompiledTransientTexture[] = [];
   for (let i = 0; i < liveTextures.length; i++) {
     const item = liveTextures[i]!;
-    const specKey = physicalSpecKey(item.pending.desc);
+    const storage = item.pending.desc;
+    const desc = typeof storage === "function" ? storage(passes) : storage;
+    const specKey = desc.external ? `external:${item.pending.handle}` : physicalSpecKey(desc);
     let assigned = -1;
     for (let s = 0; s < slots.length; s++) {
       const slot = slots[s]!;
@@ -292,7 +299,7 @@ export function buildRenderGraph(
     textures.push({
       handle: item.pending.handle,
       debugName: item.pending.debugName,
-      desc: item.pending.desc,
+      desc,
       firstPass: item.firstPass,
       lastPass: item.lastPass,
       aliasSlot: assigned,

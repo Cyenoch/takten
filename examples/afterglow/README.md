@@ -20,6 +20,7 @@ The run loops every 111 simulation steps at 60 Hz. The flight clock counts steps
 | S     | Solo each output in turn, then restore all. Hidden copies retain their budget and history. |
 | V     | Toggle the opposing camera.                                                                |
 | C     | Remove or restore the second hit at the same age.                                          |
+| B     | Fire 25 spatial embers from each bank. Press again to cancel the tails and repeat.         |
 | M     | Swap the copper skin for the mirrored jade skin.                                           |
 
 On Web, append `?at=0.65&tier=high&webgl2` to hold the overlap. Omit `webgl2` to request WebGPU with WebGL2 fallback. The top readout reports the active backend, tier, local time, draws and rejected copies. Add `&single`, `&correct` or `&overload` to reproduce the controls.

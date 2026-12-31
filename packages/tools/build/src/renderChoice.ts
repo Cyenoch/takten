@@ -14,6 +14,7 @@ export function rendererModules(configured: ConfiguredGame): Required<RendererMo
     graphics3D: configured.graphics3D === true,
     webGPU: configured.pixiRender.some(({ backend }) => backend === "webgpu"),
     ssr: configured.pixiRender.some(({ ssr }) => ssr === true),
+    ssil: configured.pixiRender.some(({ ssil }) => ssil === true),
     fxaa: configured.fxaa === true,
     smaa: configured.smaa === true,
   };

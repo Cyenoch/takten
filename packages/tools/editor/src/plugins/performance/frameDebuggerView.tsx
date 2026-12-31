@@ -512,6 +512,12 @@ function SnapshotSections({
                       {formatOptionalMs(pass.cpuMs)}
                     </td>
                     <td
+                      title={
+                        pass.gpuTimings &&
+                        Object.entries(pass.gpuTimings)
+                          .map(([stage, ms]) => stage + " " + formatOptionalMs(ms) + " ms")
+                          .join("\n")
+                      }
                       data-selectable={pass.gpuMs !== undefined ? "true" : undefined}
                       {...stylex.props(
                         styles.numCell,

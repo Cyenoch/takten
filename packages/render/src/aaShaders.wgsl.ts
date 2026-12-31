@@ -1,16 +1,12 @@
-// Shared browser and native display filters. See aaNotices.ts.
-const OUTPUT = `fn displayColor(color: vec4f, position: vec2f) -> vec4f {
-  let noise = fract(52.9829189 * fract(dot(position, vec2f(0.06711056, 0.00583715))));
-  let rgb = color.rgb + (noise - 0.5) * passValues.uDither * color.a;
-  return vec4f(clamp(rgb, vec3f(0.0), vec3f(color.a)), color.a);
-}`;
+import { DEBAND_WGSL } from "./optics.wgsl";
 
+// Shared browser and native display filters. See aaNotices.ts.
 declare const ENGINE_FXAA: boolean | undefined;
 declare const ENGINE_SMAA: boolean | undefined;
 
 export const FXAA_WGSL =
   typeof ENGINE_FXAA === "undefined" || ENGINE_FXAA
-    ? `${OUTPUT}
+    ? `${DEBAND_WGSL}
 fn contrastAt(uv: vec2f) -> vec2f {
   let c = textureSampleLevel(uTexture, uTextureSampler, uv, 0.0);
   return vec2f(dot(c.rgb, vec3f(0.299, 0.587, 0.114)), c.a);
@@ -73,7 +69,7 @@ fn antialias(uv: vec2f) -> vec4f {
   return textureSampleLevel(uTexture, uTextureSampler, finalUv, 0.0);
 }
 @fragment fn mainFragment(in: PassOut) -> @location(0) vec4f {
-  return displayColor(antialias(in.vUv), in.position.xy);
+  return tkDeband(antialias(in.vUv), floor(in.vUv * vec2f(textureDimensions(uTexture))) + 0.5, passValues.uDither);
 }`
     : "";
 
@@ -201,7 +197,7 @@ fn diagonalWeights(p: vec2f, west: f32) -> vec2f {
 
 export const SMAA_BLEND_WGSL =
   typeof ENGINE_SMAA === "undefined" || ENGINE_SMAA
-    ? `${OUTPUT}
+    ? `${DEBAND_WGSL}
 @fragment fn mainFragment(in: PassOut) -> @location(0) vec4f {
   let pixel = 1.0 / vec2f(textureDimensions(uTexture));
   let dx = vec2f(pixel.x, 0.0);
@@ -220,6 +216,6 @@ export const SMAA_BLEND_WGSL =
     let b = textureSampleLevel(uTexture, uTextureSampler, in.vUv - axis * strength.y, 0.0);
     color = mix(a, b, strength.y / (strength.x + strength.y));
   }
-  return displayColor(color, in.position.xy);
+  return tkDeband(color, floor(in.vUv * vec2f(textureDimensions(uTexture))) + 0.5, passValues.uDither);
 }`
     : "";

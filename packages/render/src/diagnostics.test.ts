@@ -14,6 +14,7 @@ import {
   RenderBase,
   view3D,
   headlessRender,
+  rankSpatialGroups,
   summarizeRenderDiagnostic,
   type RenderFrameDiagnostic,
 } from "./index";
@@ -46,6 +47,39 @@ class ProbeRender extends RenderBase {
 }
 
 describe("RenderFrameDiagnostic contract & summarizeRenderDiagnostic", () => {
+  test("inspection ranks submitted rows independently and keeps the capture in submission order", () => {
+    const base = { instances: 4, capacity: 4, reallocations: 0 };
+    const batches = [
+      { ...base, key: "z", draws: 2, uploadedBytes: 0, fallback: "skinning" },
+      { ...base, key: "b", draws: 1, uploadedBytes: 128, model: "house.glb" },
+      { ...base, key: "a", draws: 1, uploadedBytes: 128 },
+      { ...base, key: "culled", draws: 0, uploadedBytes: 512 },
+      { ...base, key: "c", draws: 1, uploadedBytes: 256 },
+    ];
+    const view = {
+      world: "presentation" as const,
+      camera: 7,
+      seat: 1,
+      target: 42,
+      refreshed: true,
+      batches,
+    };
+    const result = rankSpatialGroups(view);
+    expect(result.byDraws.map((row) => row.key)).toEqual(["z", "a", "b", "c"]);
+    expect(result.byUploadedBytes.map((row) => row.key)).toEqual(["c", "a", "b"]);
+    expect(result.byDraws[0]).toMatchObject({ fallback: "skinning", draws: 2 });
+    expect(result.byUploadedBytes[2]).toMatchObject({ model: "house.glb", instances: 4, draws: 1 });
+    expect(batches.map((row) => row.key)).toEqual(["z", "b", "a", "culled", "c"]);
+    expect(rankSpatialGroups({ ...view, refreshed: false })).toMatchObject({
+      world: "presentation",
+      camera: 7,
+      seat: 1,
+      target: 42,
+      byDraws: [],
+      byUploadedBytes: [],
+    });
+  });
+
   test("a capture checks the frame, displayed game camera, step and device at submission", () => {
     const app = buildTestApp(createApp());
     const render = new ProbeRender(DEFAULT_LAYERS, { width: 80, height: 60, pixelRatio: 1 });
@@ -206,6 +240,24 @@ describe("RenderFrameDiagnostic contract & summarizeRenderDiagnostic", () => {
     ledger.create({ resourceClass: "buffer", owner: "lights", bytes: 8 });
     expect(ledger.snapshot().estimatedPeakBytes).toBe(8);
     expect(emptyRenderResources().estimatedPeakBytes).toBeUndefined();
+  });
+
+  test("only the last collector resets indirect draws and releases texture upload details", () => {
+    const render = new ProbeRender(DEFAULT_LAYERS, { width: 80, height: 60, pixelRatio: 1 });
+    const stats = render.stats;
+    const first = render.collectStats();
+    const second = render.collectStats();
+    const uploads = [{ owner: "atlas", bytes: 64, id: 1 }];
+    Object.assign(stats, { draws: 3, indirectDraws: 2, uploadBytes: 64, textureUploads: uploads });
+    first();
+    first();
+    expect(stats.indirectDraws).toBe(2);
+    expect(stats.textureUploads).toBe(uploads);
+    second();
+    expect(render.stats).toBe(stats);
+    expect(stats.indirectDraws).toBe(0);
+    expect(stats).not.toHaveProperty("textureUploads");
+    expect(Object.values(stats).every((value) => value === 0)).toBe(true);
   });
 
   test("steady-state frames do not arm or allocate diagnostics unless requested", () => {

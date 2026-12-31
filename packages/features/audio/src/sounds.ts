@@ -88,10 +88,32 @@ interface LayerPool {
   readonly pool: Pool;
 }
 
+function clipsFor(path: string, others: Variation["others"] = []) {
+  return [path, ...others].map((clip) => {
+    const { path: file, weight = 1 } = typeof clip === "string" ? { path: clip } : clip;
+    if (!(Number.isFinite(weight) && weight > 0)) {
+      throw new Error(`[audio] others of "${path}": "${file}" has weight ${weight}`);
+    }
+    return { file, weight };
+  });
+}
+
+/** File dependencies of the same pools the mixer can select. No voice or asset handles. */
+export function soundPoolPaths(path: string, config: SoundConfig = {}) {
+  const { layers, others } = config;
+  if (layers && (!layers.length || others?.length))
+    throw new Error("[audio] " + path + ": supply nonempty layers with others on each layer");
+  const clips = layers
+    ? layers.flatMap((layer) => clipsFor(layer.path, layer.others))
+    : clipsFor(path, others);
+  return [...new Set(clips.map((clip) => clip.file))];
+}
+
 function makePool(
   assets: AssetsApi,
   path: string,
   { others = [], pitch = SAME, volume = SAME }: Variation,
+  cue?: number,
 ): Pool {
   const [minPitch, maxPitch] = pitch;
   if (!(
@@ -115,13 +137,10 @@ function makePool(
       `[audio] volume of "${path}": must be [low, high] with 0 <= low <= high, got [${minVolume}, ${maxVolume}]`,
     );
   }
-  const clips = [path, ...others].map((clip) => {
-    const { path: file, weight = 1 } = typeof clip === "string" ? { path: clip } : clip;
-    if (!(Number.isFinite(weight) && weight > 0)) {
-      throw new Error(`[audio] others of "${path}": "${file}" has weight ${weight}`);
-    }
-    return { sound: assets.byPath("sound", file), weight };
-  });
+  const clips = clipsFor(path, others).map(({ file, weight }) => ({
+    sound: cue ?? assets.byPath("sound", file),
+    weight,
+  }));
   return {
     clips,
     pitch,
@@ -180,7 +199,7 @@ export class SoundTable {
         group,
         rise,
       } = config;
-      const id = assets.byPath("sound", path);
+      const id = assets.declare("sound", path);
       if (config.acoustics) {
         checkProfile(path, config.acoustics);
         this.profiles.set(id, config.acoustics);
@@ -241,7 +260,11 @@ export class SoundTable {
         this.layers.set(id, layers);
         if (layers.some(({ layer }) => layer.occluded !== undefined)) this.conditional.add(id);
       }
-      this.pools.set(id, makePool(assets, path, { others, pitch, volume }));
+      // A layered cue has a common pitch and volume, but only its layers can play.
+      this.pools.set(
+        id,
+        makePool(assets, path, { others, pitch, volume }, config.layers ? id : undefined),
+      );
     }
   }
 

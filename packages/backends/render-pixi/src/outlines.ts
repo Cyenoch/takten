@@ -170,14 +170,33 @@ export class Outlines {
     const { texture, anchor } = sprite;
     const { minX, minY, maxX, maxY } = sprite.visualBounds;
     const { width, height } = texture.orig;
+    const { trim } = texture;
+    let left = minX,
+      right = maxX,
+      top = minY,
+      bottom = maxY;
+    if (trim) {
+      // OutlineNode samples from the first texel centre to the last. Map each cropped
+      // margin back through that original span so trimming never stretches the outline.
+      const pixel = 1 / texture.source.resolution;
+      if (trim.width > pixel) {
+        const scale = pixel / (width - pixel);
+        left += trim.x * scale;
+        right -= (width - trim.x - trim.width) * scale;
+      }
+      if (trim.height > pixel) {
+        const scale = pixel / (height - pixel);
+        top += trim.y * scale;
+        bottom -= (height - trim.y - trim.height) * scale;
+      }
+    }
     const { positions, uvs } = this.quad;
     for (let i = 0; i < 4; i++) {
-      const x = i === 0 || i === 3 ? minX : maxX;
-      const y = i < 2 ? minY : maxY;
-      positions[2 * i] = x;
-      positions[2 * i + 1] = y;
-      uvs[2 * i] = x / width + anchor.x;
-      uvs[2 * i + 1] = y / height + anchor.y;
+      const atLeft = i === 0 || i === 3;
+      positions[2 * i] = atLeft ? left : right;
+      positions[2 * i + 1] = i < 2 ? top : bottom;
+      uvs[2 * i] = (atLeft ? minX : maxX) / width + anchor.x;
+      uvs[2 * i + 1] = (i < 2 ? minY : maxY) / height + anchor.y;
     }
     this.show(e, this.quad, texture, drawn, m, reach, e);
   }

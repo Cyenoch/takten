@@ -13,6 +13,7 @@ import {
   VisibilityRange3D,
   Fog3D,
   Sky3D,
+  ReflectionProbe3D,
   Billboard3D,
   Environment3D,
   Light3D,
@@ -101,23 +102,30 @@ function renderer(backend: SpatialDevice["backend"] = "webgl2") {
 }
 
 function setup(
-  storage: "simulation" | "presentation" = "simulation",
+  storage: "simulation" | "presentation" | "preview" = "simulation",
   maxEntities = 8,
   terrain?: Readonly<Record<string, Heightfield3D>>,
   textureOf: (handle: number) => PixiTexture | undefined = () => PixiTexture.WHITE,
   backend: SpatialDevice["backend"] = "webgl2",
   terrainMaterial?: SurfaceProgram,
 ) {
+  const builder = createApp({ maxEntities, presentationEntities: Math.max(maxEntities, 8) })
+    .use(transformPlugin)
+    .use(assetsPlugin)
+    .use(spritePlugin)
+    .use(cameraPlugin)
+    .use(
+      graphics3D({
+        storage: storage === "preview" ? "presentation" : storage,
+        terrain,
+        terrainMaterial,
+      }),
+    )
+    .use(animationPlugin())
+    .use(particlesPlugin())
+    .use(headlessRender());
   const app = buildTestApp(
-    createApp({ maxEntities, presentationEntities: Math.max(maxEntities, 8) })
-      .use(transformPlugin)
-      .use(assetsPlugin)
-      .use(spritePlugin)
-      .use(cameraPlugin)
-      .use(graphics3D({ storage, terrain, terrainMaterial }))
-      .use(animationPlugin())
-      .use(particlesPlugin())
-      .use(headlessRender()),
+    storage === "preview" ? builder.includePresentationComponentsInPreview() : builder,
   );
   const hidden = new Set<EntityId>();
   let loss: (() => void) | undefined;
@@ -505,6 +513,10 @@ test("invalid particle presentation parameters identify the emitter before publi
     flipbookCols: 0,
     flipbookRows: 1.5,
     flipbookFrame: Infinity,
+    flowMap: 0,
+    flowStrength: -1,
+    wrap: 2,
+    forwardScatter: NaN,
     flipbookBlend: true,
   })) {
     expect(() => bindParticles3D(app, rows, [{ kind: "billboard", [key]: value }])).toThrow(
@@ -530,7 +542,7 @@ test("invalid particle presentation parameters identify the emitter before publi
   spatial.dispose();
 });
 
-test("one drawable admits a smoke batch, samples the full age range and retires it on seek", () => {
+test("one batch admits a smoke binding, samples the full age range and retires it on seek", () => {
   const { app, spatial } = setup();
   const render = app.get(Render);
   render.setQuality("low");
@@ -541,18 +553,24 @@ test("one drawable admits a smoke batch, samples the full age range and retires 
     worldPosition: (i: number) => ({ x: 0, y: 0, z: (i - 100) * 0.01 }),
     value: (field: string, i: number) => (field === "opacity" ? (i + 1) / count : 0),
   };
-  bindParticles3D(app, rows, [
-    { kind: "billboard", opacity: "opacity", drawableShare: 0.25 },
-    { kind: "quad" },
-  ]);
-  render.effectUsage.drawables = effectLimits.low.drawables - 1;
+  bindParticles3D(app, rows, [{ kind: "billboard", opacity: "opacity" }]);
+  bindParticles3D(app, { ...rows, emitter: "overflow" }, [{ kind: "quad" }]);
+  render.effectUsage.instances = effectLimits.low.instances - count;
+  render.effectUsage.batches = effectLimits.low.batches - 1;
   spatial.beginFrame(1);
   const { scene } = spatial.prepareView(view);
   expect(spatial.measure().particleOutputs.layers).toEqual([
     { kind: "billboard", layer: 0, emitter: "smoke", requested: 200, admitted: 200 },
-    { kind: "quad", layer: 0, emitter: "smoke", requested: 200, admitted: 0, reason: "drawables" },
+    {
+      kind: "quad",
+      layer: 0,
+      emitter: "overflow",
+      requested: 200,
+      admitted: 0,
+      reason: "instances",
+    },
   ]);
-  expect(scene.children).toHaveLength(1);
+  expect(scene.children.filter((m) => m.visible)).toHaveLength(1);
   const smoke = scene.children[0]!;
   if (!(smoke instanceof InstancedMesh)) throw new Error("missing instanced smoke");
   expect(smoke.count).toBe(200);
@@ -595,6 +613,33 @@ test("one drawable admits a smoke batch, samples the full age range and retires 
   spatial.beginFrame(1);
   expect(released).toBe(2);
   expect(scene.children).toHaveLength(0);
+  spatial.dispose();
+});
+
+test("a glass split spends the remaining batch in one view without dropping the other view's rows", () => {
+  const { app, spatial } = setup();
+  const render = app.get(Render);
+  render.setQuality("low");
+  render.effectUsage.batches = 31;
+  const rows = {
+    emitter: "fog",
+    count: 3,
+    worldPosition: (i: number) => ({ x: i === 2 ? 100 : 0, y: 0, z: i - 0.5 }),
+    value: () => 0,
+  };
+  bindParticles3D(app, rows, [{ kind: "billboard" }]);
+  const glass = app.world.spawn();
+  addTransform3D(app.world, glass);
+  app.world.add(glass, Primitive3D, { kind: "plane", layer: 1 });
+  app.world.add(glass, Surface3D, { alphaMode: "blend", opacity: 0.5 });
+  app.world.flush();
+  spatial.beginFrame(1);
+  spatial.prepareView({ ...view, layerMask: 3 });
+  expect(spatial.particleVisibility()).toMatchObject([
+    { admitted: 3, culled: 1, dropped: 1, reason: "batches" },
+  ]);
+  spatial.prepareView({ ...view, layerMask: 1 });
+  expect(spatial.particleVisibility()).toMatchObject([{ admitted: 3, culled: 1, dropped: 0 }]);
   spatial.dispose();
 });
 
@@ -658,7 +703,7 @@ test("impact lights and individually drawn quads take the available tier budget 
     { kind: "light", emitter: "impact", layer: 0, requested: 24, admitted: 2, reason: "limit" },
     { kind: "quad", emitter: "impact", layer: 0, requested: 24, admitted: 24 },
     { kind: "light", emitter: "ambient", layer: 0, requested: 24, admitted: 0, reason: "lights" },
-    { kind: "quad", emitter: "ambient", layer: 0, requested: 24, admitted: 8, reason: "drawables" },
+    { kind: "quad", emitter: "ambient", layer: 0, requested: 24, admitted: 8, reason: "batches" },
   ]);
   spatial.dispose();
 });
@@ -720,9 +765,9 @@ test("a presentation camera excludes only its own target and uses the current de
   spatial.beginFrame(1);
   expect([...spatial.reads(main)]).toEqual([target]);
   expect([...spatial.reads({ ...main, layerMask: 1 })]).toEqual([]);
-  const { scene, exposure, filmic } = spatial.prepareView(main, target);
+  const { scene, exposure, toneMapping } = spatial.prepareView(main, target);
   expect(exposure).toBe(2);
-  expect(filmic).toBe(true);
+  expect(toneMapping).toBe("aces");
   const mesh = scene.children.find((child) => child instanceof Mesh)!;
   const light = scene.children.find((child) => child instanceof DirectionalLight)!;
   expect(mesh.visible).toBe(false);
@@ -925,7 +970,17 @@ test("one tinted instance column keeps independent colors through edits", () => 
 });
 
 test("opposing views refit a sealed interior and batch only its visible members after recovery", () => {
-  const { visuals: w, spatial, app, device, map } = setup("presentation", 32);
+  let ready = true;
+  const {
+    visuals: w,
+    spatial,
+    app,
+    device,
+    map,
+    materials,
+  } = setup("presentation", 32, undefined, (handle) =>
+    ready || handle !== 12 ? PixiTexture.WHITE : undefined,
+  );
   const zone = w.spawn();
   addTransform3D(w, zone, { scaleX: 4, scaleY: 4, scaleZ: 4 });
   const wall = (x: number, y: number, z: number) => {
@@ -939,6 +994,7 @@ test("opposing views refit a sealed interior and batch only its visible members 
       scaleZ: z ? 0.2 : 4.1,
     });
     w.add(id, Primitive3D, { layer: 1 });
+    w.add(id, Surface3D, { texture: 11, normalMap: 12, emissiveMap: 13 });
     return id;
   };
   const front = wall(0, 0, 2);
@@ -967,8 +1023,10 @@ test("opposing views refit a sealed interior and batch only its visible members 
   w.add(camera, Sky3D, { image: texture, intensity: 0.5 });
   const outside = { ...view, camera, cameraWorld: w };
   const inside = { ...view, cameraWorld: w, pose: affine3D.identity() };
-  const check = (v: typeof inside, visible: boolean) => {
-    const { scene } = spatial.prepareView(v);
+  const reverse = { ...inside, pose: { ...inside.pose, m00: -1, m22: -1, m23: -5 } };
+  const above = { ...inside, pose: { ...inside.pose, m13: 5, m11: 0, m12: 1, m21: -1, m22: 0 } };
+  const check = (v: typeof inside, visible: boolean, destination?: number) => {
+    const { scene } = spatial.prepareView(v, destination);
     const draws = scene.children.filter(
       (child) =>
         child.visible &&
@@ -984,12 +1042,64 @@ test("opposing views refit a sealed interior and batch only its visible members 
   spatial.beginFrame(1);
   check(outside, false);
   check(inside, true);
+  check(above, false);
   check(outside, false);
   device.lose();
   device.renderer = renderer();
   spatial.beginFrame(1);
   check(inside, true);
+  check(above, false);
   check(outside, false);
+  const door = w.spawn();
+  w.add(door, Opening3D, { from: zone, face: "back", width: 0.25 });
+  spatial.beginFrame(1);
+  check(outside, false);
+  check(reverse, true);
+  check(outside, true, 11);
+  expect(spatial.selection.unsealedInteriors).toBe(1);
+  ready = false;
+  check(outside, true);
+  ready = true;
+  check(outside, false);
+  expect(spatial.selection.unsealedInteriors).toBe(0);
+  for (const alphaMode of ["mask", "blend", "hash"] as const) {
+    w.set(front, Surface3D, { alphaMode, alphaCutoff: 0 });
+    spatial.beginFrame(1);
+    check(outside, true);
+  }
+  w.set(front, Surface3D, { alphaMode: "opaque", opacity: 0.75 });
+  spatial.beginFrame(1);
+  check(outside, true);
+  w.set(front, Surface3D, { opacity: 1 });
+  w.add(front, SurfaceOverride3D, { fields: SurfaceField.Opacity, opacity: 0.5 });
+  spatial.beginFrame(1);
+  check(outside, true);
+  w.remove(front, SurfaceOverride3D);
+  w.set(front, Surface3D, { kind: "physical", transmission: 0.6 });
+  spatial.beginFrame(1);
+  check(outside, true);
+  w.set(front, Surface3D, { kind: "standard", transmission: 0, side: "back" });
+  spatial.beginFrame(1);
+  check(outside, true);
+  w.set(front, Surface3D, { side: "front" });
+  w.add(front, Cutaway3D);
+  spatial.beginFrame(1);
+  check(outside, true);
+  w.remove(front, Cutaway3D);
+  for (const discards of [false, true]) {
+    const shader = {
+      ...fieldProgram,
+      sourceHash: discards ? "perforated" : "solid",
+      spatial: { ...fieldProgram.spatial, discards },
+    };
+    w.set(front, Surface3D, { shader: surfaceHandle(shader) });
+    materials
+      .bind({ world: "presentation", entity: front }, shader)
+      .commit({ uniforms: { gain: 1 } });
+    spatial.beginFrame(1);
+    check(outside, discards);
+  }
+  w.set(front, Surface3D, { shader: 0 });
   w.set(front, Transform3D, { x: 12 });
   app.frame(0);
   spatial.beginFrame(1);
@@ -1018,6 +1128,68 @@ test("sky and lighting skip only the camera's writing attachment", () => {
   spatial.prepareView(outside, sky);
   expect(scene.background).toBeNull();
   expect(scene.environment).toBeNull();
+  visuals.set(camera, Sky3D, { yaw: 0.75, intensity: 2 });
+  visuals.set(camera, Environment3D, { sourceMode: "sky", image: ibl, intensity: 0.25 });
+  expect([...spatial.reads(outside)]).toEqual([sky]);
+  spatial.prepareView(outside, ibl);
+  expect(scene.background).toBe(map);
+  expect(scene.environment).toBe(map);
+  expect(scene.environmentRotation.y).toBe(0.75);
+  expect(scene.environmentIntensity).toBe(0.5);
+  spatial.prepareView(outside, sky);
+  expect(scene.environment).toBeNull();
+  expect(scene.background).toBeNull();
+  visuals.remove(camera, Sky3D);
+  expect([...spatial.reads(outside)]).toEqual([]);
+  spatial.prepareView(outside);
+  expect(scene.environment).toBeNull();
+  spatial.dispose();
+  map.dispose();
+});
+
+test("a merged edit view reads reflection probes and visibility from the same World", () => {
+  const { world, hidden, assets, spatial, map } = setup("preview");
+  const image = targetTexture(assets, "workshop");
+  const probe = world.spawn();
+  addTransform3D(world, probe);
+  world.add(probe, ReflectionProbe3D, { image });
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([image]);
+  hidden.add(probe);
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([]);
+  spatial.dispose();
+  map.dispose();
+});
+
+test("a local probe tracks live targets by layer, respects the writing attachment and retires on removal", () => {
+  const { app, visuals, assets, spatial, map } = setup("presentation");
+  const image = targetTexture(assets, "atrium");
+  const probe = visuals.spawn();
+  addTransform3D(visuals, probe);
+  visuals.add(probe, ReflectionProbe3D, { image, layer: 1 });
+  const panel = visuals.spawn();
+  addTransform3D(visuals, panel);
+  visuals.add(panel, Primitive3D);
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([image]);
+  expect([...spatial.reads({ ...view, layerMask: 1 })]).toEqual([]);
+  expect(spatial.prepareView(view, image).scene.environment).toBeNull();
+  visuals.set(probe, ReflectionProbe3D, { enabled: false });
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([]);
+  visuals.set(probe, ReflectionProbe3D, { enabled: true });
+  visuals.set(probe, Transform3D, { scaleZ: 0 });
+  app.frame(0);
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([]);
+  visuals.set(probe, Transform3D, { scaleZ: 2 });
+  app.frame(0);
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([image]);
+  visuals.destroyImmediate(probe);
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([]);
   spatial.dispose();
   map.dispose();
 });
@@ -1174,25 +1346,48 @@ test("baked sun requires one visible directional source above the horizon and a 
   map.dispose();
 });
 
-test("local light limits include deterministic priority and reset for each camera", () => {
+test("a particle and 49 local lights share four stable slots in each camera", () => {
   const { world, app, spatial } = setup("simulation", 64);
   app.get(Render).setQuality("low");
-  const ids = Array.from({ length: 50 }, (_, i) => {
+  const ids = Array.from({ length: 49 }, (_, i) => {
     const id = world.spawn();
-    addTransform3D(world, id, { z: i * 0.01 });
+    addTransform3D(world, id, { z: i < 46 ? i * 0.01 : 0.5 });
     world.add(id, Light3D, { kind: "point", priority: i === 0 ? 1 : 0 });
     return id;
   });
-  spatial.beginFrame(1);
-  const ranks = (v: typeof view) =>
-    spatial
-      .prepareView(v)
-      .scene.children.filter((o) => o.visible && o instanceof PointLight)
-      .map((o) => o.userData.entity);
-  expect(ranks(view)).toEqual([ids[0], ...ids.slice(-3)]);
+  const effects = app.get(Particles).programScene();
+  const play = effects.play(
+    "spark",
+    compileParticleProgram({
+      emitters: [{ id: "glint", capacity: 1, lifetime: 1, bursts: [{ at: 0, count: 1 }] }],
+    }),
+  );
+  bindParticles3D(app, play.view("glint"), [{ kind: "light", limit: 1, intensity: 10, range: 2 }]);
+  effects.sample(0);
+  app.frame(0);
+  spatial.beginFrame(1, [view]);
+  const ranks = (v: typeof view) => {
+    const capture = (spatial.lighting = new SpatialLightingCapture(v, undefined, 128, 64, {}));
+    const picture = spatial.prepareView(v);
+    const lights = capture.report.lights;
+    expect(lights).toHaveLength(50);
+    const admitted = lights.filter((entry) => entry.decision === "admitted");
+    expect(picture.scene.children.filter((o) => o.visible && o instanceof PointLight)).toHaveLength(
+      admitted.length,
+    );
+    return admitted.map((entry) => (entry.domain === 2 ? entry.emitter : entry.entity));
+  };
+  const winners = [ids[0], "glint", ids[46], ids[47]];
+  expect(ranks(view)).toEqual(winners);
   expect(spatial.selection.omittedLights).toBe(46);
+  expect(spatial.measure().particleOutputs.layers).toEqual([
+    { kind: "light", emitter: "glint", layer: 0, requested: 1, admitted: 1 },
+  ]);
+  const reverse = { ...view, pose: { ...view.pose, m00: -1, m22: -1, m23: -5 } };
+  expect(ranks(reverse)).toEqual([ids[0], "glint", ids[1], ids[2]]);
   expect(ranks({ ...view, layerMask: 0 })).toEqual([]);
-  expect(ranks(view)).toEqual([ids[0], ...ids.slice(-3)]);
+  expect(ranks(view)).toEqual(winners);
+  expect(ranks(reverse)).toEqual([ids[0], "glint", ids[1], ids[2]]);
   spatial.dispose();
 });
 
@@ -1307,6 +1502,69 @@ test("expanded and reference views admit the same lights independently of compac
     expect(visible("auto")).toEqual(ids.slice(-compact));
     expect(visible("direct")).toEqual(ids.slice(-expanded));
   }
+  spatial.dispose();
+});
+
+test("area lights rank visible panels independently of local and shadow budgets per view", () => {
+  const { app, world, spatial } = setup("simulation", 24);
+  const fixtures = Array.from({ length: 10 }, (_, i) => {
+    const id = world.spawn();
+    addTransform3D(world, id, { z: 1 });
+    world.add(id, Light3D, { kind: "rectArea", castShadow: true });
+    if (i === 9) world.set(id, Light3D, { priority: 1 });
+    return id;
+  });
+  world.set(fixtures[8]!, Light3D, { width: 4 });
+  world.set(fixtures[7]!, Transform3D, { z: 3.5 });
+  world.set(fixtures[6]!, Light3D, { intensity: 0 });
+  world.set(fixtures[5]!, Light3D, { layer: 1, priority: 2 });
+  // Its long axis crosses the edge when horizontal, but misses when rolled upright.
+  world.set(fixtures[4]!, Light3D, { width: 4, height: 0.25, priority: 3 });
+  world.set(fixtures[4]!, Transform3D, { x: 3, qz: Math.SQRT1_2, qw: Math.SQRT1_2 });
+  const bulb = world.spawn();
+  addTransform3D(world, bulb);
+  world.add(bulb, Light3D, { kind: "point" });
+  const admitted = (tier: "low" | "medium" | "high", layerMask = 1) => {
+    app.get(Render).setQuality(tier);
+    const shot = { ...view, layerMask };
+    spatial.lighting = new SpatialLightingCapture(shot, undefined, 128, 64, {});
+    const { scene } = spatial.prepareView(shot);
+    const { lights } = spatial.lighting.report;
+    expect(lights.find((l) => l.entity === bulb)?.decision).toBe("admitted");
+    expect(scene.children.some((light) => light.castShadow)).toBe(false);
+    return lights
+      .filter((l) => l.kind === "rectArea" && l.decision === "admitted")
+      .map((l) => l.entity);
+  };
+  spatial.beginFrame(1);
+  expect(admitted("low")).toEqual([]);
+  expect(spatial.selection.omittedLights).toBe(7);
+  expect(spatial.selection.culledLights).toBe(1);
+  expect(admitted("medium")).toEqual([fixtures[9]!, fixtures[7]!, fixtures[8]!, fixtures[0]!]);
+  expect(spatial.selection.omittedLights).toBe(3);
+  expect(admitted("medium", 3)).toEqual([fixtures[5]!, fixtures[9]!, fixtures[7]!, fixtures[8]!]);
+  expect(admitted("high", 3)).toHaveLength(8);
+  spatial.endFrame();
+  world.set(fixtures[4]!, Transform3D, { qz: 0, qw: 1 });
+  spatial.beginFrame(1);
+  expect(admitted("high", 3)[0]).toBe(fixtures[4]);
+  expect(spatial.selection.omittedLights).toBe(1);
+  spatial.dispose();
+});
+
+test("rectangular light dimensions fail at synchronization with the owning entity and field", () => {
+  const { world, spatial } = setup();
+  const id = world.spawn();
+  addTransform3D(world, id);
+  world.add(id, Light3D, { kind: "rectArea" });
+  for (const field of ["width", "height"] as const) {
+    for (const value of [0, -1, NaN, Infinity]) {
+      world.setField(id, Light3D, field, value);
+      expect(() => spatial.beginFrame(1)).toThrow("entity " + id + " Light3D." + field);
+    }
+    world.setField(id, Light3D, field, 1);
+  }
+  spatial.beginFrame(1);
   spatial.dispose();
 });
 
@@ -1478,10 +1736,89 @@ test("retiring the final spatial view releases the previous frame's lighting and
   spatial.beginFrame(1, []);
   spatial.endFrame();
   expect(!!lightingView(scene)).toBe(false);
+  expect(scene.children.some((root) => root instanceof PointLight)).toBe(false);
   spatial.beginFrame(1, [view]);
   spatial.prepareView(view);
   expect(lightingView(scene)?.admitted?.map((light) => light.userData.entity)).toEqual([lamp]);
   expect(lightingView(scene)?.diagnostic).toBeUndefined();
+  spatial.dispose();
+});
+
+test("pausing every camera keeps live drawables warm until removal or device loss", () => {
+  const { world, spatial, device } = setup();
+  const box = (x: number) => {
+    const entity = world.spawn();
+    addTransform3D(world, entity, { x });
+    world.add(entity, Primitive3D);
+    world.add(entity, Surface3D, { kind: "physical", clearcoat: 0.5 });
+    return entity;
+  };
+  const draw = () => {
+    spatial.beginFrame(1, [view]);
+    const { scene } = spatial.prepareView(view);
+    spatial.endFrame();
+    return scene.children.find(
+      (node) => node.visible && node instanceof InstancedMesh,
+    ) as InstancedMesh;
+  };
+  const idle = () => {
+    spatial.beginFrame(1, [], "current", [{ view, state: "paused" }]);
+    spatial.endFrame();
+  };
+  const left = box(-1);
+  const right = box(1);
+  const batch = draw();
+  const material = batch.material as MeshStandardMaterial;
+  let released = 0;
+  material.addEventListener("dispose", () => released++);
+  for (let frame = 0; frame < 6; frame++) idle();
+  expect(released).toBe(0);
+  const resumed = draw();
+  expect(resumed).toBe(batch);
+  expect(resumed.material).toBe(material);
+  world.remove(left, Primitive3D);
+  world.destroyImmediate(right);
+  const replacement = box(1);
+  expect(entitySlot(replacement)).toBe(entitySlot(right));
+  idle();
+  expect(released).toBe(1);
+  expect(batch.parent).toBeNull();
+  world.add(left, Primitive3D);
+  const next = draw();
+  expect(next).not.toBe(batch);
+  idle();
+  device.lose();
+  expect(next.parent).toBeNull();
+  const restored = draw();
+  expect(restored).not.toBe(next);
+  spatial.beginFrame(1, []);
+  spatial.endFrame();
+  expect(restored.parent).toBeNull();
+  spatial.dispose();
+  expect(released).toBe(1);
+});
+
+test("paused meshes do not keep a retired particle batch alive", () => {
+  const { app, world, spatial } = setup();
+  const panel = world.spawn();
+  addTransform3D(world, panel);
+  world.add(panel, Primitive3D, { kind: "plane" });
+  const rows = {
+    count: 2,
+    worldPosition: () => ({ x: 0, y: 0, z: 0 }),
+    value: () => 0,
+  };
+  const stop = bindParticles3D(app, rows, [{ kind: "billboard" }]);
+  spatial.beginFrame(1, [view]);
+  const { scene } = spatial.prepareView(view);
+  const batch = scene.children.find((item) => item instanceof InstancedMesh)!;
+  expect(batch.parent).toBe(scene);
+  spatial.endFrame();
+  stop();
+  spatial.beginFrame(1, [], "current", [{ view, state: "paused" }]);
+  spatial.endFrame();
+  expect(batch.parent).toBeNull();
+  expect(spatial.measure().particleOutputs.layers).toHaveLength(0);
   spatial.dispose();
 });
 
@@ -1836,6 +2173,8 @@ test("replacing, undoing and deleting terrain retires just that source's tiles",
   const plain = watch(initial(other));
   const original = watch(initial(left));
   expect(draw()(left).geometry).toBe(original);
+  replaceTerrainSource(app, "ridge", { ...flat, density: [0, 0, 1, 0.5, 0, 0] });
+  expect(draw()(left).geometry).toBe(original);
   replaceTerrainSource(app, "ridge", {
     ...flat,
     heights: [0, 0, 0.5, 0, 0, 0],
@@ -2070,7 +2409,7 @@ test("each camera chooses a continuous terrain surface without moving the tile e
 });
 
 test("orthographic windows propagate through aligned openings and revisit a room on an alternate path", () => {
-  const { visuals: w, spatial, map } = setup("presentation", 32);
+  const { visuals: w, spatial, map } = setup("presentation", 128);
   const room = (z: number) => {
     const zone = w.spawn();
     addTransform3D(w, zone, { z, scaleX: 2, scaleY: 2, scaleZ: 2 });
@@ -2107,14 +2446,32 @@ test("orthographic windows propagate through aligned openings and revisit a room
     w.add(w.spawn(), Opening3D, { from: first, face: "front", width: 0.1, u });
   outside(-0.25);
   w.add(w.spawn(), Opening3D, { from: first, to: second, face: "back", width: 0.1, u: 0.25 });
-  const hidden = () => {
+  const hidden = (sample = view) => {
     spatial.beginFrame(1);
-    spatial.prepareView(view);
+    spatial.prepareView(sample);
     return spatial.selection.hiddenInteriors;
   };
   expect(hidden()).toBe(1);
   outside(0.25);
   expect(hidden()).toBe(0);
+  // The far room connects back to the near one. A second path must survive the cycle.
+  w.add(w.spawn(), Opening3D, { from: second, to: first, face: "front", width: 0.1, u: 0.25 });
+  expect(hidden()).toBe(0);
+  expect(hidden({ ...view, pose: { ...view.pose, m23: 2.04 } })).toBe(0);
+  expect(hidden({ ...view, pose: { ...view.pose, m23: 1.5 } })).toBe(0);
+  expect(hidden({ ...view, pose: { ...view.pose, m23: -1.5, m00: -1, m22: -1 } })).toBe(0);
+  const perspective = {
+    ...view,
+    projection: { kind: "perspective" as const, near: 0.1, far: 10, fovY: Math.PI / 2 },
+  };
+  expect(hidden(perspective)).toBe(1);
+  expect(spatial.selection.portalOverflows).toBe(0);
+  // Overlapping, non-nested paths consume the traversal budget. Keep the far room too.
+  for (let i = 0; i < 68; i++) outside(-0.4 + i / 1000);
+  expect(hidden(perspective)).toBe(0);
+  expect(spatial.selection.portalOverflows).toBe(1);
+  expect(hidden({ ...view, pose: { ...view.pose, m23: 1.5 } })).toBe(0);
+  expect(spatial.selection.portalOverflows).toBe(0);
   spatial.dispose();
   map.dispose();
 });
@@ -2502,11 +2859,11 @@ test("camera, seat and texture isolate foreground coverage through fades, focus 
   addTransform3D(world, roof, { z: 1 });
   world.set(roof, Cutaway3D, { shadow: "keep", mode: "stencil" });
   spatial.beginFrame(1);
-  expect(() => show()).toThrow(/view .*group 2.*stencil/);
+  expect(show().cut?.stencil).toBe("front");
   world.setField(roof, Cutaway3D, "fallback", "dither");
   spatial.beginFrame(1);
   expect(show().shadow).toBeUndefined();
-  expect(show().cut).toBeDefined();
+  expect(show().cut?.stencil).toBe("front");
   device.lose();
   spatial.beginFrame(1);
   expect(show().cut).toBeUndefined();
@@ -2585,6 +2942,71 @@ test("terrain keeps its paint while detail pages load and diagnoses incomplete s
   expect(draw).toThrow(/entity .*TerrainSurface3D.*four RGBA8 layers/);
   spatial.dispose();
   layers.destroy(true);
+  map.dispose();
+});
+
+test("terrain and surface ECS edits reject invalid shader inputs before textures arrive", () => {
+  const { visuals, spatial, map } = setup(
+    "presentation",
+    8,
+    { ridge: { width: 2, depth: 2, columns: 1, rows: 1, heights: [0, 0, 0, 0] } },
+    () => undefined,
+  );
+  const id = visuals.spawn();
+  addTransform3D(visuals, id);
+  visuals.add(id, Terrain3D, { source: "ridge" });
+  visuals.add(id, Surface3D, { parallaxSteps: 24, parallaxScale: 1 });
+  visuals.add(id, TerrainSurface3D, {
+    layers: 1,
+    albedoLayers: 2,
+    splatMap: 3,
+    tileSize: 1e-6,
+    blendWidth: 1e-6,
+    detailFadeEnd: 1e-6,
+    hexContrast: 16,
+    triplanarSharpness: 16,
+  });
+  const draw = () => spatial.beginFrame(1);
+  draw();
+  const shared = [
+    ["hexScale", 0],
+    ["hexRotation", 1.1],
+    ["hexContrast", 17],
+    ["detailScale", Infinity],
+    ["detailFadeEnd", 0],
+  ] as const;
+  for (const [key, value] of [
+    ...shared,
+    ["tileSize", 0],
+    ["relief", -1],
+    ["blendWidth", 0],
+    ["blendWidth", 1.1],
+    ["strength", NaN],
+    ["triplanarSlopeThreshold", -1],
+    ["triplanarSharpness", 0],
+  ] as const) {
+    const before = visuals.getField(id, TerrainSurface3D, key);
+    visuals.setField(id, TerrainSurface3D, key, value);
+    expect(draw).toThrow(`entity ${id} TerrainSurface3D.${key}`);
+    visuals.setField(id, TerrainSurface3D, key, before);
+  }
+  for (const [key, value] of [
+    ...shared,
+    ["hexContrast", 0],
+    ["detailFadeEnd", NaN],
+    ["parallaxScale", -1],
+    ["parallaxSteps", 0],
+    ["parallaxSteps", 25],
+    ["terrainBlendRange", -1],
+    ["terrainBlendRange", Infinity],
+  ] as const) {
+    const before = visuals.getField(id, Surface3D, key);
+    visuals.setField(id, Surface3D, key, value);
+    expect(draw).toThrow(`entity ${id} Surface3D.${key}`);
+    visuals.setField(id, Surface3D, key, before);
+  }
+  draw();
+  spatial.dispose();
   map.dispose();
 });
 
@@ -2809,7 +3231,14 @@ test("spatial writers publish map, detail and layers together and track only com
   spatial.dispose();
 });
 
-for (const slot of ["normalMap", "emissiveMap"] as const) {
+for (const slot of [
+  "normalMap",
+  "emissiveMap",
+  "roughnessMap",
+  "metalnessMap",
+  "aoMap",
+  "lightMap",
+] as const) {
   test("transparent instance coverage follows a replaced " + slot + " across views", () => {
     const { world, spatial, device, map } = setup();
     for (const opacity of [0.4, 0.8]) {
@@ -2840,6 +3269,76 @@ for (const slot of ["normalMap", "emissiveMap"] as const) {
     map.dispose();
   });
 }
+
+test("a lit material waits for its last PBR map and separates lighting from data and feedback", () => {
+  let loaded = false;
+  const { world, spatial, map } = setup("simulation", 8, undefined, (handle) =>
+    handle === 2 && !loaded ? undefined : PixiTexture.WHITE,
+  );
+  const id = world.spawn();
+  addTransform3D(world, id);
+  world.add(id, Primitive3D, { kind: "plane" });
+  world.add(id, Surface3D, {
+    kind: "physical",
+    roughnessMap: 1,
+    metalnessMap: 1,
+    aoMap: 1,
+    aoMapIntensity: 0.25,
+    lightMap: 2,
+    lightMapIntensity: 3,
+  });
+  const sample = (destination?: number) => {
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView(view, destination);
+    const plane = scene.children.find((node) => node.userData.entity === id);
+    if (!(plane instanceof Mesh && plane.material instanceof MeshStandardMaterial))
+      throw new Error("Expected a lit plane");
+    return plane.visible ? plane.material : undefined;
+  };
+  expect(sample()).toBeUndefined();
+  loaded = true;
+  expect(sample(1)).toBeUndefined();
+  expect(sample(2)).toBeUndefined();
+  const lit = sample()!;
+  for (const key of ["roughnessMap", "metalnessMap", "aoMap", "lightMap"] as const)
+    expect(lit[key]).toBe(map);
+  expect(lit.aoMapIntensity).toBe(0.25);
+  expect(lit.lightMapIntensity).toBe(3);
+  world.setField(id, Surface3D, "aoMapIntensity", 0.5);
+  expect(sample()!.aoMapIntensity).toBe(0.5);
+  spatial.dispose();
+  map.dispose();
+});
+
+test("only an active scattering profile waits for the thickness input and suppresses feedback", () => {
+  let loaded = false;
+  const { world, spatial, map } = setup("simulation", 8, undefined, () =>
+    loaded ? PixiTexture.WHITE : undefined,
+  );
+  const leaf = world.spawn();
+  addTransform3D(world, leaf);
+  world.add(leaf, Primitive3D, { kind: "plane" });
+  world.add(leaf, Surface3D, { thicknessMap: 2 });
+  const visible = (destination?: number) => {
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView(view, destination);
+    return scene.children.some((object) => object.userData.entity === leaf && object.visible);
+  };
+  expect(visible(2)).toBeTrue();
+  world.setField(leaf, Surface3D, "subsurfaceMode", "thin");
+  expect(visible()).toBeFalse();
+  loaded = true;
+  expect(visible(2)).toBeFalse();
+  expect(visible(3)).toBeTrue();
+  world.set(leaf, Surface3D, { subsurfaceMode: "separable", subsurfaceRadius: 0 });
+  expect(() => spatial.beginFrame(1)).toThrow(/Surface3D.subsurfaceRadius/);
+  world.set(leaf, Surface3D, { subsurfaceMode: "thin" });
+  world.remove(leaf, Primitive3D);
+  world.add(leaf, Billboard3D, { texture: 1 });
+  expect(() => spatial.beginFrame(1)).toThrow(/Surface3D.subsurfaceMode/);
+  spatial.dispose();
+  map.dispose();
+});
 
 test("98 transparent instances keep contiguous runs and opposite camera order with per-instance fades", () => {
   const { world, spatial } = setup("simulation", 105);
@@ -3056,11 +3555,11 @@ test("transparent modes preserve coverage and isolate every destination reader",
     world.add(id, Surface3D, { kind: "basic", alphaMode: "blend", blend, opacity: 0.6 });
   }
   spatial.beginFrame(1);
-  const { scene } = spatial.prepareView(view);
+  const { scene, camera } = spatial.prepareView(view);
   const draws = scene.children
     .filter((o): o is Mesh => o instanceof Mesh && o.visible)
     .sort((a, b) => a.renderOrder - b.renderOrder);
-  const reads = destinationReaders(scene);
+  const reads = destinationReaders(scene, camera);
   expect(reads).toEqual([draws[2]!, draws[5]!]);
   for (const [i, draw] of draws.entries()) {
     const material = draw.material as MeshBasicMaterial;
@@ -3082,7 +3581,7 @@ test("transparent modes preserve coverage and isolate every destination reader",
   const material = reads[0]!.material as MeshBasicMaterial;
   material.side = DoubleSide;
   material.forceSinglePass = false;
-  expect(() => destinationReaders(scene)).toThrow("single-pass destination copy");
+  expect(() => destinationReaders(scene, camera)).toThrow("single-pass destination copy");
   expect(() => setBlend(material, 6)).toThrow("unsupported blend");
   spatial.dispose();
 });
@@ -3110,7 +3609,7 @@ test("directional shadow cameras follow the tier and stabilize a perspective sli
   const near = light.shadow.getCamera(0);
   const far = light.shadow.getCamera(3);
   expect(near.right).toBeLessThan(far.right / 5);
-  const texel = (2 * near.right) / light.shadow.mapSize.x;
+  const texel = (2 * near.right) / (light.shadow.mapSize.x - 16);
   const start = near.position.clone();
   const width = near.right;
   spatial.prepareView({ ...perspective, pose: { ...perspective.pose, m03: texel * 0.2 } });
@@ -3163,8 +3662,8 @@ test("directional shadows use soft PCF radius and snap light position to texel g
   expect(light.shadow.mapSize.x).toBe(2048);
   expect(light.shadow.radius).toBe(2);
 
-  // Compute light-space right/up axes and texel size = 45 / 2048.
-  const texelSize = 45 / 2048;
+  // High quality reserves eight texels on each side of the projection.
+  const texelSize = 45 / (2048 - 16);
   light.shadow.camera.position.copy(light.position);
   light.shadow.camera.lookAt(light.target.position);
   light.shadow.camera.updateMatrixWorld();

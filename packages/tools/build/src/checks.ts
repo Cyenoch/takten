@@ -395,7 +395,17 @@ function sceneAssetsThere(
         const problem = problemOf(scene.file, asset);
         if (problem === undefined) return [];
         const prefix = mode && scene.file === startScene ? `definition "${mode.id}" ` : "";
-        const message = `${prefix}entity "${entity.id}" uses ${problem}`;
+        const range = entity.components.VisibilityRange3D;
+        const base = range?.base;
+        const required =
+          base && typeof base === "object" && "path" in base && base.path === asset.path;
+        const chunk =
+          typeof range?.chunk === "number"
+            ? (scene.presentation?.entities ?? scene.entities)[range.chunk]!.id
+            : entity.id;
+        const message = required
+          ? `${prefix}chunk "${chunk}" entity "${entity.id}" uses required base ${problem}`
+          : `${prefix}entity "${entity.id}" uses ${problem}`;
         return [{ severity: "error" as const, file: scene.file, entity: entity.id, message }];
       }),
     ),

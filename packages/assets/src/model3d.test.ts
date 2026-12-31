@@ -46,7 +46,7 @@ test("a helmet covers hair and a coat selects the fitted pack straps without hid
         ...descriptor.gltf,
         nodes: [{ name: "body", mesh: 0, skin }],
         skins: [{ joints: [0] }],
-        accessors: [{ count: 18 }],
+        accessors: [{ count: 18, type: "SCALAR", componentType: 5123 }],
         meshes: [{ primitives: [{ indices: 0, extras: { taktenParts } }] }],
       },
     });
@@ -119,6 +119,98 @@ test("the model reader confines every binding to the published generation", () =
   ).toThrow("bufferViews[0]");
 });
 
+test("device geometry excludes motion bytes and padding and charges each interleaved upload once", () => {
+  const model = readModelDescriptor3D(path, {
+    ...descriptor,
+    gltf: {
+      ...descriptor.gltf,
+      buffers: [{ uri: "0.bin", byteLength: 120 }],
+      bufferViews: [
+        { buffer: 0, byteLength: 96, byteStride: 16 },
+        { buffer: 0, byteOffset: 96, byteLength: 24 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, type: "VEC3", count: 3 },
+        { bufferView: 0, componentType: 5126, type: "SCALAR", count: 3, byteOffset: 12 },
+        { bufferView: 0, componentType: 5126, type: "VEC3", count: 3, byteOffset: 48 },
+        { bufferView: 1, componentType: 5123, type: "SCALAR", count: 3 },
+        { bufferView: 1, componentType: 5126, type: "SCALAR", count: 4, byteOffset: 8 },
+      ],
+      meshes: [
+        {
+          primitives: [
+            {
+              indices: 3,
+              attributes: { POSITION: 0, _TAKTEN_FOLIAGE: 1 },
+              targets: [{ POSITION: 2 }],
+            },
+            { indices: 3, attributes: { POSITION: 0 } },
+          ],
+        },
+      ],
+    },
+  });
+  expect(model.decodedBufferBytes).toBe(102);
+});
+
+test("meshopt keeps the virtual fallback out of the resource closure and validates sizes before I/O", () => {
+  const name = "EXT_meshopt_compression";
+  const compressed = {
+    buffer: 0,
+    byteOffset: 2,
+    byteLength: 14,
+    mode: "ATTRIBUTES",
+    count: 6,
+    byteStride: 8,
+  };
+  const model = (extension: object = {}, header: object = {}) =>
+    readModelDescriptor3D(path, {
+      ...descriptor,
+      ...header,
+      gltf: {
+        ...descriptor.gltf,
+        extensionsUsed: [name],
+        extensionsRequired: [name],
+        buffers: [
+          ...descriptor.gltf.buffers,
+          { byteLength: 48, extensions: { [name]: { fallback: true } } },
+        ],
+        bufferViews: [
+          {
+            buffer: 1,
+            byteLength: 48,
+            byteStride: 8,
+            target: 34962,
+            extensions: { [name]: { ...compressed, ...extension } },
+          },
+        ],
+        accessors: [
+          { bufferView: 0, count: 6, type: "VEC3", componentType: 5122, normalized: true },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+      },
+    });
+  expect(model()).toMatchObject({
+    bufferBytes: 16,
+    decodedBufferBytes: 48,
+    resources: descriptor.resources,
+  });
+  for (const extra of [
+    { buffer: 1 },
+    { byteOffset: 3 },
+    { byteLength: 20 },
+    { byteStride: 6 },
+    { count: 5 },
+    { mode: "QUADS" },
+    { mode: "TRIANGLES" },
+    { filter: "bad" },
+    { uri: "http://example.invalid" },
+  ])
+    expect(() => model(extra)).toThrow(/bufferViews\[0\].*EXT_meshopt_compression/);
+  for (const key of ["bufferBytes", "decodedBufferBytes", "meshoptDecodedBytes"])
+    expect(() => model({}, { [key]: 1 })).toThrow(key);
+});
+
 function taggedModel(extras: Record<string, unknown>) {
   return readModelDescriptor3D(path, {
     ...descriptor,
@@ -141,7 +233,10 @@ function taggedModel(extras: Record<string, unknown>) {
           ],
         },
       ],
-      accessors: [{ count: 12 }, { count: 6 }],
+      accessors: [
+        { count: 12, type: "SCALAR", componentType: 5123 },
+        { count: 6, type: "VEC3", componentType: 5126 },
+      ],
     },
   });
 }

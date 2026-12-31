@@ -4,6 +4,7 @@ import { Camera2D, Camera3D } from "@takten/camera";
 import { Light3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import {
   bindFluidVolume,
+  bindVolumeTexture,
   compileParticleProgram,
   Particles,
   particlesPlugin,
@@ -33,6 +34,7 @@ const options: FluidVolumeOptions = {
   emission: 0.5,
   extinction: 0.7,
   lighting: 0.5,
+  anisotropy: 0.6,
   samples: 48,
   maxSteps: 12,
   onOverflow: "reset",
@@ -62,6 +64,13 @@ export async function volumes() {
     antialias: true,
   });
   const { world, app, render } = s;
+  const resources = new Map<number, number>();
+  const stop = render.traceResources(({ owner, id, bytes, kind }) => {
+    if (!owner.startsWith("spatial.volume.")) return;
+    if (kind === "create") resources.set(id, bytes);
+    if (kind === "release" || kind === "loss") resources.delete(id);
+  });
+  const liveBytes = () => [...resources.values()].reduce((sum, bytes) => sum + bytes, 0);
   try {
     const volume = bindFluidVolume(app, options);
     if (BACKEND !== "webgpu") {
@@ -69,6 +78,17 @@ export async function volumes() {
       return;
     }
     if (!volume) throw new Error("missing qualified volume");
+    let badPhase = "";
+    try {
+      bindFluidVolume(app, { ...options, anisotropy: NaN });
+    } catch (error) {
+      badPhase = String(error);
+    }
+    check(
+      "non-finite scattering is located at the volume input",
+      badPhase.includes("anisotropy"),
+      badPhase,
+    );
     let overBudget = "";
     try {
       bindFluidVolume(app, { ...options, samples: 129 });
@@ -111,6 +131,11 @@ export async function volumes() {
     const full = initial.at(128, 96),
       portrait = initial.at(32, 32);
     const heldPixels = initial.all();
+    check(
+      "two cameras share the computed volume's published physical working set",
+      liveBytes() === volume.plan.residentBytes,
+      { planned: volume.plan.residentBytes, actual: liveBytes() },
+    );
     async function frame(advance = true) {
       if (advance) s.frame();
       else app.frame(0);
@@ -183,6 +208,7 @@ export async function volumes() {
     second.sample(10, edit);
     const before = (await frame()).all(),
       hash = world.stateHash();
+    const beforeLoss = [...resources.keys()];
     await s.loseGpu();
     const restored = await frame(false);
     const restoredPixels = restored.all();
@@ -202,6 +228,12 @@ export async function volumes() {
         second.recovery.revision === "plume" &&
         before.some((v, i) => i % 4 === 2 && v > 20),
       second.recovery,
+    );
+    check(
+      "a new device replaces both sets of resident grid allocations",
+      beforeLoss.every((id) => !resources.has(id)) &&
+        liveBytes() === volume.plan.residentBytes + second.plan.residentBytes,
+      { beforeLoss, restored: [...resources], liveBytes: liveBytes() },
     );
     second.release();
     volume.sample(10, edit);
@@ -250,8 +282,10 @@ export async function volumes() {
     const diagnostic = render.consumeFrameDiagnostic()?.spatial;
     check(
       "release retires volume and its shared depth pass",
-      removed[0] === 0 && diagnostic?.views.every((v) => !v.captures) === true,
-      { removed, diagnostic },
+      removed[0] === 0 &&
+        resources.size === 0 &&
+        diagnostic?.views.every((v) => !v.captures) === true,
+      { removed, diagnostic, live: [...resources] },
     );
     const effects = app.get(VisualEffects);
     const well = {
@@ -301,8 +335,39 @@ export async function volumes() {
     resident.sample(0);
     const plume = bindFluidVolume(app, options)!;
     plume.sample(3, moving);
+    // The sampled column at x=216 lies beside the computed plume in this perspective view.
+    const supplied = bindVolumeTexture(app, {
+      min: { x: 1.05, y: -0.25, z: -0.4 },
+      size: { x: 0.5, y: 0.5, z: 0.4 },
+      width: 2,
+      height: 2,
+      depth: 2,
+      data: new Uint8Array(32),
+      layer: 0,
+      fire: 0x0000ff,
+      smoke: 0,
+      emission: 1,
+      extinction: 2,
+      lighting: 0,
+      samples: 128,
+    });
+    if (!supplied) throw new Error("missing supplied volume alongside compute");
+    supplied.update(new Uint8Array(32).fill(255));
+    let combined = "";
+    try {
+      bindFluidVolume(app, { ...options, samples: 81 });
+    } catch (error) {
+      combined = String(error);
+    }
+    check(
+      "computed and supplied volumes share the 256-sample budget",
+      combined.includes("256 samples"),
+      combined,
+    );
+    world.setField(wall, Transform3D, "scaleX", 6);
     preview.sample(0.5);
     s.frame();
+    const blue = (await s.pixels()).at(216, 96);
     paused.hold();
     check("compute before fallback", preview.costs[0]?.reserved === 1, preview.costs);
     const [layer] = well.layers;
@@ -327,7 +392,7 @@ export async function volumes() {
     await s.loseGpu();
     plume.sample(4, moving);
     check(
-      "WebGL2 retires the old volume and rejects new bindings after fallback",
+      "WebGL2 retires the old compute volume and rejects new compute bindings after fallback",
       render.backend === "webgl2" && !bindFluidVolume(app, options),
       render.backend,
     );
@@ -342,7 +407,16 @@ export async function volumes() {
         inspection.includes("inspection unavailable"),
       { costs: resident.costs, inspection },
     );
-    const pixel = (await frame()).at(128, 96);
+    const portable = await frame();
+    const pixel = portable.at(128, 96);
+    const kept = portable.at(216, 96);
+    supplied.release();
+    const cleared = (await frame(false)).at(216, 96);
+    check(
+      "supplied voxels survive the WebGPU to WebGL2 switch and release through their original handle",
+      blue[2]! > 120 && close([blue], [kept]) && cleared[2] === 0 && resources.size === 0,
+      { blue, kept, cleared, live: [...resources] },
+    );
     check(
       "active effect switches to its portable program at the sampled age",
       preview.costs[0]?.execution === "cpu" && preview.costs[0].particles === 2 && pixel[0]! > 200,
@@ -377,6 +451,7 @@ export async function volumes() {
     );
     late.cancel();
   } finally {
+    stop();
     s.dispose();
   }
 }

@@ -1,3 +1,4 @@
+import { dataEqual } from "@takten/commands";
 import { sha256Hex } from "@takten/tools-host";
 import {
   evaluateVoxel,
@@ -54,7 +55,7 @@ async function analyzePalette(
     },
   };
   const affected = usages.filter(
-    ({ id }) => mapping && (id !== mapping[id] || doc.palette[id] !== palette.palette[id]),
+    ({ id }) => mapping && (id !== mapping[id] || !dataEqual(doc.palette[id], palette.palette[id])),
   );
   const status = !mapping && (collisions.length || ids.length > capacity) ? "conflict" : "proposed";
   if (status === "proposed") await selection.preview([command]);

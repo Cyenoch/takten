@@ -6,7 +6,7 @@ A2 addresses PERF-002 and PAIN-004. `packages/features/transform/src/transform3D
 
 ## Goals / Non-Goals
 
-Use [change 01](../../measure-spatial-frame-costs/design.md) to reduce live bytes and transform work before optimizing local history. Preserve exact self-contained save and network images. Restrict page sharing to one local timeline.
+Use [change 01](../2026-12-31-measure-spatial-frame-costs/design.md) to reduce live bytes and transform work before optimizing local history. Preserve exact self-contained save and network images. Restrict page sharing to one local timeline.
 
 ## Decisions
 

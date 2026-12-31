@@ -1,4 +1,5 @@
-import type { Texture } from "three";
+import type { DirectionalLight, Texture } from "three";
+import { MeshStandardNodeMaterial, PhysicalLightingModel } from "three/webgpu";
 import type { Node, NodeMaterial } from "three/webgpu";
 import {
   attribute,
@@ -6,6 +7,9 @@ import {
   cameraProjectionMatrixInverse,
   cameraViewMatrix,
   cameraWorldMatrix,
+  diffuseColor,
+  normalView,
+  positionViewDirection,
   Fn,
   If,
   float,
@@ -15,6 +19,8 @@ import {
   output,
   positionGeometry,
   positionView,
+  premultiplyAlpha,
+  screenCoordinate,
   referenceAttribute,
   screenUV,
   texture,
@@ -23,28 +29,117 @@ import {
   vec2,
   vec3,
   vec4,
+  wgslFn,
 } from "three/tsl";
+import { deblockShader, type Deblock } from "./deblock";
 import { fallbackDepthTexture } from "./depth";
 import { particleDepth, type ParticleShader } from "./particleShaders";
 
-export function installParticleGPU(material: NodeMaterial, particle: ParticleShader) {
+type Smoke = NonNullable<ParticleShader["smoke"]>;
+
+class SmokeLighting extends PhysicalLightingModel {
+  constructor(
+    private readonly sun: DirectionalLight,
+    private readonly smoke: Smoke,
+  ) {
+    super();
+  }
+
+  override direct(...args: Parameters<PhysicalLightingModel["direct"]>) {
+    const [input] = args;
+    if ((input.lightNode as { light?: DirectionalLight }).light !== this.sun)
+      return super.direct(...args);
+    const { wrap, forwardScatter } = this.smoke;
+    const direction = input.lightDirection as Node<"vec3">;
+    const incident = input.lightColor as Node<"vec3">;
+    const diffuse = normalView
+      .dot(direction)
+      .add(wrap)
+      .max(0)
+      .div((1 + wrap) ** 2);
+    // Henyey-Greenstein with g = 0.6. The incoming ray points away from the source.
+    const phase = positionViewDirection.dot(direction).mul(1.2).add(1.36);
+    const scatter = float(forwardScatter * 0.16).div(phase.mul(phase.sqrt()));
+    (input.reflectedLight.directDiffuse as Node<"vec3">).addAssign(
+      incident.mul(diffuseColor.rgb).mul(diffuse.add(scatter).div(Math.PI)),
+    );
+  }
+}
+
+export class SmokeMaterial extends MeshStandardNodeMaterial {
+  constructor(
+    private readonly sun: DirectionalLight,
+    private readonly smoke: Smoke,
+  ) {
+    super();
+  }
+  override setupLightingModel() {
+    return new SmokeLighting(this.sun, this.smoke);
+  }
+  override customProgramCacheKey() {
+    return (
+      super.customProgramCacheKey() +
+      "/smoke/" +
+      this.sun.id +
+      "/" +
+      this.smoke.wrap +
+      "/" +
+      this.smoke.forwardScatter
+    );
+  }
+}
+
+export function installParticleGPU(
+  material: NodeMaterial,
+  particle: ParticleShader,
+  flow?: Texture,
+  deblock?: Deblock,
+) {
   if (particle.flipbook) {
     const { cols, rows, blend } = particle.flipbook;
     const maximum = cols * rows - 1;
     const grid = vec2(cols, rows);
     const map = (material as NodeMaterial & { map: Texture }).map;
     const inset = vec2(0.5 / map.width, 0.5 / map.height);
-    const offset = uv().div(grid).clamp(inset, vec2(1).div(grid).sub(inset));
+    const tile = (frame: Node<"float">, coords: Node<"vec2">, margin: Node<"vec2">) => {
+      const cell = vec2(frame.mod(cols), float(rows - 1).sub(frame.div(cols).floor()));
+      return cell.div(grid).add(coords.div(grid).clamp(margin, vec2(1).div(grid).sub(margin)));
+    };
     const cursor = attribute("tkParticleFrame", "float").clamp(0, maximum);
     const first = cursor.floor();
     const sheet = texture(map);
-    function sample(frame: Node<"float">) {
-      const cell = vec2(frame.mod(cols), float(rows - 1).sub(frame.div(cols).floor()));
-      return sheet.sample(cell.div(grid).add(offset)).level(float(0));
-    }
-    const initial = sample(first);
+    const filter =
+      deblock && wgslFn<Record<string, Node>>(deblockShader("wgsl", map, particle.flipbook));
+    const motion = flow
+      ? texture(flow, tile(first, uv(), vec2(0.5 / flow.width, 0.5 / flow.height)))
+          .level(float(0))
+          .rg.mul(2)
+          .sub(1)
+          .mul(particle.flowStrength ?? 1)
+      : vec2(0);
+    const t = cursor.fract();
+    const frameColor = (frame: Node<"float">, coords: Node<"vec2">) => {
+      const p = tile(frame, coords, inset);
+      const value =
+        filter && deblock
+          ? Fn((builder) => {
+              builder.addSamplerNode(sheet);
+              return filter({
+                tex: sheet,
+                samp: sheet,
+                p,
+                grid: uniform(deblock.grid),
+                inspect: uniform(deblock.inspection),
+                pixel: screenCoordinate.x,
+              }) as Node<"vec4">;
+            })()
+          : sheet.sample(p).level(float(0));
+      return material.userData.tkAssociateMap ? premultiplyAlpha(value) : value;
+    };
+    const initial = frameColor(first, uv().sub(motion.mul(t)));
+    const next = first.add(1).min(maximum);
     material.colorNode = blend
-      ? cursor.fract().mix(initial, sample(first.add(1).min(maximum)))
+      ? t.mix(initial, frameColor(next, uv().add(motion.mul(t.oneMinus()))))
       : initial;
   }
   const range = particle.softDepthRange;

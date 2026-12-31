@@ -34,6 +34,8 @@ export const formatPlace = ({ file, line }: CodePlace): string =>
 
 /** What the game did while it was loaded for a target and its `configure` was called, which builds nothing. */
 export interface ConfiguredGame {
+  readonly soundPools?: ReadonlyMap<string, readonly string[]>;
+  readonly spatialPrograms?: ReadonlyMap<string, string>;
   readonly prediction?: PredictionAudit;
   readonly geometry3D?: Seen["geometry3D"];
   readonly transform3D?: true;
@@ -43,6 +45,8 @@ export interface ConfiguredGame {
   readonly startupSubpackages?: readonly string[];
   readonly particles?: { readonly files: boolean; readonly recipes: ReadonlyMap<string, string> };
   readonly graphics3D?: true;
+  readonly spatialPicking?: true;
+  readonly spatialWebGPU?: true;
   readonly fxaa?: true;
   readonly smaa?: true;
   /** Read from the same target-specific module that provided configure. */
@@ -50,6 +54,7 @@ export interface ConfiguredGame {
   readonly pixiRender: readonly (CodePlace & {
     readonly backend: string;
     readonly ssr?: boolean;
+    readonly ssil?: boolean;
   })[];
   readonly defineShader: readonly (CodePlace & {
     readonly name: string;
@@ -95,6 +100,7 @@ const note = {
   pixiRender: (options) => ({
     backend: String(options?.backend ?? "webgl2"),
     ...(options?.ssr && { ssr: true }),
+    ...(options?.ssil && { ssil: true }),
   }),
   defineShader: (def) => ({ name: String(def.name), hasWgsl: def.wgsl !== undefined }),
   wechatServices: services,
@@ -224,6 +230,12 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
           recipes: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
         }),
       ),
+      soundPools: Schema.optionalKey(
+        Schema.Array(Schema.Tuple([Schema.String, Schema.Array(Schema.String)])),
+      ),
+      spatialPrograms: Schema.optionalKey(
+        Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+      ),
       geometry3D: Schema.optionalKey(
         Schema.Struct({
           fingerprint: Schema.String,
@@ -231,6 +243,9 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
         }),
       ),
       graphics3D: Schema.optionalKey(Schema.Boolean),
+      spatialPicking: Schema.optionalKey(Schema.Literal(true)),
+      spatialWebGPU: Schema.optionalKey(Schema.Literal(true)),
+      spatialLdr: Schema.optionalKey(Schema.Literal(true)),
       fxaa: Schema.optionalKey(Schema.Literal(true)),
       smaa: Schema.optionalKey(Schema.Literal(true)),
       entry: Schema.optionalKey(
@@ -259,6 +274,7 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
           ...call,
           backend: Schema.String,
           ssr: Schema.optionalKey(Schema.Boolean),
+          ssil: Schema.optionalKey(Schema.Boolean),
         }),
       ),
       defineShader: Schema.Array(
@@ -517,6 +533,7 @@ import { seen } from "@project/${SEEN_MODULE}";
 import { runtimeDefaults } from ${JSON.stringify(defaults)};
 import * as game from ${JSON.stringify(project.entry)};
 export { configuredParticles } from "@takten/particles";
+export { configuredSoundPools } from "@takten/audio";
 export { configuredVfxSources } from "@takten/animation/vfx";
 import { resolveSceneLaunch, sceneCatalog, sceneSource, sceneAssets } from "@takten/scene/runtime";
 const definitions = game.scenes ?? [];
@@ -564,6 +581,24 @@ export { game, seen };`;
       seen.geometry3D,
     );
   }
+  if (seen.spatialLdr && documents?.data) {
+    for (const scene of Object.values(documents.data)) {
+      for (const table of [scene, scene.presentation]) {
+        for (const { id, components } of table?.entities ?? []) {
+          const bloom = components.Bloom;
+          if (
+            components.Camera3D &&
+            bloom?.requireHdr &&
+            bloom.enabled !== false &&
+            bloom.intensity !== 0
+          )
+            throw new Error(
+              `[build] ${target} ${scene.file} camera ${id}: Bloom.requireHdr conflicts with pixiRender({ spatialHdr: false }) (hdrUnavailable)`,
+            );
+        }
+      }
+    }
+  }
   if (seen.graphics3D === false) {
     throw new Error(
       `[build] ${problemFile(project, project.entry)} selects graphics3D() for ${target}, but the selected Render provider cannot draw 3D`,
@@ -588,6 +623,10 @@ export { game, seen };`;
     ...(seen.geometry3D && { geometry3D: seen.geometry3D }),
     ...(seen.transform3D && { transform3D: true }),
     ...(seen.graphics3D && { graphics3D: true }),
+    ...(seen.spatialPicking && { spatialPicking: true }),
+    ...(seen.spatialWebGPU && { spatialWebGPU: true }),
+    ...(seen.soundPools && { soundPools: new Map(seen.soundPools) }),
+    ...(seen.spatialPrograms && { spatialPrograms: new Map(seen.spatialPrograms) }),
     ...(seen.fxaa && { fxaa: true }),
     ...(seen.smaa && { smaa: true }),
     ...(seen.animation && { animation: true }),

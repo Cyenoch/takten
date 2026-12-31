@@ -225,15 +225,17 @@ async function recover(s: Scene) {
     { initial, resumed, successor },
   );
   running.cancel();
+  const invalidated = await stale;
+  const restoredPixel = (await s.pixels()).all()[(70 * 512 + 128) * 4]!;
   check(
     "device replacement invalidates pending reads and restores the live play and deliveries once",
-    (await stale) &&
+    invalidated &&
       s.devices.length === 2 &&
       s.devices[0] !== s.devices[1] &&
       JSON.stringify(restored) === JSON.stringify(latest) &&
       JSON.stringify(routed) === JSON.stringify(echo) &&
-      (await s.pixels()).all()[(70 * 512 + 128) * 4]! > 200,
-    { restored, latest, routed, echo },
+      restoredPixel > 200,
+    { invalidated, devices: s.devices.length, restoredPixel, restored, latest, routed, echo },
   );
   play.sample(3 / 60);
   s.frame();

@@ -6,6 +6,7 @@ import {
   voxelSelectionDigest,
   voxelRunPage,
   voxelPoint,
+  voxelColor,
   voxelCell,
   voxelGap,
   voxelFaces,
@@ -224,7 +225,13 @@ export function inspectGrid(selection: ModelSnapshot, query: Args<"voxel.inspect
         )
           return [];
         return [
-          { ...run, id: run.row + ":" + run.start, owner, writer, color: doc.palette[run.swatch] },
+          {
+            ...run,
+            id: run.row + ":" + run.start,
+            owner,
+            writer,
+            color: voxelColor(doc.palette[run.swatch]!),
+          },
         ];
       });
       return result(rows, basis);

@@ -17,7 +17,11 @@ interface SourceValues {
     w: number,
   ) => { readonly position: Readonly<Vec3>; readonly normal: Readonly<Vec3> };
   field: (point: Readonly<Vec3>) => Readonly<Vec3>;
-  contacts: (from: Readonly<Vec3>, to: Readonly<Vec3>) => readonly ProgramContact[];
+  contacts: (
+    from: Readonly<Vec3>,
+    to: Readonly<Vec3>,
+    query?: { readonly radius?: number; readonly layers?: number; readonly bounce: number },
+  ) => readonly ProgramContact[];
 }
 
 type Kind = keyof SourceValues;
@@ -37,6 +41,7 @@ export interface Binding {
   readonly kind: Kind;
   readonly name: string;
   readonly path: string;
+  readonly alternative?: boolean;
   readonly space?: string;
 }
 
@@ -56,9 +61,10 @@ export class Bindings {
   }
   resolveHost<T extends { kind: string; space?: string; access?: string }>(
     sources: Readonly<Record<string, T>>,
-  ): T[] {
-    return this.inputs.map(({ kind, name, path, space }) => {
+  ): (T | undefined)[] {
+    return this.inputs.map(({ kind, name, path, space, alternative }) => {
       const source = Object.hasOwn(sources, name) ? sources[name] : undefined;
+      if (alternative && (!source || source.access === "device")) return undefined;
       if (
         !source ||
         source.kind !== kind ||
@@ -69,12 +75,23 @@ export class Bindings {
       return source;
     });
   }
-  require<K extends Kind>(name: string, kind: K, path: string, space?: string) {
+  require<K extends Kind>(
+    name: string,
+    kind: K,
+    path: string,
+    space?: string,
+    alternative?: boolean,
+  ) {
     const index = this.inputs.findIndex((input) => input.name === name);
-    if (index < 0) this.inputs.push({ name, kind, path, space });
+    if (index < 0)
+      this.inputs.push({ name, kind, path, space, ...(alternative && { alternative }) });
     else {
       const previous = this.inputs[index]!;
-      if (previous.kind !== kind || previous.space !== space)
+      if (
+        previous.kind !== kind ||
+        previous.space !== space ||
+        !!previous.alternative !== !!alternative
+      )
         throw new Error(path + ": conflicting source " + name);
     }
     const slot = index < 0 ? this.inputs.length - 1 : index;
@@ -97,7 +114,7 @@ export class Samples {
   parametersAt?: (seconds: number) => ProgramParameters;
   readonly values: SourceValues[Kind][] = [];
   readonly revisions = new Map<string, string>();
-  private readonly sources: ProgramSource[];
+  private readonly sources: (ProgramSource | undefined)[];
   constructor(
     private readonly bindings: Bindings,
     sources: Readonly<Record<string, ProgramSource>> = {},
@@ -108,25 +125,41 @@ export class Samples {
   get<K extends Kind>({ slot }: { slot: number; kind: K }) {
     return this.values[slot] as SourceValues[K];
   }
+  /** UTF-16 payload retained for reproducible tick lookups, excluding container overhead. */
+  get revisionBytes() {
+    const history = this.recording.record;
+    let bytes = 0;
+    if (history)
+      for (const tick of history.ticks)
+        if (tick) for (const revision of tick) bytes += revision.length * 2;
+    return bytes;
+  }
   read(tick: number) {
     if (!this.sources.length) return;
     const offset = tick % 601;
     const replay = "replay" in this.recording;
     const history = replay ? this.recording.replay : this.recording.record;
     const expected = tick <= history.latest ? history.ticks[offset] : undefined;
-    if (tick <= history.latest - 601 || (replay && !expected)) {
-      const { path, name } = this.bindings.inputs[0]!;
-      throw new Error(path + ": source history unavailable for " + name + " at tick " + tick);
-    }
+    const expired = tick <= history.latest - 601 || (replay && !expected);
     const revisions: string[] = [];
     for (const [index, source] of this.sources.entries()) {
-      const { name, path } = this.bindings.inputs[index]!;
+      const { name, path, alternative } = this.bindings.inputs[index]!;
       const revision = expected?.[index];
-      const sample = source.sample(tick, revision);
-      if (!sample?.revision || (revision !== undefined && sample.revision !== revision))
+      const sample =
+        expired || (alternative && revision === "plane:alternative")
+          ? undefined
+          : source?.sample(tick, revision);
+      if (!sample?.revision || (revision !== undefined && sample.revision !== revision)) {
+        if (alternative) {
+          revisions.push("plane:alternative");
+          continue;
+        }
+        if (expired)
+          throw new Error(path + ": source history unavailable for " + name + " at tick " + tick);
         throw new Error(
           path + ": missing source " + name + " " + (revision ?? "") + " at tick " + tick,
         );
+      }
       this.values[index] = sample.value;
       revisions.push(sample.revision);
     }

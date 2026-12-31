@@ -4,6 +4,16 @@ export {
   type ParticleBudgets,
   type ParticlePriority,
 } from "./budget";
+export {
+  defineEffect3D,
+  effect3DAssets,
+  effect3DRevision,
+  type Effect3DRecipe,
+  type ParticleVisual3D,
+  type GroundMotion3D,
+  type CurveKeys,
+  type SpatialOverrides,
+} from "./recipe3D";
 export { ParticleClock } from "./clock";
 export type { ComputePlan } from "./program/lower";
 export type {
@@ -25,13 +35,17 @@ export {
 export { createFluidField2D, type FluidField2D } from "./fields/portable";
 export {
   bindFluidVolume,
+  bindVolumeTexture,
+  type VolumeTexture,
+  type VolumeTextureBinding,
+  type VolumeTextureOptions,
   type FluidRecovery,
   type FluidVolume,
   type FluidVolumeBinding,
   type FluidVolumeOptions,
   type FluidVolumeSource,
 } from "./fields/volume";
-export { ParticleEmitter, SIM_PARTICLES, SimParticles } from "./components";
+export { ParticleEmitter3D, ParticleEmitter, SIM_PARTICLES, SimParticles } from "./components";
 export {
   authoredPlacement,
   defineEffect,

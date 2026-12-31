@@ -1,15 +1,25 @@
 import { deflateSync } from "node:zlib";
-import { AssetsServiceKey, BuildServiceKey } from "@takten/build";
-import { definePlugin, matchesAny } from "@takten/tools-host";
+import {
+  AssetsServiceKey,
+  BuildServiceKey,
+  resolveAssetsForTarget,
+  scanAssets,
+} from "@takten/build";
+import { definePlugin, matchesAny, sha256Hex } from "@takten/tools-host";
 import { Effect, Layer, Schema } from "effect";
 
 import { cached } from "../cache";
-import { BLOCKS, toAstc } from "./astc";
+import { astcBlocks as BLOCKS } from "@takten/assets";
+import { varianceMips } from "./variance";
+import { pixels, toAstc } from "./astc";
 
 const rule = Schema.Struct({
   /** Images and atlas pages, e.g. `atlas/main-*`, relative to the assets folder. */
   include: Schema.Array(Schema.String.check(Schema.isMinLength(1))).check(Schema.isMinLength(1)),
-  /** Pixels that share 16 bytes. Above 4x4 only for images that are not atlas pages, see the README. */
+  normalVariance: Schema.optionalKey(Schema.Boolean),
+  normalMap: Schema.optionalKey(Schema.NonEmptyString),
+  mipmaps: Schema.optionalKey(Schema.Boolean),
+  role: Schema.optionalKey(Schema.Literals(["color", "data"])),
   block: Schema.Literals(BLOCKS).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed("4x4" as const)),
   ),
@@ -39,8 +49,31 @@ export const texturesPlugin = definePlugin({
             extensions: ["png", "jpg", "jpeg", "webp", "avif"],
             async convert({ path, content }, { project, target, signal }) {
               const found = astc.find(({ include }) => matchesAny(include, path));
-              if (target === "dev" || !found) return undefined;
-              const { block } = found;
+              if (target === "dev" || target === "native" || !found) return undefined;
+              if (found.normalVariance)
+                throw new Error(
+                  `[textures] ${path}: normalVariance requires a model material pair`,
+                );
+              const { block, mipmaps, role, normalMap } = found;
+              if (normalMap && (role !== "data" || !mipmaps))
+                throw new Error(
+                  `[textures] ${path}: paired roughness requires role: data and mipmaps: true`,
+                );
+              const partner =
+                normalMap &&
+                resolveAssetsForTarget(project, target, scanAssets(project)).find(
+                  (asset) => asset.path === normalMap,
+                );
+              if (normalMap && !partner)
+                throw new Error(`[textures] ${path}: missing normal map ${normalMap}`);
+              const normal = partner ? await Bun.file(partner.file).bytes() : undefined;
+              const options = {
+                block,
+                mipmaps,
+                role,
+                normalMap,
+                normalHash: normal && sha256Hex(normal),
+              };
               const bytes = await content.bytes();
               let compressed: Uint8Array;
               try {
@@ -48,8 +81,14 @@ export const texturesPlugin = definePlugin({
                   project,
                   "astc",
                   bytes,
-                  { block },
-                  async () => deflateSync(await toAstc(bytes, block), { level: 9 }),
+                  options,
+                  async () => {
+                    const paired =
+                      normal && varianceMips(await pixels(normal, true), await pixels(bytes, true));
+                    return deflateSync(await toAstc(bytes, options, paired?.roughness, signal), {
+                      level: 9,
+                    });
+                  },
                   signal,
                 );
               } catch (cause) {
@@ -63,9 +102,9 @@ export const texturesPlugin = definePlugin({
 
         yield* build.check(
           "textures",
-          ({ files }) => {
+          ({ files, remote }) => {
             // Pages of a subpackage's atlas have its folder in their name; the importer does not see it.
-            const paths = files.flatMap(
+            const paths = [...files, ...(remote ?? [])].flatMap(
               ({ asset }) => asset?.replace(/^subpackages\/[^/]+\//, "") ?? [],
             );
             return astc

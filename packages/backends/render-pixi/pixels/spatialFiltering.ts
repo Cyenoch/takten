@@ -1,12 +1,19 @@
+import { createWorld } from "@takten/ecs";
+import { Sky3D } from "@takten/graphics3d";
 import { affine3D } from "@takten/math";
-import { type SurfaceProgram, view3D } from "@takten/render";
+import { type PhysicalResourceLedger, type SurfaceProgram, view3D } from "@takten/render";
 import { CanvasSource, Texture } from "pixi.js";
+import type { CubeRenderTarget } from "three/webgpu";
 import {
   BoxGeometry,
   CanvasTexture,
+  DataUtils,
+  DirectionalLight,
   LinearMipmapLinearFilter,
+  Matrix3,
   Mesh,
   MeshBasicMaterial,
+  MeshStandardMaterial,
   NearestFilter,
   NearestMipmapNearestFilter,
   OrthographicCamera,
@@ -14,10 +21,21 @@ import {
   PlaneGeometry,
   Scene,
   SRGBColorSpace,
+  UnsignedByteType,
+  Vector4,
+  WebGLRenderTarget,
+  WebGLRenderer,
 } from "three";
 import type { SpatialDevice } from "../src/three/device";
 import { Atmosphere } from "../src/three/atmosphere";
 import { skyMip } from "../src/three/sky";
+import { environmentFilterGL } from "../src/three/environmentGL";
+import { EnvironmentMaps, panoramaTexture } from "../src/three/environmentMaps";
+import { PhysicalSkies } from "../src/three/physicalSky";
+import { environmentPassGL } from "../src/three/environmentPassGL";
+import { installReflectionsGL } from "../src/three/reflectionGL";
+import { environmentImage } from "../src/three/environmentLoader";
+import { Effect } from "effect";
 import { defaultSurface, Surfaces } from "../src/three/materials";
 import { shareModelTextures, textureStorage } from "../src/three/modelTextures";
 import { check, close } from "./report";
@@ -32,7 +50,7 @@ type Read = (
   background?: number,
   shot?: string,
 ) => (x: number, y: number) => number[];
-const neutral = { clearColor: 0, clearAlpha: 1, exposure: 1, filmic: false };
+const neutral = { clearColor: 0, clearAlpha: 1, exposure: 1, toneMapping: "linear" } as const;
 
 function stripes(size: number, stripe: number, height = size) {
   const canvas = document.createElement("canvas");
@@ -44,6 +62,279 @@ function stripes(size: number, stripe: number, height = size) {
     ctx.fillRect(x, 0, stripe, height);
   }
   return canvas;
+}
+
+function checkEnvironmentLedger(device: SpatialDevice, ledger: PhysicalResourceLedger) {
+  const samples: { kind: string; owner: string; bytes: number }[] = [];
+  const stop = ledger.trace(({ kind, owner, bytes }) => {
+    if (
+      owner.startsWith("spatial.sky.") ||
+      owner.startsWith("spatial.environment") ||
+      owner === "spatial.reflectionProbe.sh"
+    )
+      samples.push({ kind, owner, bytes });
+  });
+  const renderer = device.renderer;
+  const calls = () =>
+    renderer instanceof WebGLRenderer ? renderer.info.render.frame : renderer.info.render.calls;
+  const header = new TextEncoder().encode("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n");
+  const bytes = new Uint8Array([...header, 2, 2, 0, 8, 136, 128, 136, 64, 136, 32, 136, 131]);
+  const { source } = Effect.runSync(environmentImage("atrium.hdr", bytes));
+  const image = new Texture({ source });
+  const camera = new PerspectiveCamera(60, 1, 0.1, 40000);
+  const second = camera.clone();
+  const sun = new DirectionalLight();
+  const world = createWorld({ maxEntities: 1, components: [Sky3D] });
+  const eye = world.spawn();
+  world.add(eye, Sky3D, { mode: "physical", aerialPerspective: true });
+  const settings = world.get(eye, Sky3D);
+  const backdrop = { ...settings, aerialPerspective: false };
+  const sharedWork: number[] = [];
+  const sky = (angle: number) => {
+    sun.position.set(Math.sin(angle), Math.cos(angle), 0);
+    const start = calls();
+    device.physicalSky!({ camera, settings, sun, quality: "high", refreshAngle: Math.PI / 180 });
+    const first = calls();
+    device.physicalSky!({
+      camera: second,
+      settings: backdrop,
+      sun,
+      quality: "high",
+      refreshAngle: Math.PI / 180,
+    });
+    sharedWork.push(calls() - first);
+    return first - start;
+  };
+  try {
+    const raw = device.sample(image, "sky");
+    const global = device.sample(image, "environment");
+    const first = device.reflectionProbe!(raw);
+    const start = calls();
+    const repeated = device.reflectionProbe!(device.sample(image, "sky"));
+    const peak = device.textureCosts!().environmentBytes;
+    check(
+      "shared HDR, PMREM and L2 projection need no repeat render",
+      first.cube === global &&
+        repeated.harmonics === first.harmonics &&
+        calls() === start &&
+        peak === 4_194_288 + 4_193_280 + 72,
+      { peak, renders: calls() - start },
+    );
+    const work = [sky(0), sky(0), sky(0.004), sky(0.02)];
+    camera.rotation.y = 0.3;
+    camera.updateMatrixWorld();
+    work.push(sky(0.02));
+    check(
+      "stationary skies issue zero renders, sub-threshold motion skips PMREM and camera turns only update the 32 slices",
+      work[0]! > 36 && work[1] === 0 && work[2] === 34 && work[3]! > work[2]! && work[4] === 32,
+      work,
+    );
+    check(
+      "two cameras tracking the same moving sun share one physical panorama and filtered cube",
+      sharedWork.every((count) => count === 0) &&
+        samples.filter((row) => row.owner === "spatial.sky.panorama" && row.kind === "create")
+          .length === 1,
+      { work, sharedWork },
+    );
+  } finally {
+    camera.dispose();
+    second.dispose();
+    image.destroy(true);
+    sun.dispose();
+    stop();
+  }
+  const expected = [
+    64,
+    72,
+    32 * 32 * 8,
+    256 * 64 * 8,
+    192 * 108 * 8,
+    32 ** 3 * 8,
+    512 * 256 * 8,
+    4_193_280,
+    4_193_280,
+    4_194_288,
+  ];
+  const matches = (kind: string) => {
+    const rows = samples
+      .filter((row) => row.kind === kind)
+      .map((row) => row.bytes)
+      .sort((a, b) => a - b);
+    return rows.length === expected.length && rows.every((value, i) => value === expected[i]);
+  };
+  check(
+    "the resource ledger releases every HDR, PMREM, L2 and atmospheric allocation exactly once",
+    matches("create") && matches("release") && device.textureCosts!().environmentBytes === 0,
+    samples,
+  );
+}
+
+function checkRadianceFallback(device: SpatialDevice, read: Read) {
+  const renderer = device.renderer;
+  if (!(renderer instanceof WebGLRenderer)) return;
+  const key = {};
+  const scene = new Scene();
+  const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const panel = new Mesh(new PlaneGeometry(1, 1), new MeshStandardMaterial({ metalness: 1 }));
+  scene.add(panel);
+  const values = [4, 2, 1, 1].map(DataUtils.toHalfFloat);
+  const sky = panoramaTexture(new Uint16Array([...values, ...values]), 2, 1, false);
+  sky.needsUpdate = true;
+  const filter = new EnvironmentMaps(
+    () => environmentFilterGL(renderer, false),
+    device.enter,
+    device.leave,
+  );
+  const pipeline = environmentPassGL(renderer);
+  try {
+    const cube = filter.filter(sky);
+    scene.environment = cube;
+    scene.background = sky;
+    const samples = [0.1, 0.6, 1].map((roughness) => {
+      panel.material.roughness = roughness;
+      const frame = read(device.draw(scene, camera, key, 64, 64, { ...neutral, quality: "low" }));
+      return [frame(4, 4), frame(32, 32)];
+    });
+    check(
+      "the no-float WebGL2 filter shades sharp and rough metal entirely through RGBA8",
+      sky.type === UnsignedByteType &&
+        cube.type === UnsignedByteType &&
+        samples.every(
+          ([background, metal]) =>
+            close([background!], [[231, 170, 124, 255]]) &&
+            metal![0]! > 115 &&
+            metal![0]! > metal![1]! &&
+            metal![1]! > metal![2]! &&
+            metal![2]! > 50,
+        ),
+      samples,
+    );
+    const maps = filter.probe(sky, WebGLRenderTarget, pipeline);
+    scene.environment = null;
+    panel.material.metalness = 0;
+    installReflectionsGL(panel.material, [
+      {
+        index: 0,
+        maps,
+        capture: camera.matrixWorld,
+        toLocal: new Matrix3(),
+        extent: new Vector4(1, 1, 1, 0),
+        params: new Vector4(1, 1, cube.mipmaps.length - 1, 1),
+      },
+    ]);
+    panel.material.needsUpdate = true;
+    const matte = read(device.draw(scene, camera, key, 64, 64, { ...neutral, quality: "low" }))(
+      32,
+      32,
+    );
+    const resident = filter.bytes;
+    filter.release(sky);
+    check(
+      "an RGBA8 local probe reconstructs signed L2 irradiance and releases its shared cube",
+      maps.cube === cube &&
+        maps.harmonics.type === UnsignedByteType &&
+        resident === 523_776 + 36 &&
+        filter.bytes === 0 &&
+        [231, 170, 124].every((value, i) => Math.abs(matte[i]! - value) < 5),
+      { matte, resident },
+    );
+  } finally {
+    device.release(key);
+    pipeline.dispose();
+    filter.dispose();
+    sky.dispose();
+    panel.geometry.dispose();
+    panel.material.dispose();
+    scene.dispose();
+  }
+}
+
+async function checkAerialFallback(device: SpatialDevice, read: Read) {
+  const { renderer, enter, leave } = device;
+  const webGPU = !(renderer instanceof WebGLRenderer);
+  const pipeline = webGPU
+    ? (await import("../src/three/environmentPassGPU")).environmentPassGPU(renderer)
+    : environmentPassGL(renderer);
+  const filter = webGPU
+    ? await import("three/webgpu").then(
+        ({ PMREMGenerator }) =>
+          new EnvironmentMaps<CubeRenderTarget>(() => new PMREMGenerator(renderer), enter, leave),
+      )
+    : new EnvironmentMaps(() => environmentFilterGL(renderer, false), enter, leave);
+  const skies = new PhysicalSkies(pipeline, filter, {
+    webGPU,
+    enter,
+    leave,
+    halfFloat: webGPU,
+    volumeSupport: false,
+  });
+  const world = createWorld({ maxEntities: 1, components: [Sky3D] });
+  const eye = world.spawn();
+  world.add(eye, Sky3D, { mode: "physical", aerialPerspective: true });
+  const settings = world.get(eye, Sky3D);
+  const camera = new PerspectiveCamera(60, 1, 0.1, 50000);
+  const other = camera.clone();
+  const scene = new Scene();
+  const wall = new Mesh(new PlaneGeometry(14000, 14000), new MeshBasicMaterial({ color: 0 }));
+  wall.position.set(0, 4000, -24000);
+  scene.add(wall);
+  const atmosphere = new Atmosphere(new Map(), device.createAtmosphere);
+  const view = view3D({
+    viewport: { x: 0, y: 0, width: 64, height: 64 },
+    clearColor: 0,
+    pose: affine3D.identity(),
+    projection: { kind: "perspective", fovY: Math.PI / 3, near: 0.1, far: 50000 },
+  });
+  const key = {};
+  try {
+    const sky = skies.prepare({ camera, settings, quality: "high" });
+    const first = skies.bytes;
+    const second = skies.prepare({ camera: other, settings, quality: "medium" });
+    const shared = skies.bytes;
+    camera.dispose();
+    const retained = skies.bytes;
+    const low = skies.prepare({ camera: other, settings, quality: "low" });
+    scene.background = second.background;
+    const draw = (aerial: typeof low.aerial) => {
+      atmosphere.bind(scene, view, undefined, 0, false, aerial);
+      const frame = read(device.draw(scene, other, key, 64, 64, neutral));
+      return { wall: frame(32, 22), sky: frame(5, 22) };
+    };
+    const haze = draw(second.aerial);
+    const plain = draw(low.aerial);
+    check(
+      "without a 3D float attachment only the distant receiver gains height scattering",
+      !!sky.aerial &&
+        !sky.aerial.volume &&
+        !low.aerial &&
+        haze.wall[2]! > 45 &&
+        plain.wall[2]! < 3 &&
+        haze.sky[2]! > 80 &&
+        close([haze.sky], [plain.sky]),
+      { haze, plain },
+    );
+    other.dispose();
+    check(
+      "two cameras share one climate until the last camera retires",
+      sky.background === second.background &&
+        first === shared &&
+        first === retained &&
+        first > 0 &&
+        skies.bytes === 0 &&
+        filter.bytes === 0,
+      [first, shared, retained, skies.bytes, filter.bytes],
+    );
+  } finally {
+    device.release(key);
+    atmosphere.clear(scene);
+    skies.dispose();
+    pipeline.dispose();
+    filter.dispose();
+    wall.geometry.dispose();
+    wall.material.dispose();
+    scene.dispose();
+  }
 }
 
 function checkSky(device: SpatialDevice, read: Read) {
@@ -508,9 +799,17 @@ function checkDetail(device: SpatialDevice, read: Read, cap: number) {
   device.release(key);
 }
 
-export function checkSpatialFiltering(device: SpatialDevice, read: Read, cap: number) {
+export async function checkSpatialFiltering(
+  device: SpatialDevice,
+  read: Read,
+  cap: number,
+  ledger: PhysicalResourceLedger,
+) {
   checkFloor(device, read, cap);
   checkSky(device, read);
+  checkRadianceFallback(device, read);
+  await checkAerialFallback(device, read);
+  checkEnvironmentLedger(device, ledger);
   checkDetail(device, read, cap);
   const scene = new Scene();
   const key = {};

@@ -1,3 +1,4 @@
+import { dataEqual } from "@takten/commands";
 import { xxHash32Words } from "@takten/math";
 import { own } from "@takten/scene";
 import {
@@ -25,6 +26,7 @@ import type {
   VoxelRun,
   VoxelSelector,
   VoxelStamp,
+  VoxelSwatch,
 } from "./schema";
 
 function seed(size: VoxelPoint, p: VoxelPoint, file: string, path: string) {
@@ -283,7 +285,7 @@ export function voxelStamp(
 
 type StampSource = {
   file?: string;
-  palette: Readonly<Record<string, string>>;
+  palette: Readonly<Record<string, VoxelSwatch>>;
   mapping?: Readonly<Record<string, string>>;
 };
 type StampPlacement = Omit<Extract<VoxelChange, { kind: "stamp" }>, "kind" | "stamp">;
@@ -297,7 +299,7 @@ export function voxelStampMapping(
   return Object.fromEntries(
     Object.keys(stamp.colors).map((id) => {
       const target = own(doc.palette, id);
-      const conflict = target !== undefined && target !== own(source.palette, id);
+      const conflict = target !== undefined && !dataEqual(target, own(source.palette, id));
       return [id, own(source.mapping, id) ?? (conflict ? "" : id)] as const;
     }),
   );
@@ -327,7 +329,7 @@ export function planVoxelStamp(
   for (const id of Object.keys(source.mapping ?? {}))
     if (!Object.hasOwn(stamp.colors, id))
       invalid(file, "/stamp/mapping", "unused stamp mapping " + id);
-  const additions = new Map<string, string>();
+  const additions = new Map<string, VoxelSwatch>();
   const colors = new Map<string, VoxelRun[]>();
   for (const [id, runs] of Object.entries(stamp.colors)) {
     const target = mapping[id];
@@ -335,7 +337,7 @@ export function planVoxelStamp(
     if (!Object.hasOwn(doc.palette, target)) {
       const color = own(source.palette, id);
       if (!color) invalid(file, "/stamp/mapping/" + id, "Missing stamp color " + id);
-      if (additions.has(target) && additions.get(target) !== color)
+      if (additions.has(target) && !dataEqual(additions.get(target), color))
         invalid(file, "/stamp/mapping/" + id, "Choose one color for new swatch " + target);
       additions.set(target, color);
     }

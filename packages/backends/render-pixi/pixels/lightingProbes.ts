@@ -4,6 +4,8 @@ import {
   Environment3D,
   Light3D,
   LightProbeVolume3D,
+  Model3D,
+  ModelAnimation3D,
   Primitive3D,
   replaceLightProbeSource,
   sampleLightProbe3D,
@@ -90,8 +92,91 @@ async function wallFaces() {
   }
 }
 
+async function publishedReceivers() {
+  const s = await makeApp(240, 160, {
+    graphics3D: true,
+    presentationEntities: 16,
+    published: await (await fetch("/published.json")).json(),
+  });
+  const { world, assets } = s;
+  try {
+    const { eye, panel } = field(s);
+    const volume = await mountPanel(s, 0, "open.probes");
+    // Hold the same skeletal pose and framing so only the sampled room changes.
+    world.destroyImmediate(panel);
+    world.setField(eye, Camera3D, "height", 0.5);
+    const actor = world.spawn();
+    addTransform3D(world, actor, {
+      y: -0.1,
+      qy: Math.SQRT1_2,
+      qw: Math.SQRT1_2,
+      scaleX: 0.0025,
+      scaleY: 0.0025,
+      scaleZ: 0.0025,
+    });
+    world.add(actor, Model3D, { source: assets.asset("model3d", "Fox.glb") });
+    world.add(actor, ModelAnimation3D, { clip: "Walk", seconds: 0.25, playing: false });
+    await Effect.runPromise(assets.whenLoaded());
+    await Effect.runPromise(s.render.prepare());
+    const crossing: number[] = [];
+    let skinned = 0;
+    for (let i = 0; i <= 8; i++) {
+      const x = i / 16 - 0.25;
+      world.setField(actor, Transform3D, "x", x);
+      world.setField(eye, Transform3D, "x", x);
+      const image = await capture(s, i % 4 === 0 ? "lighting-crossing-" + i : undefined);
+      skinned = image.diagnostic.spatial!.skinnedVertices ?? 0;
+      let red = 0;
+      for (let y = 0; y < 160; y++) for (let x = 0; x < 240; x++) red += rgb(image, x, y)[0];
+      crossing.push(red);
+    }
+    const first = crossing[0]!;
+    const gain = crossing[8]! - first;
+    check(
+      "a skinned actor crosses an open partition with continuous diffuse bounce",
+      skinned > 0 &&
+        first > 1 &&
+        gain > first * 0.15 &&
+        crossing.every((value, i) => Math.abs((value - first) / gain - i / 8) < 0.04),
+      { skinned, crossing },
+    );
+
+    // The model's second UV set mirrors the red and blue halves of the lightmap.
+    world.destroyImmediate(actor);
+    world.setField(eye, Transform3D, "x", 0);
+    world.setField(eye, Camera3D, "height", 2);
+    const model = world.spawn();
+    addTransform3D(world, model);
+    world.add(model, Model3D, { source: assets.asset("model3d", "film-small.glb") });
+    world.add(model, Surface3D, {
+      slot: "Finish",
+      kind: "physical",
+      lightMap: assets.texture("two-lights.png"),
+      lightMapIntensity: Math.PI,
+    });
+    await Effect.runPromise(assets.whenLoaded());
+    await Effect.runPromise(s.render.prepare());
+    const mapped = await capture(s, "lighting-model-uv1");
+    s.app.presentation.set(volume, LightProbeVolume3D, { enabled: false });
+    compareLighting("the model lightmap excludes probe lighting", mapped, await capture(s));
+    s.app.presentation.set(volume, LightProbeVolume3D, { enabled: true });
+    world.setField(model, Surface3D, "lightMap", 0);
+    const bounce = rgb(await capture(s), 160, 80);
+    const left = rgb(mapped, 60, 80);
+    const right = rgb(mapped, 180, 80);
+    check(
+      "the model uses mirrored UV1 lighting and resumes probe sampling when the map is removed",
+      left[0] > 0.7 && left[2] < 0.1 && right[2] > 0.7 && right[0] < 0.1 && bounce[0] > 0.15,
+      { left, right, bounce },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 export async function lightingProbes() {
   await wallFaces();
+  await publishedReceivers();
   const s = await makeApp(240, 160, { graphics3D: true, presentationEntities: 16 });
   const { world, app, assets } = s;
   try {
@@ -229,6 +314,26 @@ export async function lightingProbes() {
       failed,
       plain,
     );
+    replaceLightProbeSource(app, "panel", await (await fetchFile("signed.probes")).bytes());
+    const signed = rgb(await capture(s), 120, 80);
+    check(
+      "negative L2 ringing preserves ambient light while the positive lobe survives",
+      Math.abs(signed[0] - base) < 0.005 && signed[1] > base + 0.2,
+      { base, signed },
+    );
+    world.set(panel, Surface3D, { lightMap: assets.texture("white"), lightMapIntensity: 0.1 });
+    await Effect.runPromise(assets.whenLoaded());
+    const mapped = await capture(s);
+    const surface = rgb(mapped, 120, 80);
+    check(
+      "the baked white surface contributes its own irradiance",
+      surface[0] > base + 0.02 && Math.abs(surface[1] - surface[0]) < 0.005,
+      { base, surface },
+    );
+    app.presentation.set(volume, LightProbeVolume3D, { enabled: false });
+    compareLighting("a baked surface excludes the active probe", mapped, await capture(s));
+    app.presentation.set(volume, LightProbeVolume3D, { enabled: true });
+    world.setField(panel, Surface3D, "lightMap", 0);
     replaceLightProbeSource(app, "panel", replacement);
 
     // Keep the same material and shadow configuration while swapping traversal modes.

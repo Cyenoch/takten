@@ -623,14 +623,23 @@ async function outlineInAtlas() {
     const without = await draw(undefined, { dpr }, (s) => setup(s, false));
     const d = difference(packed.pixels, files.pixels);
     const line = difference(files.pixels, without.pixels).most;
+    packed.scene.dispose();
+    files.scene.dispose();
+    const packedFill = await draw(undefined, { dpr, published: atlas }, (s) => setup(s, false));
+    const fill = difference(packedFill.pixels, without.pixels);
+    const ball = atlas.regions["ball.png"]!;
+    check(
+      `rotated fill @${dpr}: the trimmed soft edge matches its own file`,
+      fill.most <= 2 && ball.width < ball.origWidth! && ball.height < ball.origHeight!,
+      { ...fill, ball },
+    );
+    packedFill.scene.dispose();
     check(
       `outline @${dpr} of atlas regions: every pixel as from its own file`,
       d.most <= 2 && line > 200,
       { ...d, line },
     );
     without.scene.dispose();
-    packed.scene.dispose();
-    files.scene.dispose();
   }
 }
 

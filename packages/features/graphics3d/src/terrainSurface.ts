@@ -1,27 +1,7 @@
-import { MODEL_SELECTOR_BYTES } from "@takten/assets";
 import type { App } from "@takten/core";
-import { defineComponent, f32, shortString, u32, type ComponentSnapshot } from "@takten/ecs";
+import type { ComponentSnapshot } from "@takten/ecs";
 import type { SpatialMaterialValues, SurfaceProgram } from "@takten/render";
-
-/** Blend a repeating material stack over the painted base of a heightfield or a model slot. */
-export const TerrainSurface3D = defineComponent(
-  "TerrainSurface3D",
-  {
-    /** Original glTF material name. Leave empty on a Terrain3D tile. */
-    slot: shortString(MODEL_SELECTOR_BYTES),
-    /** Packed detail layers from one linear *.layers.png texture. */
-    layers: u32(),
-    /** Local metres covered by one repeat. */
-    tileSize: f32(1.8),
-    /** Strength of the tangent-space relief. */
-    relief: f32(0.45),
-    /** Width of the transition between layers of similar height. */
-    blendWidth: f32(0.35),
-    /** Fraction of the detailed finish applied to the original paint. */
-    strength: f32(1),
-  },
-  { storage: "sparse", capacity: 512 },
-);
+import type { TerrainSurface3D } from "./components";
 
 const programs = new WeakMap<App, SurfaceProgram>();
 

@@ -3,6 +3,7 @@ import {
   readVoxel,
   selectVoxel,
   voxelBounds,
+  voxelColor,
   voxelColors,
   voxelStamp,
   type VoxelChange,
@@ -339,7 +340,7 @@ function ModelView({
   }
   const swap = () => setPair([bg, fg]);
   const colorHint = (label: string, id: string) =>
-    id ? label + " · " + id + " " + doc.palette[id] : label;
+    id ? label + " · " + id + " " + voxelColor(doc.palette[id]!) : label;
   const report = (error: unknown) => setReview({ kind: "error", text: errorMessage(error) });
   const measure = (text: string) => setReview({ kind: "message", text });
   const singleSource = !draft && brush.action !== "stamp" && !!globalThis.crypto?.subtle;
@@ -591,7 +592,9 @@ function ModelView({
               pressed={panel === "palette"}
               onClick={() => setPanel("palette")}
             >
-              <span {...stylex.props(styles.swatch(doc.palette[fg] ?? "transparent"))} />
+              <span
+                {...stylex.props(styles.swatch(voxelColor(doc.palette[fg] ?? "transparent")))}
+              />
             </Button>
           </Tooltip>
           <Tooltip text={colorHint(words.swap, bg)} hint="X">
@@ -603,7 +606,10 @@ function ModelView({
               onClick={swap}
             >
               <span
-                {...stylex.props(styles.swatch(doc.palette[bg] ?? "transparent"), layout.secondary)}
+                {...stylex.props(
+                  styles.swatch(voxelColor(doc.palette[bg] ?? "transparent")),
+                  layout.secondary,
+                )}
               />
             </Button>
           </Tooltip>

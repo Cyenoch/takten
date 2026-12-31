@@ -1,4 +1,5 @@
 import {
+  CompressedTexture,
   ExternalTexture,
   LinearFilter,
   LinearMipmapLinearFilter,
@@ -15,7 +16,7 @@ export function textureStorage(texture: Texture) {
 
 export function trilinear(texture: Texture) {
   return (
-    texture.generateMipmaps &&
+    (texture.generateMipmaps || textureStorage(texture).mipmaps.length > 1) &&
     texture.magFilter === LinearFilter &&
     texture.minFilter === LinearMipmapLinearFilter
   );
@@ -60,8 +61,10 @@ export function shareModelTextures(materials: Iterable<Material>) {
   for (const material of materials) {
     for (const [slot, texture] of Object.entries(material)) {
       if (!(texture instanceof Texture) || !texture.image) continue;
-      let roles = images.get(texture.image);
-      if (!roles) images.set(texture.image, (roles = new Map()));
+      const identity =
+        texture instanceof CompressedTexture ? texture.mipmaps[0]!.data : texture.image;
+      let roles = images.get(identity);
+      if (!roles) images.set(identity, (roles = new Map()));
       const role = [
         texture.colorSpace,
         texture.type,
@@ -69,6 +72,7 @@ export function shareModelTextures(materials: Iterable<Material>) {
         texture.flipY,
         texture.premultiplyAlpha,
         texture.generateMipmaps,
+        texture.mipmaps.length,
       ].join("/");
       const owner = roles.get(role) ?? texture;
       roles.set(role, owner);

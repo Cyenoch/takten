@@ -104,6 +104,7 @@ export interface CorrectionTraceMeasurement {
 
 export interface BenchmarkReport {
   readonly schemaVersion: 1;
+  readonly playback?: MobilePlaybackReport;
   readonly recipe: string;
   readonly environment: BenchmarkEnvironment;
   readonly coldRuns: readonly BenchmarkRun[];
@@ -136,6 +137,7 @@ export interface MobileIntervalCheck {
   readonly tier: "low" | "medium";
   readonly targetMs: number;
   readonly twoPeriodMs: number;
+  readonly intervalsOverTwoPeriods: number;
   readonly p95Ms: number;
   readonly missedPeriodsShare: number;
   readonly p95Passed: boolean;
@@ -206,6 +208,7 @@ export function createBenchmarkReport(input: {
   readonly warmedRuns: readonly BenchmarkRun[];
   readonly corrections?: readonly CorrectionTraceMeasurement[];
   readonly unavailable?: readonly string[];
+  readonly mobileRepetitions?: readonly MobileRepetition[];
 }): BenchmarkReport {
   const { medianRun, worstRun } = selectMedianAndWorstRuns(input.warmedRuns);
   const gaps = new Set<string>(input.unavailable ?? []);
@@ -214,6 +217,7 @@ export function createBenchmarkReport(input: {
   }
   return {
     schemaVersion: 1,
+    ...(input.mobileRepetitions && { playback: compareMobileRepetitions(input.mobileRepetitions) }),
     recipe: input.recipe,
     environment: input.environment,
     coldRuns: input.coldRuns,
@@ -237,6 +241,7 @@ export function evaluateMobileIntervals(
       tier,
       targetMs,
       twoPeriodMs,
+      intervalsOverTwoPeriods: 0,
       p95Ms: 0,
       missedPeriodsShare: 0,
       p95Passed: false,
@@ -256,11 +261,142 @@ export function evaluateMobileIntervals(
     tier,
     targetMs,
     twoPeriodMs,
+    intervalsOverTwoPeriods: missed,
     p95Ms: win.p95,
     missedPeriodsShare,
     p95Passed,
     missedSharePassed,
     passed: p95Passed && missedSharePassed,
+  };
+}
+
+/** Explicit host events replace the interval spanning an interruption. */
+export interface PlaybackInterruption {
+  readonly reason: "background" | "device-loss";
+  readonly gapMs: number;
+  readonly reentryMs: number;
+}
+
+export interface MobileRepetition {
+  readonly workload: BenchmarkWorkload & { readonly quality: "low" | "medium" };
+  readonly phase: "warmup" | "complete" | "incomplete";
+  readonly intervals: readonly (number | PlaybackInterruption)[];
+  readonly temperatureC?: number;
+}
+
+interface PlaybackWindow extends MobileIntervalCheck {
+  readonly repetition: number;
+  readonly workload: MobileRepetition["workload"];
+  readonly samples: number;
+  readonly maxMs: number;
+  readonly temperatureC?: number;
+}
+
+export interface MobilePlaybackReport {
+  readonly active: PerformanceWindow & { readonly missedPeriodsShare: number };
+  readonly interruptions: readonly (PlaybackInterruption & {
+    readonly repetition: number;
+    readonly afterSamples: number;
+  })[];
+  readonly incomplete: readonly number[];
+  readonly windows: readonly PlaybackWindow[];
+  readonly comparison:
+    | { readonly status: "inconclusive"; readonly reasons: readonly string[] }
+    | {
+        readonly status: "compared";
+        readonly first: number;
+        readonly last: number;
+        readonly p95DeltaMs: number;
+        readonly missedShareDelta: number;
+        /** Temperatures describe observations only. They cannot establish a cause. */
+        readonly temperature: "measured" | "unavailable";
+      };
+}
+
+/** Compare complete warmed repetitions from one run. A long interval alone never marks a pause. */
+export function compareMobileRepetitions(
+  repetitions: readonly MobileRepetition[],
+): MobilePlaybackReport {
+  const active: number[] = [];
+  let missed = 0;
+  const interruptions: MobilePlaybackReport["interruptions"][number][] = [];
+  const incomplete: number[] = [];
+  const windows: PlaybackWindow[] = [];
+  let first: PlaybackWindow | undefined;
+  let last: PlaybackWindow | undefined;
+  const reasons: string[] = [];
+  for (const [index, part] of repetitions.entries()) {
+    const repetition = index + 1;
+    if (part.phase === "warmup") continue;
+    const intervals: number[] = [];
+    let interrupted = false;
+    for (const sample of part.intervals) {
+      if (typeof sample === "number") {
+        intervals.push(sample);
+        active.push(sample);
+      } else {
+        interruptions.push({ ...sample, repetition, afterSamples: intervals.length });
+        interrupted = true;
+      }
+    }
+    const { workload, temperatureC } = part;
+    const window: PlaybackWindow = {
+      repetition,
+      workload,
+      samples: intervals.length,
+      maxMs: intervals.reduce((max, value) => Math.max(max, value), 0),
+      ...evaluateMobileIntervals(intervals, workload.quality),
+      ...(temperatureC !== undefined && { temperatureC }),
+    };
+    windows.push(window);
+    missed += window.intervalsOverTwoPeriods;
+    if (part.phase !== "complete" || interrupted || !intervals.length) {
+      incomplete.push(repetition);
+      continue;
+    }
+    if (first) {
+      compareWorkloadFields("repetition " + repetition, first.workload, workload, true, reasons);
+      last = window;
+    } else {
+      first = window;
+    }
+  }
+  const report = {
+    active: {
+      ...summarizeWindow(active),
+      missedPeriodsShare: active.length ? missed / active.length : 0,
+    },
+    interruptions,
+    incomplete,
+    windows,
+  };
+  if (first) {
+    for (const repetition of incomplete) {
+      compareDisplaySettings(
+        "repetition " + repetition,
+        first.workload,
+        repetitions[repetition - 1]!.workload,
+        reasons,
+      );
+    }
+  }
+  if (!first || !last || reasons.length) {
+    if (!last) reasons.push("Two complete warmed repetitions are required");
+    return { ...report, comparison: { status: "inconclusive", reasons } };
+  }
+  return {
+    ...report,
+    comparison: {
+      status: "compared",
+      first: first.repetition,
+      last: last.repetition,
+      p95DeltaMs: last.p95Ms - first.p95Ms,
+      missedShareDelta: last.missedPeriodsShare - first.missedPeriodsShare,
+      temperature:
+        first.temperatureC === undefined || last.temperatureC === undefined
+          ? "unavailable"
+          : "measured",
+    },
   };
 }
 
@@ -282,9 +418,6 @@ function compareWorkloadFields(
   }
   if (expected.steps !== actual.steps) {
     mismatches.push(`${label} steps mismatch: ${expected.steps} vs ${actual.steps}`);
-  }
-  if (expected.quality !== actual.quality) {
-    mismatches.push(`${label} quality mismatch: "${expected.quality}" vs "${actual.quality}"`);
   }
   if (expected.actionDigest !== actual.actionDigest) {
     mismatches.push(
@@ -314,6 +447,18 @@ function compareWorkloadFields(
     mismatches.push(
       `${label} visibleCount mismatch: ${expected.visibleCount} vs ${actual.visibleCount}`,
     );
+  }
+  compareDisplaySettings(label, expected, actual, mismatches);
+}
+
+function compareDisplaySettings(
+  label: string,
+  expected: BenchmarkWorkload,
+  actual: BenchmarkWorkload,
+  mismatches: string[],
+) {
+  if (expected.quality !== actual.quality) {
+    mismatches.push(`${label} quality mismatch: "${expected.quality}" vs "${actual.quality}"`);
   }
   if (
     expected.resolution.width !== actual.resolution.width ||

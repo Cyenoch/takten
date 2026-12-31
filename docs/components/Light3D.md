@@ -2,11 +2,13 @@
 
 Component of @takten/graphics3d.
 
-A light on one render layer. Directional and spot lights point along local −Z.
+A light on one render layer. Directional, spot and rectangular lights emit along local −Z.
 
 ## Fields
 
-- `kind`: one of `"ambient"`, `"directional"`, `"hemisphere"`, `"point"`, `"spot"`. Default: `"ambient"`.
+- `kind`: one of `"ambient"`, `"directional"`, `"hemisphere"`, `"point"`, `"rectArea"` (Rectangular area light), `"spot"`. Default: `"ambient"`.
+- `width`: number in m. Default: `1`. Only has an effect if `kind` is `"rectArea"`. Rectangular emitter width along local X, in metres.
+- `height`: number in m. Default: `1`. Only has an effect if `kind` is `"rectArea"`. Rectangular emitter height along local Y, in metres.
 - `groundColor`: color as "#rrggbb". Default: `"#444444"`. Only has an effect if `kind` is `"hemisphere"`.
 - `priority`: integer. Default: `0`.
 - `lowShadow` (Shadows on low quality): true or false. Default: `false`. Only has an effect if `kind` is `"directional"`. Allow a single 1024-square shadow map on low quality.
@@ -21,6 +23,8 @@ A light on one render layer. Directional and spot lights point along local −Z.
 
 - `shadowBias` (Shadow depth bias): number. Default: `0`. Only has an effect if `castShadow` is `true`.
 - `shadowNormalBias`: number of at least 0 in m. Default: `0`. Only has an effect if `castShadow` is `true`.
+- `shadowMode` (Shadow filter): one of `"pcf"` (Fixed radius (PCF)), `"pcss"` (Contact hardening (PCSS)). Default: `"pcf"`. Only has an effect if `castShadow` is `true`. High quality can soften the shadow with increasing distance from the blocker.
+- `lightSize` (Source radius (rad or m)): number of at least 0. Default: `0.01`. Only has an effect if `shadowMode` is `"pcss"`. PCSS source radius in metres for local lights or angular radius in radians for a directional light.
 - `bakedShadow`: path of a texture, or "" for none. Default: `""`. Only has an effect if `kind` is `"directional"`. Sparse .layers.png depth field for fixed geometry under a directional light.
 - `bakedTexelSize`: number of at least 0.000001 in m. Default: `0.16`. Only has an effect if `kind` is `"directional"`. World metres per horizontal sample in the projected field.
 - `bakedHeightUnit` (Baked height step): number of at least 0.000001 in m. Default: `0.01`. Only has an effect if `kind` is `"directional"`. World metres per encoded height step.

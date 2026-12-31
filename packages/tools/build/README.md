@@ -113,20 +113,54 @@ The media cache in `.takten/cache/media` keys conversions by source bytes, impor
 
 Assign the source to a subpackage and await `platform.loadSubpackage(name)` before reading it. Every resource inherits that package, including remote delivery. The importer's output size includes the descriptor and its resources. Build reports attribute each file to the logical source and count local files against their package and total limits.
 
+### Spatial level index
+
+When a presentation model declares a base, `@project/presentation` exports `spatialIndex`. Version 1 records the target and revision, a `resources` table keyed by logical path and a `placements` list in scene and part order. Each resource entry counts its descriptor and private buffers once in bytes before package compression. `subpackage` is null for the main package. Each placement names its occurrence, chunk, optional zone, material and scene selection, required base, exact source and distance and pixel limits. Its world bounds include the eight transformed corners of both local boxes. The certificate records triangle counts, materials and the verified two-way upper bound in meters.
+
+To preserve a doorway in a rigid wall, name the wall part on its `Interior3D` face and attach an `Opening3D` to that face. Both delivered meshes must leave the opening clear along its local normal. Frame edges may touch the aperture. A shared wall is checked from both rooms. A larger geometric error allowance cannot authorize closing the opening. The wall and both room transforms form part of the verification inputs. Editing the base updates the index independently of collision and navigation.
+
 ### Declared preparation sets
 
-Export named sets in `src/authoring.ts`. Names become literal keys in the generated `@project/presentation` module. Each model entry selects a delivered scene and the required passes. Sound paths name mixer pools.
+Export `preparationSets` from `src/authoring.ts`. Names become literal keys in `@project/presentation`. Each set selects complete model, slot, particle and mixer recipes independently of scene visibility. Share the particle recipe with `spatialParticles` and the sound options with `audioPlugin`.
 
 ```ts
+import type { PreparationSets } from "@takten/build";
+import { leaves, chime } from "./effects";
+
 export const preparationSets = {
   arrival: {
     models: [{ id: "arch", path: "arch.glb", passes: ["color", "shadow", "pick"] }],
-    sounds: ["bell.mp3"],
+    materials: [
+      {
+        id: "canopy",
+        path: "trees.glb",
+        scene: "Bank",
+        slot: "Leaves",
+        alphaMode: "mask",
+        texture: "leaf.png",
+        shader: "src/shaders/leaf.shader.wgsl",
+        uniforms: { gap: 0.1 },
+        projection: "orthographic",
+        samples: 1,
+        passes: ["color", "shadow", "pick"],
+      },
+    ],
+    particles: [{ id: "fall", path: "leaves", recipe: leaves, passes: ["color"] }],
+    sounds: [{ path: "chime.mp3", ...chime }],
+    alternatives: {
+      wechat: {
+        reason: "Use the baked canopy on the compact profile",
+        models: [{ id: "grove", path: "grove.glb", passes: ["color"], samples: 1 }],
+        sounds: ["bell.mp3"],
+      },
+    },
   },
-} as const;
+} as const satisfies PreparationSets;
 ```
 
-Import `prepareVariants` from `@project/presentation` and use `const lease = yield* prepareVariants(app, "arrival")` in the Effect scope that owns the resources. Keep that scope open through first use. Check `lease.inspect()` after a device, quality or output change. The render service also accepts `prepare({ variants }, onProgress)` for model recipes with an ID, revision, path, optional scene and passes. The existing `prepare(onProgress)` warms current views.
+Each alternative replaces the entire set for that target and records its reason. The generated entry lists the selected target, revision, passes, clip pools and each resource's package, files and bytes. The build checks scene selectors, slot inputs, rigid mesh outputs and the installed mixer and particle configurations. It resolves `others` on each sound or explicit layer. A layered cue uses its name as a handle and loads only its layers. A planar entry that never imports the generated sets omits their private assets.
+
+Import `prepareVariants` from `@project/presentation` and use `const lease = yield* prepareVariants(app, "arrival")` inside the Effect scope that owns the resources. Keep the scope open through use. `lease.inspect()` returns the current evidence or a terminal invalidation reason. Reacquire after a source, device, quality or output change. Failure closes partially acquired leases and identifies the set and affected variant. The [Pixi rendering guide](../../backends/render-pixi/README.md#mixed-2d-and-3d-frames) describes device qualification.
 
 ## `@takten/build/play`
 

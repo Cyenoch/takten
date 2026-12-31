@@ -1,4 +1,4 @@
-import { Camera2D, Camera3D } from "@takten/camera";
+import { Camera2D, Camera3D, spatialViewsForPreparation } from "@takten/camera";
 import { Primitive3D, Surface3D } from "@takten/graphics3d";
 import { BlendMode, ColorAdjust, RenderTarget2D, targetTexture } from "@takten/render";
 import { addTransform3D, Transform3D } from "@takten/transform";
@@ -15,7 +15,12 @@ const tilt = { qz: Math.sqrt(0.1), qw: Math.sqrt(0.9) };
 
 async function diagonal(antialias: boolean) {
   let mode: SpatialAA = "auto";
-  const s = await makeApp(width, height, { graphics3D: true, antialias, aa: () => mode });
+  const s = await makeApp(width, height, {
+    graphics3D: true,
+    antialias,
+    aa: () => mode,
+    deband: false,
+  });
   const { app, world, render } = s;
   try {
     world.setField(s.camera, Camera2D, "active", false);
@@ -39,10 +44,13 @@ async function diagonal(antialias: boolean) {
       app.frame(0);
       const diagnostic = render.consumeFrameDiagnostic()!;
       const passes = diagnostic.passes.map((p) => p.id);
-      const { samples, intermediateBytes } = diagnostic.resources!.views[0]!;
+      const { samples, intermediateBytes, resolves, resolveBytes } =
+        diagnostic.resources!.views[0]!;
       const quality = diagnostic.spatial!.views[0]!.quality!;
       return {
         samples,
+        resolves,
+        resolveBytes,
         intermediateBytes,
         passes,
         compiled: diagnostic.stats.programsCompiled,
@@ -68,19 +76,85 @@ async function diagonal(antialias: boolean) {
         alphaMode: "blend",
         blend: BlendMode.Multiply,
       });
-      const single = measure();
+      const silhouette = (image: typeof initial) =>
+        image.all().filter((_, i) => {
+          const pixel = i >> 2;
+          return Math.abs((pixel % width) - 64) > 4 || Math.abs(Math.floor(pixel / width) - 48) > 4;
+        });
+      const baseline = silhouette(initial);
+      const captureReader = async () => {
+        const cost = measure();
+        const image = await s.pixels();
+        const unaffected = silhouette(image).every((v, i) => v === baseline[i]);
+        return { ...cost, unaffected, color: image.at(64, 48) };
+      };
+      const multiply = await captureReader();
+      world.set(reader, Surface3D, { blend: BlendMode.Subtract });
+      const subtract = await captureReader();
+      const front = world.spawn();
+      addTransform3D(world, front, { z: 1.2, scaleX: 0.1, scaleY: 0.1 });
+      world.add(front, Primitive3D, { kind: "plane" });
+      world.add(front, Surface3D, {
+        kind: "basic",
+        color: 0x808080,
+        alphaMode: "blend",
+        blend: BlendMode.Multiply,
+      });
+      const overlap = await captureReader();
+      world.destroyImmediate(front);
+      world.setField(reader, Transform3D, "x", 10);
+      const outside = await captureReader();
+      check(
+        "an off-camera destination reader releases its resolve image",
+        outside.samples === first.samples &&
+          outside.resolves === first.resolves &&
+          outside.resolveBytes === first.resolveBytes &&
+          outside.intermediateBytes === first.intermediateBytes &&
+          outside.unaffected,
+        { first, outside },
+      );
+      world.setField(reader, Transform3D, "x", 0);
       world.setField(reader, Primitive3D, "visible", false);
       const restored = measure();
+      const bytes = width * height * 8;
       check(
-        "auto follows destination readers in both directions on the first changed frame",
-        single.samples === 1 &&
-          single.quality.aa === "smaa" &&
-          single.passes.join() === "world3D,smaaEdges,smaaWeights,smaaBlend,ui" &&
-          restored.samples === 4 &&
-          restored.quality.aa === "msaa" &&
-          restored.passes.join() === first.passes.join() &&
+        "successive readers share one image and see the previous resolved color",
+        overlap.samples === 4 &&
+          overlap.resolves === 3 &&
+          overlap.unaffected &&
+          close([overlap.color], [[114, 114, 114]]) &&
+          first.resolveBytes === bytes &&
+          restored.resolveBytes === bytes &&
+          [multiply, subtract, overlap].every(
+            (c) =>
+              c.intermediateBytes === first.intermediateBytes + bytes &&
+              c.resolveBytes === 2 * bytes,
+          ) &&
+          multiply.resolves === 2 &&
+          subtract.resolves === 2 &&
+          restored.resolves === 1 &&
+          restored.intermediateBytes === first.intermediateBytes,
+        { first, multiply, subtract, overlap, restored },
+      );
+      check(
+        "destination readers preserve hardware MSAA and every unaffected silhouette pixel",
+        [multiply, subtract, restored].every(
+          (cost) =>
+            cost.samples === 4 &&
+            cost.quality.aa === "msaa" &&
+            cost.passes.join() === first.passes.join(),
+        ) &&
+          multiply.unaffected &&
+          subtract.unaffected &&
+          close(
+            [multiply.color, subtract.color],
+            [
+              [128, 128, 128],
+              [229, 229, 229],
+            ],
+          ) &&
           initial.png === (await s.pixels()).png,
-        { single, restored },
+        { multiply, subtract, restored },
       );
       for (const forced of ["fxaa", "smaa"] as const) {
         mode = forced;
@@ -323,8 +397,12 @@ async function targetCoverage() {
   }
 }
 
-async function prepareTarget(tier: "high" | "low") {
-  const s = await makeApp(64, 64, { graphics3D: true, aa: "auto" });
+async function prepareTarget(tier: "high" | "low", selectedSamples?: 1 | 2 | 4) {
+  const s = await makeApp(64, 64, {
+    graphics3D: true,
+    aa: "auto",
+    antialias: selectedSamples !== undefined,
+  });
   const { app, world, assets, render } = s;
   try {
     render.setQuality(tier);
@@ -337,30 +415,96 @@ async function prepareTarget(tier: "high" | "low") {
       tier === "low"
         ? assets.declare("texture", "target:delayed")
         : targetTexture(assets, "loaded");
-    world.add(camera, RenderTarget2D, { texture, width: 64, height: 64 });
+    world.add(camera, RenderTarget2D, {
+      texture,
+      width: 64,
+      height: 64,
+      ...(selectedSamples && { samples: selectedSamples }),
+    });
     const panel = world.spawn();
     addTransform3D(world, panel, tilt);
     world.add(panel, Primitive3D, { kind: "plane" });
     world.add(panel, Surface3D, { kind: "basic", color: 0xffffff });
     await Effect.runPromise(assets.whenLoaded());
     const filter = tier === "low" ? "fxaa" : "smaaBlend";
-    for (const phase of ["startup", "recovery"] as const) {
+    const phases = selectedSamples ? ["selected"] : ["startup", "recovery"];
+    for (const phase of phases) {
       if (phase === "recovery") await s.loseGpu();
-      await Effect.runPromise(phase === "startup" ? render.prepare("startup") : render.prepare());
+      if (phase === "selected") {
+        const target = spatialViewsForPreparation(app, render.size).find(
+          (entry) => entry.destination === texture,
+        );
+        if (!target || render.spatial.kind !== "rendered" || !render.spatial.warmupView)
+          throw new Error("Missing named camera warmup");
+        await Effect.runPromise(render.spatial.warmupView(target.view, texture));
+      } else {
+        await Effect.runPromise(phase === "startup" ? render.prepare("startup") : render.prepare());
+      }
       await Effect.runPromise(assets.whenLoaded([texture]));
       render.requestFrameDiagnostic();
       app.frame(0);
       const diagnostic = render.consumeFrameDiagnostic()!;
       const passes = diagnostic.passes.map((p) => p.id);
       const compiled = diagnostic.stats.programsCompiled;
+      const samples = diagnostic.resources!.views.find(
+        (view) => view.view.destination === texture,
+      )!.samples;
+      const requested = selectedSamples ?? 1;
+      // WebGPU and GL contexts without a 2x attachment use the 1x post-filter path.
+      const fallback = requested === 2 && samples === 1;
       check(
-        phase + " prepares " + filter + " for a named target without a screen camera",
+        `${phase} prepares ${requested}x ${tier} target with ${samples}x effective sampling and ${samples === 1 ? filter : "MSAA"}`,
         render.displayedTarget(texture)?.camera === camera &&
-          passes.includes(filter) &&
+          (samples === requested || fallback) &&
+          passes.includes(filter) === (samples === 1) &&
           compiled === 0,
-        { passes, compiled },
+        { requested, samples, passes, compiled },
       );
     }
+  } finally {
+    s.dispose();
+  }
+}
+
+async function prepareScreenCamera() {
+  const s = await makeApp(64, 64, { graphics3D: true, aa: "off", deband: false });
+  const { app, world, render } = s;
+  try {
+    render.setQuality("high");
+    world.setField(s.camera, Camera2D, "active", false);
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 4 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 2 });
+    world.add(camera, ColorAdjust, { enabled: false, saturation: 0 });
+    const panel = world.spawn();
+    addTransform3D(world, panel);
+    world.add(panel, Primitive3D, { kind: "plane" });
+    world.add(panel, Surface3D, { kind: "basic", color: 0xff0000 });
+    world.flush();
+    const { view } = spatialViewsForPreparation(app, render.size)[0]!;
+    if (render.spatial.kind !== "rendered" || !render.spatial.warmupView)
+      throw new Error("Missing screen camera warmup");
+    await Effect.runPromise(render.spatial.warmupView(view));
+    const draw = async () => {
+      const request = render.requestFrameDiagnostic();
+      app.frame(0);
+      const compiled = request.consume()!.stats.programsCompiled;
+      const rgb = (await s.pixels("display")).at(32, 32);
+      return { compiled, rgb };
+    };
+    const direct = await draw();
+    world.setField(camera, ColorAdjust, "enabled", true);
+    const graded = await draw();
+    check(
+      "selected screen warmup covers the direct output and its dormant display adjustment",
+      direct.compiled === 0 &&
+        graded.compiled === 0 &&
+        direct.rgb[0]! > 200 &&
+        direct.rgb[1]! < 10 &&
+        graded.rgb[1]! > 30 &&
+        Math.abs(graded.rgb[0]! - graded.rgb[1]!) <= 1,
+      { direct, graded },
+    );
   } finally {
     s.dispose();
   }
@@ -452,5 +596,10 @@ export async function spatialAA() {
   await targetCoverage();
   await prepareTarget("high");
   await prepareTarget("low");
+  await prepareTarget("high", 1);
+  await prepareTarget("low", 1);
+  await prepareTarget("high", 2);
+  await prepareTarget("high", 4);
+  await prepareScreenCamera();
   await prepareBehindLoadingScreen();
 }

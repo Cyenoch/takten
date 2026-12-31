@@ -332,6 +332,14 @@ fn tkSheetCell(frame: f32, grid: vec2f, uv: vec2f, sampling: vec4f, flags: u32) 
   return tkDecodeImage(textureSampleLevel(baseMap, baseSampler, p, 0.0), flags);
 }
 
+// Anchor stochastic cutouts to local space at the projected texel scale.
+fn tkAlphaThreshold(position:vec3f, flags:u32, cutoff:f32)->f32 {
+  let footprint=max(length(dpdx(position)),length(dpdy(position)));
+  if (flags & 64u)==0u {return cutoff;}
+  let cell=floor(position*exp2(floor(log2(20.0/max(footprint,1e-8)))));
+  return max(1e-6,fract(52.982*fract(dot(cell,vec3f(0.06711,0.00584,0.037)))));
+}
+
 fn tkOpacity(sampleAlpha: f32, vertexAlpha: f32, mat: u32) -> f32 {
   // Round the product of texture and interpolated vertex coverage first.
   // Color, outlines and shadow maps must agree even at the exact mask cutoff.
@@ -730,6 +738,30 @@ fn tkEnvironmentAces(rgb: vec3f) -> vec3f {
 }
 
 ${TONE_WGSL}
+fn tkEnvironmentNeutral(rgb: vec3f) -> vec3f {
+  let black = min(rgb.r, min(rgb.g, rgb.b));
+  let color = rgb - select(0.04, black - 6.25 * black * black, black < 0.08);
+  let peak = max(color.r, max(color.g, color.b));
+  if peak < 0.76 { return color; }
+  let shoulder = 1.0 - 0.0576 / (peak - 0.52);
+  let chroma = 1.0 / (1.0 + 0.15 * (peak - shoulder));
+  return mix(vec3f(shoulder), color * (shoulder / peak), chroma);
+}
+
+// The environment operator works in Rec. 2020 primaries. The 2.2 power is part of
+// the AgX look before converting back to linear sRGB, ahead of the display transfer.
+fn tkEnvironmentAgX(rgb: vec3f) -> vec3f {
+  let rec2020 = mat3x3f(vec3f(0.6274, 0.0691, 0.0164), vec3f(0.3293, 0.9195, 0.0880),
+                      vec3f(0.0433, 0.0113, 0.8956)) * rgb;
+  let inset = mat3x3f(vec3f(0.85662715, 0.13731897, 0.11189821), vec3f(0.09512124, 0.76124199, 0.07679942),
+                      vec3f(0.04825161, 0.10143904, 0.81130237));
+  let outset = mat3x3f(vec3f(1.12710058, -0.14132976, -0.14132976), vec3f(-0.11060664, 1.15782370, -0.11060664),
+                       vec3f(-0.01649394, -0.01649394, 1.25193641));
+  let look = outset * tkAgXContrast(inset * rec2020);
+  let linear = pow(max(look, vec3f(0.0)), vec3f(2.2));
+  return saturate(mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006),
+                          vec3f(-0.0728, -0.0083, 1.1187)) * linear);
+}
 ${spatialDisplayWGSL}
 @group(1) @binding(16) var tkGlow: texture_2d<f32>;
 
@@ -792,7 +824,9 @@ fn tkEdgeShadow(uv: vec2f) -> f32 {
   }
   let straight = max(radiance, vec3f(0.0)) * (exposure / max(alpha, 1e-6));
   var mapped = straight;
-  if camera.environment.z > 0.0 { mapped = tkEnvironmentAces(straight); }
+  if camera.environment.z == 1.0 { mapped = tkEnvironmentAces(straight); }
+  else if camera.environment.z == 2.0 { mapped = tkEnvironmentNeutral(straight); }
+  else if camera.environment.z == 3.0 { mapped = tkEnvironmentAgX(straight); }
   else { mapped = tkTone(straight, curve); }
   let outlined = tkOutline(uv, vec4f(mapped * alpha, alpha), input.associated);
   return tkDisplay(outlined, uv, grade, post, display);
@@ -893,7 +927,8 @@ const viewRay = /* wgsl */ `
   let direction = select(camera.back.xyz, tkUnit(-ray), camera.eye.w > 0.0);`;
 
 const cameraCoverage = /* wgsl */ `
-  if face * control.x < 0.0 || opacity < bright.a || tkCutaway(mat, input.viewPosition, false) ||
+  let threshold=tkAlphaThreshold(input.local,u32(control.y),bright.a);
+  if face * control.x < 0.0 || opacity < threshold || tkCutaway(mat, input.viewPosition, false) ||
      !tkDetailVisible(input.clip.xy, input.detailCoverage) { discard; }`;
 
 function coverageFragments(shader?: SurfaceProgram) {
@@ -926,7 +961,8 @@ function coverageFragments(shader?: SurfaceProgram) {
   ${viewRay}
   let pixel = tkScreenUv(input.viewPosition);
   ${alpha}
-  if face * shadowSide < 0.0 || alpha < tkRow(mat + 1u).w || tkCutaway(mat, input.viewPosition, true) ||
+  let threshold=tkAlphaThreshold(input.local,u32(control.y),tkRow(mat+1u).w);
+  if face * shadowSide < 0.0 || alpha < threshold || tkCutaway(mat, input.viewPosition, true) ||
      !tkDetailVisible(input.clip.xy, input.detailCoverage) { discard; }
 }
 `;

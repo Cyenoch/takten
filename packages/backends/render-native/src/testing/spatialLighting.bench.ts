@@ -41,6 +41,7 @@ import {
 import { Effect } from "effect";
 import { nativePrimitives } from "../../../../tools/build/src/nativeModel";
 import { bakeLightProbeVolume } from "../../../../tools/media/src/models/bake";
+import { signedProbe } from "../../../render-pixi/pixels/lightingBake";
 import { NativeRender, nativeRender } from "../index";
 import { modelPacket } from "./modelPacket";
 import { checkHorizonCoverage, checkLightVolumes, checkShadowCoverage } from "./shadowCoverage";
@@ -107,7 +108,7 @@ const verify = Effect.gen(function* () {
   };
   const camera = create(0, 0, 10);
   world.add(camera, Camera3D);
-  world.add(camera, Environment3D, { exposure: 1 });
+  world.add(camera, Environment3D, { exposure: 1, toneMapping: "linear" });
   const view = view3D({
     camera,
     cameraWorld: world,
@@ -798,7 +799,25 @@ const verify = Effect.gen(function* () {
   const changed = inspect();
   const green = read();
   assert(sample(green, 0.1, 0, 1) > 0.03 && sample(green, 0.1, 0) < 0.01);
+  world.add(create(0, 0, 0), Light3D, { kind: "ambient", intensity: 0.5 });
+  replaceLightProbeSource(app, "panel", undefined);
+  draw();
+  const ambient = sample(read(), 0.1, 0);
+  replaceLightProbeSource(app, "panel", signedProbe());
+  const signed = inspect(probePick).pixel;
+  assert(signed?.status === "measured" && signed.reference?.probe);
+  assert(ambient > 0.02 && Math.abs(signed.color[0] - ambient) < 0.005);
+  assert(signed.color[1] > ambient + 0.2 && signed.reference.probe.irradiance[0] === 0);
+  const control = read();
+  const rectangle = create(0, 0, 2);
+  world.add(rectangle, Light3D, { kind: "rectArea", intensity: 10 });
+  const panelDecision = inspect().lights.find((light) => light.entity === rectangle)?.decision;
+  assert.equal(panelDecision, "unsupported");
+  assert.equal(Buffer.compare(read(), control), 0, "A native panel altered the other lights");
   yield* write("probes", {
+    panelDecision,
+    ambient,
+    signed,
     active,
     resident,
     degenerate,
@@ -921,7 +940,11 @@ const verify = Effect.gen(function* () {
   yield* assets.whenLoaded([texture]);
   const another = create(0, 0, 10);
   world.add(another, Camera3D);
-  world.add(another, Environment3D, { exposure: 0.65, localLights: "clustered" });
+  world.add(another, Environment3D, {
+    exposure: 0.65,
+    localLights: "clustered",
+    toneMapping: "linear",
+  });
   world.setField(camera, Environment3D, "localLights", "clustered");
   const redLamp = create(-1, 0, 3);
   const greenLamp = create(1, 0, 3);

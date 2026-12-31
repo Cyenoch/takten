@@ -1,5 +1,17 @@
+import { encodeLightProbeData, probeRows } from "@takten/graphics3d";
 import { affine3D } from "@takten/math";
 import { bakeLightProbeVolume } from "@takten/media/model-bake";
+
+// The same quadratic basis term has opposite signs in the red and green channels.
+export function signedProbe() {
+  const data = new Float32Array(probeRows * 4);
+  data[18] = -1;
+  data[19] = 1;
+  data[27] = 1;
+  for (let i = 31; i < data.length; i += 4) data[i] = 2;
+  const size = { x: 1, y: 1, z: 1 };
+  return encodeLightProbeData({ size, resolution: size, data });
+}
 
 // A red emitter overhangs only the +X face of the wall. The wall itself is the receiver.
 export function bakeWall() {

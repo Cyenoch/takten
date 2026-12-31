@@ -59,7 +59,8 @@ export async function workspaceModel(
   }
   const { revision, bytes, digest } = await documents.inspect(
     expectedRevision,
-    ({ revision }, _, __, binary) => {
+    ({ revision }, _, __, binaries) => {
+      const binary = binaries.get(file);
       if (
         !binary ||
         !/\.glb$/i.test(model) ||
@@ -68,7 +69,7 @@ export async function workspaceModel(
         throw new Error("[NOT_FOUND] Expected a GLB asset: " + model);
       return { revision, ...binary };
     },
-    file,
+    () => [file],
   );
   if (action === "source") return bytes;
   let inspection = lastInspection.get(documents);
@@ -126,6 +127,7 @@ export const runModelTool = Effect.fn("Models.run")(
         const snapshot = await client.request({
           type: "snapshot",
           ...(expectedRevision &&
+            request.name !== "collision.accept" &&
             !(request.name === "motion.bake" && request.args.publish) && { expectedRevision }),
         });
         const { revision, source } = snapshot;
