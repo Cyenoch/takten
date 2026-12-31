@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.13](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.12...@takten/tools-host@0.1.0-alpha.13) (2026-12-30)
+
+
+### Features
+
+* preserve 2D artwork and bindings across import and recovery ([7d7d188](https://github.com/Cyenoch/takten/commit/7d7d1883894e0eb2e97833bf8945e0177cce8259))
+
 ## [0.1.0-alpha.12](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.11...@takten/tools-host@0.1.0-alpha.12) (2026-12-30)
 
 
