@@ -5,6 +5,9 @@ Run `takten dev` and move with WASD or the arrow keys. The `main` scene in
 moves every player from its authored position at `SPEED` pixels per second.
 Run `bun test` to check the original one-player setup.
 
+For a HUD, menu or touch control, follow the [game UI guide](AGENTS.md) to mount
+a Takten TSX view beside `src/main.ts`.
+
 ## Edit a placement
 
 The `Player` tag lives in `src/components.ts`. The tools register components in

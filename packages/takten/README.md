@@ -23,6 +23,14 @@ bun add -d takten@alpha
 bunx takten --help
 ```
 
+## Game UI
+
+Build HUDs, menus and touch controls on the game canvas with Takten TSX.
+Use `@takten/ui` for layout and signals and `@takten/ui-kit` for buttons, dialogs and lists.
+New projects include a working example in `.takten/docs/game-ui.md`.
+In an existing game, run `bunx takten@alpha docs` or ask your MCP client for `ui.guide`.
+For a playable touch control, try `bunx takten@alpha new arena --template action-2d` and open `arena/src/hud.tsx`.
+
 ## 3D games
 
 The starter project uses 2D. To add 3D views, register `cameraPlugin` from `@takten/camera`, then [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) before the renderer. Use `bunx takten@alpha editor .` to place models and preview animations. The [Afterglow example](https://github.com/Cyenoch/takten/tree/main/examples/afterglow) shows two 3D views with shared effects.

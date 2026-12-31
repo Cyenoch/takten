@@ -1,4 +1,4 @@
-import { join, relative } from "node:path";
+import { resolve } from "node:path";
 import { API } from "typescript/async";
 import {
   isArrowFunction,
@@ -17,7 +17,10 @@ import {
   type Node,
   type CallExpression,
 } from "typescript/ast";
-import type { Problem } from "@takten/tools-host";
+import { startScreenModuleCandidates } from "@takten/build";
+import { problemFile, type Problem, type Project } from "@takten/tools-host";
+
+import { domGameUi } from "./domGameUi";
 
 const callbacks = new Map([
   ["system", 2],
@@ -39,21 +42,36 @@ const iterations = new Set([
 const method = (call: CallExpression) =>
   isPropertyAccessExpression(call.expression) ? call.expression.name.text : undefined;
 
+const excludedDirectory =
+  /^(?:dist|scripts|plugins)\/|(?:^|\/)(?:node_modules|\.takten|admin|server|tests?|__tests__)\//;
+const excludedFile = /\.(?:d|test|spec|server)\.[cm]?[jt]sx?$/;
+
+function location(game: Pick<Project, "root">, node: Node) {
+  const source = node.getSourceFile();
+  const { line, character } = source.getLineAndCharacterOfPosition(node.getStart());
+  return { file: problemFile(game, source.fileName), line: line + 1, column: character + 1 };
+}
+
 /** Follow resolved project declarations so aliases, shadowed names and Map.get keep their own meaning. */
-export async function hotReadProblems(root: string, config: string): Promise<Problem[]> {
+export async function gameSourceProblems(game: Project, config: string): Promise<Problem[]> {
   const api = new API();
   try {
     const snapshot = await api.createSnapshot({ openProjects: [config] });
     const project = snapshot.getConfiguredProject(config);
     if (!project) throw new Error("Cannot inspect game source in " + config);
     const { program, checker } = project;
-    const sourceDir = join(root, "src").replaceAll("\\", "/") + "/";
-    const local = (file: string) =>
-      file.replaceAll("\\", "/").startsWith(sourceDir) && !/\.(test|spec|d)\.tsx?$/.test(file);
+    // The generated game config includes the entry, platform variants and shared imports.
+    const root = game.root.replaceAll("\\", "/") + "/";
+    const entry = game.entry.replaceAll("\\", "/");
+    const local = (file: string) => {
+      if (!file.startsWith(root)) return false;
+      const path = file.slice(root.length);
+      return file === entry || (!excludedDirectory.test(path) && !excludedFile.test(path));
+    };
     const hot = new Set<Node>();
     const factories: Node[] = [];
     const problems: Problem[] = [];
-    function scan(node: Node) {
+    function inspectHotRead(node: Node) {
       if (isIterationStatement(node, false)) hot.add(node);
       if (isCallExpression(node)) {
         const name = method(node);
@@ -62,11 +80,35 @@ export async function hotReadProblems(root: string, config: string): Promise<Pro
           factories.push(node.arguments[index]!);
         if (name && iterations.has(name) && node.arguments[0]) hot.add(node.arguments[0]);
       }
-      node.forEachChild(scan);
     }
-    for (const file of (await program.getSourceFileNames()).filter(local)) {
+    const files = (await program.getSourceFileNames()).filter(local);
+    // The loading screen runs before game plugins and their canvas UI are available.
+    const { use } = game.config.startScreen;
+    const startScreen =
+      use &&
+      startScreenModuleCandidates(use)
+        .map((candidate) => resolve(game.root, candidate).replaceAll("\\", "/"))
+        .find((candidate) => files.some((file) => file === candidate));
+    for (const file of files) {
       const source = await program.getSourceFile(file);
-      if (source) scan(source);
+      if (!source || source.isDeclarationFile) continue;
+      const ui = file === startScreen ? undefined : domGameUi(project, source);
+      function scan(node: Node) {
+        inspectHotRead(node);
+        ui?.visit(node);
+        node.forEachChild(scan);
+      }
+      scan(source);
+      const mount = await ui?.firstMount();
+      if (mount) {
+        problems.push({
+          severity: "warning",
+          code: "dom-game-ui",
+          ...location(game, mount),
+          message: "Browser DOM controls are unavailable in WeChat and Douyin Mini Games.",
+          fix: "Use Box from @takten/ui and Button from @takten/ui-kit in canvas TSX. Call MCP `ui.guide` or run `takten docs` and open `.takten/docs/game-ui.md`.",
+        });
+      }
     }
     async function callable(node: Node) {
       if (!isIdentifier(node)) return node;
@@ -130,14 +172,10 @@ export async function hotReadProblems(root: string, config: string): Promise<Pro
           continue;
         if (method(call) === "read" && call.arguments[2]) hot.add(call.arguments[2]);
         if (method(call) !== "get") continue;
-        const source = call.getSourceFile();
-        const { line, character } = source.getLineAndCharacterOfPosition(call.getStart());
         problems.push({
           severity: "warning",
           code: "allocating-world-get",
-          file: relative(root, source.fileName),
-          line: line + 1,
-          column: character + 1,
+          ...location(game, call),
           message: "World.get allocates a component snapshot on a repeated path.",
           fix: "Read one field with getField or field, or use a read cursor or query for several fields.",
         });

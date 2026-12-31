@@ -168,9 +168,27 @@ test("takten audit: reports only the assets nothing refers to", async () => {
   expect(unreferenced[0]).toContain("assets/unused.png");
 });
 
-test("CLI and MCP check locate the same hot helper and preserve a retained inspection snapshot", async () => {
+test("CLI and MCP check agree on hot reads and DOM overlays before and after a canvas edit", async () => {
   const project = await newProject("hot-paths");
+  await configure(project, { startScreen: { use: "./src/loading" } });
+  await Bun.write(
+    join(project, "src/loading.ts"),
+    `import type { StartScreen } from "@takten/platform";
+export const startScreen: StartScreen = () => {
+  const panel = document.body.appendChild(document.createElement("div"));
+  return (state) => { panel.textContent = state.status; };
+};`,
+  );
   const file = join(project, "src/main.ts");
+  const hud = join(project, "src/hud.tsx");
+  await Bun.write(
+    hud,
+    `export function Hud() {
+  const button = document.createElement("button");
+  button.textContent = "Play";
+  document.body.appendChild(button);
+}`,
+  );
   const template = await Bun.file(file).text();
   const source = [
     'import {createApp as configureProbe} from "@takten/core";',
@@ -179,17 +197,43 @@ test("CLI and MCP check locate the same hot helper and preserve a retained inspe
     "function xOf(w:GameWorld,id:Id) {return w.get(id, Position).x;}",
     "export const inspect=(w:GameWorld,id:Id)=>{const held=w.get(id,Position);return ()=>held.x;};",
     'export const probe=()=>configureProbe().system("update","probe",({world})=>()=>{xOf(world,world.spawn());}).frame("paint",({world})=>()=>{world.get(world.spawn(),Position).y;});',
+    'export { Hud } from "./hud";',
     template,
   ].join("\n");
   await Bun.write(file, source);
-  const reports = (result: { problems: Problem[] }) =>
-    result.problems.filter((problem) => problem.code === "allocating-world-get");
+  const reports = (result: { ok: boolean; problems: Problem[] }) => {
+    expect(result.ok).toBeTrue();
+    return result.problems.filter(
+      (problem) => problem.code === "allocating-world-get" || problem.code === "dom-game-ui",
+    );
+  };
   const cli = async () => reports(JSON.parse(await succeed("check", project, "--json")));
   const before = await cli();
-  expect(before.map((p) => p.line).sort()).toEqual([4, 6]);
+  expect(
+    before
+      .filter((p) => p.code === "allocating-world-get")
+      .map((p) => p.line)
+      .sort(),
+  ).toEqual([4, 6]);
+  const overlays = before.filter((p) => p.code === "dom-game-ui");
+  expect(overlays).toMatchObject([
+    { severity: "warning", file: "src/hud.tsx", line: 4, column: 3 },
+  ]);
+  expect(overlays[0]!.message).toContain("Mini Games");
+  expect(overlays[0]!.fix).toContain("Box from @takten/ui");
+  expect(overlays[0]!.fix).toContain("Button from @takten/ui-kit");
+  expect(overlays[0]!.fix).toContain("ui.guide");
+  expect(overlays[0]!.fix).toContain("takten docs");
+  expect(overlays[0]!.fix).toContain(".takten/docs/game-ui.md");
   const { client, json } = await connectAgent(project);
   try {
     expect(reports(await json("check"))).toEqual(before);
+    await Bun.write(
+      hud,
+      `import { Box } from "@takten/ui";
+import { Button } from "@takten/ui-kit";
+export const Hud = () => <Box><Button>Play</Button></Box>;`,
+    );
     await Bun.write(
       file,
       source

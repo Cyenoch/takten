@@ -2,6 +2,9 @@
 
 Starter combining a cross-platform Takten client with a shared Effect 4.2 `HttpApi` contract and a bundled Bun server.
 
+For HUDs, menus and touch controls, follow the [game UI guide](AGENTS.md) to mount
+a Takten TSX view beside `src/client/main.ts`. The admin site has its own browser UI.
+
 ## Capabilities
 
 - `ecs`, `sprite` (client simulation and rendering)

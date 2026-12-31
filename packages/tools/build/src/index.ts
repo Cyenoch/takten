@@ -3,6 +3,7 @@ export type { PreparationSets } from "./sceneCompiler";
 export { boxMip } from "./nativeMipmaps";
 export { openModelGeometry } from "./modelGeometry";
 export { isProjectInput, listProjectFiles } from "./projectFiles";
+export { startScreenModuleCandidates } from "./startScreen";
 export {
   isSpriteManifest,
   spriteManifest,

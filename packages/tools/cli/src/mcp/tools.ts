@@ -9,6 +9,7 @@ import {
   verifyPageCursor,
   type LoadedAuthoring,
 } from "@takten/build";
+import { emptyInput } from "@takten/commands";
 import { vfxBakeRequest } from "@takten/editor/vfx-bake";
 import { logger } from "@takten/log";
 import {
@@ -36,6 +37,7 @@ import { buildRoomContainerReceipt } from "../commands/build";
 import { bakeVfx, vfxBakeDescription } from "../commands/vfxBake";
 import { checkProjectReport, summarizeTargetReports } from "../checkProject";
 import { activeLayers } from "../modelLayers";
+import { readGameUiGuide } from "../newProject";
 import { inspect3d, navigationInspectionInput, physicsInspectionInput } from "../inspection3d";
 import { sceneInput } from "../sceneSelection";
 import { auditRender, lightingPixel } from "../renderAudit";
@@ -880,6 +882,12 @@ export function projectTools(
         spatialOutput,
       ),
       defineTool(
+        "ui.guide",
+        "Build in-game HUDs, menus and touch controls on the canvas. Returns a working Takten TSX example with @takten/ui, @takten/ui-kit and game input routing.",
+        emptyInput,
+        async () => text(await readGameUiGuide()),
+      ),
+      defineTool(
         "ui.layout_tree",
         "Outputs the retained @takten/ui runtime tree when a live run has UiApi, or falls back to declarative UI-layer scene entities (with depth, parent/children, and rects).",
         Schema.Struct({
@@ -1039,7 +1047,7 @@ export function projectTools(
       ),
       defineTool(
         "check",
-        `Says what is wrong with the project: types, scenes and other files, assets, target-specific dependency/feature audits, package sizes, media costs, and whether recordings still play the same. ${sourceHelp}`,
+        `Checks types, scenes, game UI portability, assets, target dependencies and features, package sizes, media costs and replay consistency. ${sourceHelp}`,
         Schema.Struct({
           ...snapshotFields,
           frozen: Schema.optionalKey(

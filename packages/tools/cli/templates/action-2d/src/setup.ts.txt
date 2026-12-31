@@ -1,5 +1,6 @@
-import { button, defineActions, floatingJoystick, vector, virtualButton } from "@takten/input";
+import { button, defineActions, floatingJoystick, vector } from "@takten/input";
 import { defineLayers } from "@takten/render";
+import { uiKey } from "@takten/ui";
 
 export const layers = defineLayers(
   "ground",
@@ -25,8 +26,7 @@ export const actions = defineActions({
     joystick: floatingJoystick(),
   }),
   dash: button({
-    keys: ["Space", "ShiftLeft"],
+    keys: ["Space", "ShiftLeft", uiKey("dash")],
     gamepadButtons: [0, 1],
-    touch: virtualButton({ anchor: { x: 1, y: 1 }, offset: { x: -72, y: -72 }, radius: 44 }),
   }),
 });

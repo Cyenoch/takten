@@ -16,6 +16,7 @@ import {
   queryPhysicsOverlaps,
   querySceneBounds,
   queryUiLayoutTree,
+  type RuntimeUiTreeNode,
 } from "../src/spatial";
 
 setDefaultTimeout(60_000);
@@ -26,7 +27,7 @@ beforeAll(async () => {
 });
 afterAll(() => rm(temp, { recursive: true, force: true }));
 
-const { engine, newProject } = cliIn(() => temp);
+const { engine, newProject, newProjectByCommand, succeed } = cliIn(() => temp);
 
 /** Builds a small 16x32 RGBA PNG buffer for Sprite texture size checks. */
 function makePng(width: number, height: number): Uint8Array {
@@ -473,6 +474,57 @@ describe("AX spatial queries (CLI + MCP): scene.bounds, camera.visible_entities,
       expect(overlaps.overlaps[0]).toMatchObject({ a: "coin_near", b: "hero" });
 
       expect(errors).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("the CLI and MCP game UI guide opens and closes a dialog in a new game", async () => {
+    const project = await newProjectByCommand("game-ui");
+    const instructions = join(project, "AGENTS.md");
+    const example = join(project, ".takten/docs/game-ui.md");
+    const guide = await Bun.file(example).text();
+    await Bun.write(instructions, "Custom instructions\n");
+    await rm(example);
+    const index = (await succeed("docs", project)).trim();
+    expect(await Bun.file(index).text()).toContain("](game-ui.md)");
+    expect(await Bun.file(instructions).text()).toBe("Custom instructions\n");
+    expect(await Bun.file(example).text()).toBe(guide);
+    const [view, imports, setup] = Array.from(
+      guide.matchAll(/^```tsx?\n([\s\S]*?)^```/gm),
+      (block) => block[1]!,
+    );
+    if (!view || !imports || !setup) throw new Error("Incomplete TSX example");
+    await Bun.write(join(project, "src/hud.tsx"), view);
+    const entry = join(project, "src/main.ts");
+    const source = await Bun.file(entry).text();
+    await Bun.write(
+      entry,
+      imports + source.replace(/return createApp\([\s\S]*?\.use\(playerPlugin\);/, setup),
+    );
+
+    const { client, call, json } = await connectAgent(project);
+    try {
+      expect((await call("ui.guide")).text).toBe(guide);
+      const width = 240;
+      const { run } = await json("run_start", { width, height: 320 });
+      const tree = async (): Promise<Pick<RuntimeUiTreeNode, "text" | "rect" | "role">[]> =>
+        (await json("ui.layout_tree", { run })).nodes;
+      const tap = async (caption: string) => {
+        const button = (await tree()).find((node) => node.text === caption);
+        if (!button) throw new Error(`Missing button: ${caption}`);
+        const { x, y, width, height } = button.rect;
+        await json("run_frames", { run, tap: { x: x + width / 2, y: y + height / 2 }, frames: 30 });
+      };
+      expect((await tree()).some((node) => node.text === "Back")).toBe(false);
+      await tap("Controls");
+      const dialog = (await tree()).find((node) => node.role === "dialog");
+      if (!dialog) throw new Error("Controls did not open");
+      expect(dialog.rect.x).toBeGreaterThanOrEqual(0);
+      expect(dialog.rect.x + dialog.rect.width).toBeLessThanOrEqual(width);
+      await tap("Back");
+      expect((await tree()).some((node) => node.text === "Back")).toBe(false);
+      await call("run_close", { run });
     } finally {
       await client.close();
     }

@@ -340,7 +340,7 @@ export function renderDocs(input: DocsInput): ReadonlyMap<string, string> {
       `# ${title}`,
       "> Components are what scenes and prefabs consist of. Commands are the only way to change those files. Do not read generated `.takten/scene.schema.json` or `.takten/documents.ts` directly (they are large files for editor completion and TypeScript checking); use this `llms.txt` index and the MCP tools (`components`, `list`, `read`, `edit`) instead.",
       input.projectGuide ??
-        "For project-specific sources, commands and launch targets, run `takten docs` in the game project and open `.takten/docs/llms.txt`.",
+        "For project-specific sources, commands and launch targets, run `takten docs` in the game project and open `.takten/docs/llms.txt`. For HUDs, menus and touch controls, use Takten TSX on the canvas. See `.takten/docs/game-ui.md` or call MCP `ui.guide`.",
       `## Commands\n\n${commandLinks.join("\n")}`,
       ...sections,
     ),

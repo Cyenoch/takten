@@ -33,7 +33,7 @@ export function formatNextEditorCommand(targetDir: string): string {
 export function formatNewProjectNextSteps(root: string, targetDir?: string): string {
   const dev = targetDir !== undefined ? formatNextDevCommand(targetDir) : "takten dev";
   const editor = targetDir !== undefined ? formatNextEditorCommand(targetDir) : "takten editor .";
-  return `created ${root}\nnext: ${dev}\n      ${editor}`;
+  return `created ${root}\nnext: ${dev}\n      ${editor}\nFor game UI, open .takten/docs/game-ui.md in the project.`;
 }
 
 export const newCommand = definePlugin({

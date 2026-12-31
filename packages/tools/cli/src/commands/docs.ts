@@ -20,6 +20,8 @@ import {
 import { Effect, Layer, Option } from "effect";
 import { Command } from "effect/cli";
 
+import { readGameUiGuide } from "../newProject";
+
 /** The package that a file belongs to, or the project. */
 async function packageOf(file: string, project: Project): Promise<string> {
   if (file.startsWith(join(realpathSync(project.root), "src/"))) return project.config.name;
@@ -98,6 +100,7 @@ async function writeProjectDocs(
     "Interactive checks, previews, queries, runs and captures use accepted Editor changes when attached and saved files offline. Select `--source disk` for saved input or `--source session` to require an Editor. Use `--json` on `run` to inspect the revision and `--expected-revision` to require it. Release builds and `check --frozen` use disk. Review MCP `list` and send its revision, exact files and shared contributors to `save`.",
     `Run \`takten check\` and \`takten run --steps 60\` from the project root. Start target in \`takten.json\` is \`${JSON.stringify(project.config.startScene)}\`. Refresh generated types with \`takten types\` and this index with \`takten docs\`.`,
     `Gameplay starts in \`${relative(project.root, project.entry)}\`. Layouts hold placements, prefabs hold shared defaults, and instance overrides belong to their containing file. Preview edits with \`takten apply --dry-run edit.json\`.`,
+    "Build HUDs, menus and touch controls with [Takten TSX on the game canvas](game-ui.md). MCP agents can also call `ui.guide`.",
     ...editExample,
     ...(navigation3D.length
       ? [
@@ -148,8 +151,7 @@ async function writeProjectDocs(
     return true;
   });
   const dir = join(project.root, ".takten/docs");
-  await writeDocs(
-    dir,
+  const pages = new Map(
     renderDocs({
       title: `Components and commands of ${project.config.name}`,
       projectGuide: guide,
@@ -159,6 +161,8 @@ async function writeProjectDocs(
       descriptions,
     }),
   );
+  pages.set("game-ui.md", await readGameUiGuide());
+  await writeDocs(dir, pages);
   return join(dir, "llms.txt");
 }
 
@@ -197,7 +201,7 @@ export const docsCommand = definePlugin({
             }),
         ).pipe(
           Command.withDescription(
-            "describe the components and commands of the project in .takten/docs",
+            "write the project reference and a game UI example to .takten/docs",
           ),
         );
 

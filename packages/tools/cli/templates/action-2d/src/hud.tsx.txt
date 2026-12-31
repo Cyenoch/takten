@@ -1,0 +1,67 @@
+import { NULL_ENTITY, Read } from "@takten/ecs";
+import type { App, Plugin } from "@takten/core";
+import { Image, poll, Row, Text, UiApi, type UiChild } from "@takten/ui";
+import { Button } from "@takten/ui-kit";
+
+import { ArenaState, Gem, Hero } from "./components";
+
+export function Hud({ app }: { readonly app: App }): UiChild {
+  const heroes = app.world.query(Read(Hero));
+  const collected = poll(() => app.world.resource(ArenaState).collected);
+  // Gems stay in the scene after pickup, so this total is available even before the first step.
+  const totalGems = poll(() => app.world.componentCount(Gem));
+  const recharging = poll(() => {
+    const hero = heroes.first();
+    return hero !== NULL_ENTITY && app.world.getField(hero, Hero, "dashCooldown") > 0;
+  });
+  const status = () => (recharging() ? "Recharging" : "Ready");
+
+  return (
+    <>
+      <Row
+        position="absolute"
+        top={16}
+        left={16}
+        gap="xs"
+        paddingX="md"
+        paddingY="sm"
+        background="#121622e6"
+        radius="md"
+      >
+        <Image src="gem.png" width={24} height={24} />
+        <Text tabularNumbers>{() => `Gems ${collected()}/${totalGems()}`}</Text>
+      </Row>
+      <Button
+        action="dash"
+        label={() => `Dash ${status()}`}
+        disabled={recharging}
+        disabledStyle={{ background: "textMuted", color: "surface", wash: "transparent" }}
+        variant="primary"
+        position="absolute"
+        right={28}
+        bottom={28}
+        width={88}
+        height={88}
+        radius="full"
+        paddingX="xs"
+        direction="column"
+        gap={0}
+      >
+        <Text fontSize="lg">Dash</Text>
+        <Text fontSize="sm" fontWeight="normal">
+          {status}
+        </Text>
+      </Button>
+    </>
+  );
+}
+
+export const hudPlugin: Plugin = {
+  name: "action.hud",
+  requires: ["ui", "action.gameplay"],
+  build(b) {
+    b.startup((app) => {
+      app.get(UiApi).mount(() => <Hud app={app} />);
+    });
+  },
+};
