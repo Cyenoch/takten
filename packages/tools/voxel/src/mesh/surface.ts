@@ -21,10 +21,18 @@ export interface Rectangle {
   width: number;
   height: number;
   partition: number;
+  /** Four 2-bit light levels in outward winding order. */
+  cornerLight: number;
   chart: number;
   firstVertex: number;
   vertexCount: number;
   firstIndex: number;
+}
+
+const fullLight = 0xff;
+
+function cornerLevel(sideA: number, sideB: number, corner: number) {
+  return sideA && sideB ? 0 : 3 - sideA - sideB - corner;
 }
 
 /** One oriented pass per side also retains both sides of a moving contact. */
@@ -36,6 +44,7 @@ export function rectangles(grid: VoxelGrid, options: VoxelMeshOptions) {
   } = grid;
   const stride = [1, size[0], size[0] * size[1]];
   const groups = [0, ...grid.operations.map((op) => 1 + (options.partitions?.get(op.part) ?? 0))];
+  const ao = grid.doc.delivery.ambientOcclusion;
   const { min, max } = options.region ?? { min: [0, 0, 0], max: size };
   const rects: Rectangle[] = [];
   let faces = 0;
@@ -47,8 +56,27 @@ export function rectangles(grid: VoxelGrid, options: VoxelMeshOptions) {
       row = options.transposed ? a : b;
     const width = max[col]! - min[col]!,
       height = max[row]! - min[row]!;
-    const mask = new Uint16Array(width * height);
+    const mask = new Uint32Array(width * height);
     for (const sign of [-1, 1]) {
+      // Match corners() even when the greedy sweep transposes its row and column.
+      // Separately moving pieces cannot cast a permanent shadow on this patch.
+      function cornerLight(front: number, group: number, u: number, v: number) {
+        function solid(du: number, dv: number) {
+          if (u + du < 0 || u + du >= size[a]! || v + dv < 0 || v + dv >= size[b]!) return 0;
+          const index = front + du * stride[a]! + dv * stride[b]!;
+          return Number(groups[owners[index]!] === group);
+        }
+        const left = solid(-sign, 0),
+          right = solid(sign, 0);
+        const bottom = solid(0, -1),
+          top = solid(0, 1);
+        return (
+          cornerLevel(left, bottom, solid(-sign, -1)) |
+          (cornerLevel(right, bottom, solid(sign, -1)) << 2) |
+          (cornerLevel(right, top, solid(sign, 1)) << 4) |
+          (cornerLevel(left, top, solid(-sign, 1)) << 6)
+        );
+      }
       for (let layer = min[axis]!; layer < max[axis]!; layer++) {
         const border = layer + sign < 0 || layer + sign >= size[axis]!;
         const start = layer * stride[axis]! + min[col]! * stride[col]! + min[row]! * stride[row]!;
@@ -57,30 +85,42 @@ export function rectangles(grid: VoxelGrid, options: VoxelMeshOptions) {
           for (let x = 0; x < width; x++, i += stride[col]!) {
             if (!cells[i]) continue;
             const group = groups[owners[i]!]!;
+            let light = fullLight;
             if (!border) {
               const neighbor = i + sign * stride[axis]!;
               if (cells[neighbor]) {
                 if (groups[owners[neighbor]!] === group) continue;
                 contactFaces++;
               }
+              if (ao?.enabled && ao.strength !== 0)
+                light = cornerLight(
+                  neighbor,
+                  group,
+                  min[a]! + (options.transposed ? y : x),
+                  min[b]! + (options.transposed ? x : y),
+                );
             }
-            mask[y * width + x] = group;
+            mask[y * width + x] = (group << 8) | light;
             faces++;
           }
         }
         for (let i = 0; i < mask.length; i++) {
-          const group = mask[i]!;
-          if (!group) continue;
+          const key = mask[i]!;
+          if (!key) continue;
           if (rects.length === 65536)
             throw new VoxelLimitError("surface rectangles", rects.length + 1, 65536);
           const x = i % width,
             y = Math.floor(i / width);
           let w = 1,
             h = 1;
-          while (x + w < width && mask[i + w] === group) w++;
-          rows: while (y + h < height) {
-            for (let k = 0; k < w; k++) if (mask[i + h * width + k] !== group) break rows;
-            h++;
+          const light = key & 255;
+          // Only uniform patches can acquire extra seam vertices without stretching a gradient.
+          if (light === (light & 3) * 0x55) {
+            while (x + w < width && mask[i + w] === key) w++;
+            rows: while (y + h < height) {
+              for (let k = 0; k < w; k++) if (mask[i + h * width + k] !== key) break rows;
+              h++;
+            }
           }
           for (let k = 0; k < h; k++) mask.fill(0, i + k * width, i + k * width + w);
           rects.push({
@@ -91,7 +131,8 @@ export function rectangles(grid: VoxelGrid, options: VoxelMeshOptions) {
             v: min[b]! + (options.transposed ? x : y),
             width: options.transposed ? h : w,
             height: options.transposed ? w : h,
-            partition: group - 1,
+            partition: (key >>> 8) - 1,
+            cornerLight: light,
             chart: 0,
             firstVertex: 0,
             vertexCount: 0,
@@ -183,6 +224,13 @@ function ears(r: Rectangle, points: VoxelPoint[], indices: Uint32Array) {
   const u = (r.axis + 1) % 3,
     v = (r.axis + 2) % 3;
   const pending = points.map((_, i) => i);
+  if (points.length === 4) {
+    const light = r.cornerLight;
+    const even = (light & 3) + ((light >> 4) & 3);
+    const odd = ((light >> 2) & 3) + (light >> 6);
+    // The first ear normally connects vertices 3 and 1. Rotate to connect 0 and 2.
+    if (even > odd) pending.push(pending.shift()!);
+  }
   let remainingArea = 2 * r.width * r.height;
   let at = r.firstIndex;
   while (pending.length >= 3) {
@@ -282,6 +330,9 @@ export function triangulate(grid: VoxelGrid, rects: Rectangle[], options: VoxelM
   const positions = new Float32Array(vertices * 3);
   const normals = new Float32Array(vertices * 3);
   const uvs = new Float32Array(vertices * 2);
+  const ao = grid.doc.delivery.ambientOcclusion;
+  const colors = ao?.enabled ? new Uint8Array(vertices * 4) : undefined;
+  const strength = ao?.strength ?? 1;
   const indices = new Uint32Array(triangles * 3);
   const { cellSize, pivot, size } = grid.doc;
   const coordinates = size.map((length, axis) => {
@@ -302,6 +353,12 @@ export function triangulate(grid: VoxelGrid, rects: Rectangle[], options: VoxelM
       for (let axis = 0; axis < 3; axis++)
         positions[vertex * 3 + axis] = coordinates[axis]![p[axis]!]!;
       normals[vertex * 3 + r.axis] = r.sign;
+      if (colors) {
+        const level = (r.cornerLight >> (2 * (i % 4))) & 3;
+        const value = Math.round(255 * (1 - strength * (1 - level / 3)));
+        colors.fill(value, vertex * 4, vertex * 4 + 3);
+        colors[vertex * 4 + 3] = 255;
+      }
       const s = (p[(r.axis + 1) % 3]! - r.u) / r.width;
       uvs[vertex * 2] = r.sign > 0 ? s : 1 - s;
       uvs[vertex * 2 + 1] = 1 - (p[(r.axis + 2) % 3]! - r.v) / r.height;
@@ -311,6 +368,7 @@ export function triangulate(grid: VoxelGrid, rects: Rectangle[], options: VoxelM
   return {
     positions,
     normals,
+    colors,
     uvs,
     indices: vertices <= 65535 ? new Uint16Array(indices) : indices,
     triangles,

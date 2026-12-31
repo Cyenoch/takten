@@ -18,15 +18,14 @@ import {
   Vector2,
   Vector3,
   type Camera,
-  type IUniform,
   type Matrix3,
-  type Matrix4,
   type Color,
   type Vector4,
   type WebGLProgramParametersWithUniforms,
   type WebGLRenderer,
 } from "three";
-import { localLightBounds, localShadowCoverage } from "./lights";
+import { localLightBounds } from "./lights";
+import { shadowLightingGL, type ShadowViewGL } from "./shadowGL";
 import type { LightingView } from "./lightingView";
 
 const compactCapacity = spatialLightLimits.high.lights;
@@ -531,73 +530,37 @@ const expanded = `
 #endif
 `;
 
-// Three orders shadow slots independently for each light type and camera.
-// External projectors have no Takten policy and keep Three's own sampling.
-const externalShadow = new Vector3();
-function shadowCoverage(matrices: IUniform<Matrix4[]>) {
-  const slots: Vector3[] = [];
-  return {
-    get value() {
-      const bound = matrices.value;
-      for (let i = 0; i < bound.length; i++)
-        slots[i] = localShadowCoverage.get(bound[i]!) ?? externalShadow;
-      return slots;
-    },
-  };
-}
-
-const coverage = `precision highp float;
-#if defined(USE_SHADOWMAP) && NUM_POINT_LIGHT_SHADOWS > 0
-uniform vec3 tkPointCoverage[NUM_POINT_LIGHT_SHADOWS];
-bool tkPointCovered(vec3 ray, vec3 bounds) {
-  vec3 d = abs(ray);
-  float depth = max(max(d.x, d.y), d.z);
-  return bounds.x == 0.0 || (depth > bounds.x && depth < bounds.y);
-}
-#endif
-#if defined(USE_SHADOWMAP) && NUM_SPOT_LIGHT_SHADOWS > 0
-uniform vec3 tkSpotCoverage[NUM_SPOT_LIGHT_SHADOWS];
-bool tkSpotCovered(vec4 p, vec3 bounds) {
-  return bounds.x == 0.0 || (p.w > bounds.x && p.w < bounds.y &&
-    all(greaterThanEqual(p.xy, vec2(0.0))) && all(lessThanEqual(p.xy, vec2(p.w))));
-}
-#endif
-`;
-
-function coveredLights(fragment: string) {
-  return fragment
-    .replace(
-      /getPointShadow\( pointShadowMap\[ i \][^;]*?\)/,
-      `(tkPointCovered(vPointShadowCoord[ i ].xyz, tkPointCoverage[ i ])
-      ? $& : mix(1.0, tkPointCoverage[ i ].z, pointLightShadow.shadowIntensity))`,
-    )
-    .replace(
-      /getShadow\( spotShadowMap\[ i \][^;]*?\)/,
-      `(tkSpotCovered(vSpotLightCoord[ i ], tkSpotCoverage[ i ])
-      ? $& : mix(1.0, tkSpotCoverage[ i ].z, spotLightShadow.shadowIntensity))`,
-    );
-}
-
-function bindCoverage({ uniforms }: WebGLProgramParametersWithUniforms) {
-  uniforms.tkPointCoverage = shadowCoverage(uniforms.pointShadowMatrix!);
-  uniforms.tkSpotCoverage = shadowCoverage(uniforms.spotLightMatrix!);
-}
-
 type CompileHook = Material["onBeforeCompile"];
 type ProgramKey = Material["customProgramCacheKey"];
 const nativeHooks = new WeakMap<CompileHook, CompileHook>();
-const nativeKeys = new WeakMap<ProgramKey, { hook: CompileHook; key: ProgramKey }>();
-const nativeLights = coveredLights(ShaderChunk.lights_fragment_begin);
+interface NativeProgram {
+  hook: CompileHook;
+  key: ProgramKey;
+  view: ShadowViewGL;
+  atlas: boolean;
+  pcss: boolean;
+}
+const nativeKeys = new WeakMap<ProgramKey, NativeProgram>();
 const lightLoop = /^[ \t]*#include +<lights_fragment_begin>/m;
 
 /** A custom material may keep Three's own light loop and its native uniform arrays. */
-export function installNativeCoverage(material: Material) {
+export function installNativeCoverage(material: Material, view: ShadowViewGL) {
   const previousKey = nativeKeys.get(material.customProgramCacheKey);
-  if (previousKey?.hook === material.onBeforeCompile) return;
+  const atlas = !!view.shadows;
+  const pcss = !!view.shadows?.pcss;
+  if (
+    previousKey?.hook === material.onBeforeCompile &&
+    previousKey.atlas === atlas &&
+    previousKey.pcss === pcss
+  ) {
+    previousKey.view = view;
+    return;
+  }
   // Inspectors may replace either hook between draws. Always compose with the author's hooks.
   const compile = nativeHooks.get(material.onBeforeCompile) ?? material.onBeforeCompile;
   const key = previousKey?.key ?? material.customProgramCacheKey;
   const source = compile.toString();
+  const binding = { view, atlas, pcss, key, hook: compile };
   material.onBeforeCompile = function (shader, renderer) {
     compile.call(this, shader, renderer);
     const { vertexShader, fragmentShader, uniforms } = shader;
@@ -608,36 +571,37 @@ export function installNativeCoverage(material: Material) {
       !/^[ \t]*#include +<shadowmap_vertex>/m.test(vertexShader) ||
       !/^[ \t]*#include +<lights_pars_begin>/m.test(fragmentShader) ||
       !/^[ \t]*#include +<shadowmap_pars_fragment>/m.test(fragmentShader) ||
-      !lightLoop.test(fragmentShader)
+      !(
+        lightLoop.test(fragmentShader) ||
+        fragmentShader.includes("#include <shadowmask_pars_fragment>")
+      )
     )
       return;
-    bindCoverage(shader);
-    shader.fragmentShader = coverage + fragmentShader.replace(lightLoop, nativeLights);
+    shader.fragmentShader = fragmentShader.replace(lightLoop, ShaderChunk.lights_fragment_begin);
+    shadowLightingGL(shader, this, () => binding.view, pcss);
   };
   nativeHooks.set(material.onBeforeCompile, compile);
   material.customProgramCacheKey = function () {
     // Three's default key reads this.onBeforeCompile, including inside a custom key.
     const extra = key === Material.prototype.customProgramCacheKey ? "" : key.call(this);
-    return source + "/localCoverage/" + extra;
+    return source + (atlas ? (pcss ? "/pcss/" : "/pcf/") : "/localCoverage/") + extra;
   };
-  nativeKeys.set(material.customProgramCacheKey, { hook: material.onBeforeCompile, key });
+  binding.hook = material.onBeforeCompile;
+  nativeKeys.set(material.customProgramCacheKey, binding);
   material.needsUpdate = true;
 }
 
 export function localLightingGL(shader: WebGLProgramParametersWithUniforms, capacity: number) {
-  bindCoverage(shader);
   // Direct-light multi-scattering compensation also applies to a data-only view.
-  const lit =
-    coverage +
-    coveredLights(shader.fragmentShader)
-      .replace("#include <lights_pars_begin>", parameters)
-      .replace(
-        "spotLight = spotLights[ i ];",
-        `$&
+  const lit = shader.fragmentShader
+    .replace("#include <lights_pars_begin>", parameters)
+    .replace(
+      "spotLight = spotLights[ i ];",
+      `$&
     spotLight.coneCos = tkSpotLimits[ i ].x;
     spotLight.penumbraCos = tkSpotLimits[ i ].y;`,
-      )
-      .replace("NUM_POINT_LIGHTS > 0 || NUM_SPOT_LIGHTS > 0", "1");
+    )
+    .replace("NUM_POINT_LIGHTS > 0 || NUM_SPOT_LIGHTS > 0", "1");
   const sun = "#if ( NUM_SUN_LIGHTS > 0 ) && defined( RE_Direct )";
   if (capacity > compactCapacity)
     return clusterDeclarations(capacity) + lit.replace(sun, expanded + "\n$&");

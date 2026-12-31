@@ -21,6 +21,7 @@ import { addTransform3D, Transform3D } from "@takten/transform";
 import { compileParticleProgram, Particles, particlesPlugin } from "@takten/particles";
 import { Mesh, MeshBasicMaterial, PlaneGeometry } from "three";
 import { pixiParticles, type PixiRender } from "../src/index";
+import { gpuCaps } from "../src/gpuCaps";
 import { configureLogging, ringSink } from "@takten/log";
 import { Effect, Exit, Scope } from "effect";
 import { check, close, shots } from "./report";
@@ -66,6 +67,9 @@ export async function spatialBlends() {
     world.add(source, Surface3D, { shader: surfaceHandle(TEST_BLEND), alphaMode: "blend" });
     const input = spatial.bindUniforms({ world: "game", entity: source }, TEST_BLEND);
     await Effect.runPromise(assets.whenLoaded());
+    const caps = gpuCaps(s.pixi.renderer()!, "web");
+    const weighted = caps.halfFloatTargets && caps.drawBuffersIndexed;
+    render.setQuality("high");
     // Composite the same transparent picture over black and white to measure both RGB and coverage.
     for (const b of [1, 0.5]) {
       world.setField(camera, RenderTarget2D, "clearAlpha", b);
@@ -99,6 +103,21 @@ export async function spatialBlends() {
             actual,
             expected,
           });
+          if (mode === BlendMode.Normal) {
+            world.setField(camera, Camera3D, "transparency", "wboit");
+            if (b === 1 && sourceAlpha === "straight") await Effect.runPromise(render.prepare());
+            render.requestFrameDiagnostic();
+            s.frame();
+            const view = render.consumeFrameDiagnostic()!.spatial!.views[0]!;
+            const picture = await s.pixels("display");
+            const colors = [picture.at(32, 32), picture.at(96, 32)];
+            check(
+              `weighted ${sourceAlpha} preserves RGB and coverage over alpha ${b}`,
+              close(colors, expected) && view.targetBytes?.wboit === (weighted ? 64 * 64 * 9 : 0),
+              { colors, expected, view },
+            );
+            world.setField(camera, Camera3D, "transparency", "sorted");
+          }
         }
       }
     }
@@ -146,9 +165,30 @@ export async function spatialBlends() {
     world.set(camera, Camera3D, { projection: "orthographic" });
     world.set(source, Transform3D, { scaleX: 1, scaleY: 1, z: 0 });
     input.release();
+    world.set(source, Surface3D, {
+      kind: "physical",
+      shader: 0,
+      transmission: 1,
+      sourceAlpha: "straight",
+      thickness: 1,
+    });
+    for (const distance of [0, 1]) {
+      world.set(source, Surface3D, { attenuationColor: 0, attenuationDistance: distance });
+      s.frame();
+      const glass = await s.pixels();
+      const colors = [glass.at(32, 32), glass.at(96, 32)];
+      check(
+        "glass over an empty target preserves background coverage at absorption distance " +
+          distance,
+        close(colors, [[0, 0, 0], distance ? [0, 0, 0] : [255, 255, 255]]),
+        colors,
+      );
+    }
     world.setField(camera, RenderTarget2D, "clearAlpha", 1);
     world.set(camera, Camera3D, { clearColor: 0xffffff });
     world.set(source, Surface3D, {
+      kind: "standard",
+      transmission: 0,
       shader: surfaceHandle(TEST_SHADOW_RECEIVER),
       opacity: 0.5,
       sourceAlpha: "straight",
@@ -514,7 +554,7 @@ async function refractedShadow() {
     const camera = world.spawn();
     addTransform3D(world, camera, { z: 4 });
     world.add(camera, Camera3D, { projection: "orthographic", height: 2, near: 0.1, far: 20 });
-    world.add(camera, Environment3D);
+    world.add(camera, Environment3D, { toneMapping: "linear" });
     const light = world.spawn();
     addTransform3D(world, light, {
       x: -3,

@@ -1,7 +1,16 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { brotliDecompressSync, inflateSync } from "node:zlib";
-import { materialTextureKind, readMaterialTextureHeader } from "@takten/assets";
+import {
+  environmentFormat,
+  readEnvironmentHeader,
+  readAstc,
+  materialTextureKind,
+  readMaterialTextureHeader,
+  readModelDescriptor3D,
+  MODEL_MESHOPT,
+  type ModelDescriptor3D,
+} from "@takten/assets";
 import {
   isMiniGameTarget,
   matchesAny,
@@ -71,6 +80,12 @@ export interface ArtifactCost {
   readonly script?: ScriptEvidence;
   /** A remote row is one logical reference to a published name. Only local rows enter package sizes. */
   readonly remote?: true;
+  /** Geometry costs on the descriptor only. The binary and image siblings
+   * retain their own package bytes and texture residency. */
+  readonly model?: Pick<
+    ModelDescriptor3D,
+    "bufferBytes" | "decodedBufferBytes" | "generatedTangentBytes"
+  >;
 }
 
 export type AssetIssueCode =
@@ -111,6 +126,7 @@ export interface TargetBudgetReport {
   readonly estimates: {
     readonly peakUploadBytes?: number;
     readonly textures?: number;
+    readonly models?: number;
     readonly audio?: number;
   };
   readonly issues: readonly DiagnosticIssue[];
@@ -186,7 +202,6 @@ const AUDIO_EXTS = new Set([
 const UNCOMPRESSED_AUDIO_EXTS = new Set([".wav", ".aiff", ".pcm"]);
 const CODE_EXTS = new Set([".js", ".mjs", ".cjs", ".html", ".css"]);
 
-const ASTC_MAGIC = [0x13, 0xab, 0xa1, 0x5c] as const;
 const ASTC_FILE_RE = /\.astc(?:\.[0-9a-f]{8,})?(?:\.bin)?$/i;
 
 /** Presentation-only plugins whose phases/systems must not alter simulation fingerprints. */
@@ -243,7 +258,13 @@ function isWasmFile(path: string): boolean {
 /** Classifies a staged output file into its audit artifact category. */
 export function artifactKindOf(path: string, origin = path): ArtifactCost["kind"] {
   if (isWasmFile(path) || isWasmFile(origin)) return "wasm";
-  if (isAstcFile(path) || isAstcFile(origin) || materialTextureKind(origin)) return "texture";
+  if (
+    isAstcFile(path) ||
+    isAstcFile(origin) ||
+    materialTextureKind(origin) ||
+    environmentFormat(origin)
+  )
+    return "texture";
   const ext = extname(path).toLowerCase();
   if (CODE_EXTS.has(ext)) return "code";
   if (TEXTURE_EXTS.has(ext)) return "texture";
@@ -385,29 +406,28 @@ function parseGeneratedSoundsModule(
   }
 }
 
-function readAstcHeader(
-  raw: Uint8Array,
-): { readonly width: number; readonly height: number; readonly inflatedBytes: number } | undefined {
-  let bytes = raw;
+function readAstcHeader(raw: Uint8Array, path: string) {
+  const bytes =
+    raw[0] === 0x78 ? inflateSync(raw, { maxOutputLength: MAX_DECOMPRESSED_BYTES }) : raw;
+  const { width, height, levels, transfer } = readAstc(bytes, path);
+  return {
+    width,
+    height,
+    inflatedBytes: bytes.length,
+    gpuBytes: levels.reduce((sum, level) => sum + level.data.byteLength, 0),
+    transfer,
+  };
+}
+
+// WeChat replaces dotted model directories with packed/<hash>. Pair variants by
+// their published image paths, not the shared model origin or directory spelling.
+function imageOrigin(file: OutputFile) {
   if (
-    bytes.length >= 2 &&
-    bytes[0] === 0x78 &&
-    (bytes[1] === 0x01 || bytes[1] === 0x5e || bytes[1] === 0x9c || bytes[1] === 0xda)
-  ) {
-    try {
-      bytes = inflateSync(bytes, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
-    } catch {
-      return undefined;
-    }
-  }
-  if (bytes.length < 16) return undefined;
-  for (let i = 0; i < 4; i++) {
-    if (bytes[i] !== ASTC_MAGIC[i]) return undefined;
-  }
-  const width = bytes[7]! | (bytes[8]! << 8) | (bytes[9]! << 16);
-  const height = bytes[10]! | (bytes[11]! << 8) | (bytes[12]! << 16);
-  if (width <= 0 || height <= 0) return undefined;
-  return { width, height, inflatedBytes: bytes.byteLength };
+    file.path.includes(".parts/") ||
+    (file.asset && MODEL_EXTS.has(extname(file.asset).toLowerCase()))
+  )
+    return canonicalAssetOrigin(file.path).replace(/\.[a-f0-9]{8,}(?=\.(?:png|jpe?g)$)/i, "");
+  return canonicalAssetOrigin(file.asset ?? file.path);
 }
 
 function looksLikeRasterImage(bytes: Uint8Array): boolean {
@@ -486,7 +506,7 @@ export async function inspectMediaArtifacts(
   const fallbackOrigins = new Set<string>();
   for (const file of files) {
     const rawOrigin = file.asset ?? file.path;
-    const baseOrigin = canonicalAssetOrigin(rawOrigin);
+    const baseOrigin = imageOrigin(file);
     if (isAstcFile(file.path) || isAstcFile(rawOrigin)) {
       compressedOrigins.add(baseOrigin);
     } else if (IMAGE_EXTS.has(extname(file.path).toLowerCase())) {
@@ -495,6 +515,7 @@ export async function inspectMediaArtifacts(
   }
 
   let textureResidentTotal = 0;
+  let geometryTotal = 0;
   let audioDiskTotal = 0;
   let peakUploadBytes = 0;
   const countedResidentOrigins = new Set<string>();
@@ -523,7 +544,7 @@ export async function inspectMediaArtifacts(
 
   for (const file of files) {
     const origin = file.asset ?? file.path;
-    const baseOrigin = canonicalAssetOrigin(origin);
+    const baseOrigin = imageOrigin(file);
     const pkg = subpackageNameOf(file) ?? "main";
     const kind = artifactKindOf(file.path, origin);
     const ext = extname(file.path).toLowerCase();
@@ -531,6 +552,7 @@ export async function inspectMediaArtifacts(
     let decodedBytes: number | undefined;
     let gpuBytes: number | undefined;
     let audioMeta: ArtifactAudioMeta | undefined;
+    let model: ArtifactCost["model"];
 
     if (kind === "wasm") {
       if (file.path.toLowerCase().endsWith(".br")) {
@@ -549,7 +571,7 @@ export async function inspectMediaArtifacts(
         if (!hasFallback) {
           issues.push({
             code: "UnsupportedVariant",
-            severity: "warning",
+            severity: "error",
             target,
             file: baseOrigin,
             field: "variant",
@@ -559,28 +581,40 @@ export async function inspectMediaArtifacts(
         const absPath = join(dir, file.path);
         if (existsSync(absPath)) {
           const raw = await Bun.file(absPath).bytes();
-          const info = readAstcHeader(raw);
-          if (info) {
-            const baseGpu = info.width * info.height * 4;
-            const mipGpu = Math.floor(baseGpu / 3);
-            decodedBytes = info.inflatedBytes;
-            gpuBytes = info.inflatedBytes;
-            if (!hasFallback && !countedResidentOrigins.has(baseOrigin)) {
-              countedResidentOrigins.add(baseOrigin);
-              textureResidentTotal += info.inflatedBytes;
-              if (info.inflatedBytes > peakUploadBytes) peakUploadBytes = info.inflatedBytes;
-            }
-            if (info.width > LOW_TIER_MAX_TEXTURE_EDGE || info.height > LOW_TIER_MAX_TEXTURE_EDGE) {
-              recordOversized(
-                baseOrigin,
-                file.path,
-                info.width,
-                info.height,
-                `fallback base ${baseGpu} B, mips ${mipGpu} B`,
-              );
-            }
+          const info = readAstcHeader(raw, file.path);
+          if (info.transfer !== "premultiplied") variants.push("mipmaps", info.transfer);
+          const baseGpu = info.width * info.height * 4;
+          const mipGpu = Math.floor(baseGpu / 3);
+          decodedBytes = info.inflatedBytes;
+          gpuBytes = info.gpuBytes;
+          if (!hasFallback && !countedResidentOrigins.has(baseOrigin)) {
+            countedResidentOrigins.add(baseOrigin);
+            textureResidentTotal += gpuBytes;
+            if (gpuBytes > peakUploadBytes) peakUploadBytes = gpuBytes;
+          }
+          if (info.width > LOW_TIER_MAX_TEXTURE_EDGE || info.height > LOW_TIER_MAX_TEXTURE_EDGE) {
+            recordOversized(
+              baseOrigin,
+              file.path,
+              info.width,
+              info.height,
+              `fallback base ${baseGpu} B, mips ${mipGpu} B`,
+            );
           }
         }
+      } else if (environmentFormat(origin)) {
+        // A panorama used only as a sky has no cube. Filtered cubes belong to the render ledger.
+        const bytes = await Bun.file(join(dir, file.path)).bytes();
+        const { format, width, height } = readEnvironmentHeader(origin, bytes);
+        variants.push(format, "rgba16float");
+        decodedBytes = gpuBytes = width * height * 8;
+        peakUploadBytes = Math.max(peakUploadBytes, gpuBytes);
+        if (!countedResidentOrigins.has(baseOrigin)) {
+          countedResidentOrigins.add(baseOrigin);
+          textureResidentTotal += gpuBytes;
+        }
+        if (width > LOW_TIER_MAX_TEXTURE_EDGE || height > LOW_TIER_MAX_TEXTURE_EDGE)
+          recordOversized(baseOrigin, file.path, width, height, `${gpuBytes} B linear panorama`);
       } else if (material) {
         variants.push(material === "layers" ? "rgba8-array" : "rgba8-srgb", "compressed");
         const header = await Bun.file(join(dir, file.path)).slice(0, 8).bytes();
@@ -647,6 +681,30 @@ export async function inspectMediaArtifacts(
           }
         }
       }
+    } else if (
+      kind === "model" &&
+      (ext === ".glb" || ext === ".json") &&
+      /\.(?:glb|voxel|lod)$/i.test(origin)
+    ) {
+      const descriptorFile = Bun.file(join(dir, file.path));
+      // Raw GLB assets may also ship as ordinary game data.
+      if ((await descriptorFile.exists()) && (await descriptorFile.slice(0, 1).text()) === "{") {
+        const descriptor = readModelDescriptor3D(origin, await descriptorFile.json());
+        const { bufferBytes, decodedBufferBytes, generatedTangentBytes } = descriptor;
+        model = {
+          bufferBytes,
+          decodedBufferBytes,
+          ...(generatedTangentBytes && { generatedTangentBytes }),
+        };
+        decodedBytes = descriptor.meshoptDecodedBytes ?? bufferBytes;
+        gpuBytes = decodedBufferBytes;
+        geometryTotal += gpuBytes;
+        peakUploadBytes = Math.max(peakUploadBytes, gpuBytes);
+        const used = descriptor.gltf.extensionsUsed;
+        if (Array.isArray(used) && used.includes("KHR_mesh_quantization"))
+          variants.push("KHR_mesh_quantization");
+        if (descriptor.meshoptDecodedBytes) variants.push(MODEL_MESHOPT);
+      }
     } else if (kind === "audio") {
       audioDiskTotal += file.bytes;
       const isUncompressed = UNCOMPRESSED_AUDIO_EXTS.has(ext);
@@ -691,12 +749,14 @@ export async function inspectMediaArtifacts(
       ...(gpuBytes !== undefined && { gpuBytes }),
       variants,
       ...(audioMeta !== undefined && { audio: audioMeta }),
+      ...(model && { model }),
     });
   }
 
   const estimates: TargetBudgetReport["estimates"] = {
     ...(peakUploadBytes > 0 && { peakUploadBytes }),
     ...(textureResidentTotal > 0 && { textures: textureResidentTotal }),
+    ...(geometryTotal > 0 && { models: geometryTotal }),
     ...(audioDiskTotal > 0 && { audio: audioDiskTotal }),
   };
 

@@ -3,10 +3,11 @@ import type { App, WorldRef } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
 import { Billboard3D, Model3D, Primitive3D, Surface3D, Terrain3D } from "./components";
 import {
-  sampleSpatialMaterial,
+  SpatialMaterialBuffer,
   PostShader,
   shaderHandle,
-  packShaderParams,
+  shaderParamSize,
+  writeShaderParamsInto,
   type ShaderDef,
   surfaceHandle,
   uniformSlots,
@@ -73,7 +74,10 @@ export class SpatialMaterials {
     };
     entries.set(entity, binding);
     const slots = uniformSlots(shader.uniforms, shader.name);
-    let pending: Record<string, number | ArrayLike<number>> = {};
+    const pending: Record<string, number | ArrayLike<number> | undefined> = Object.create(null);
+    const staging = new Float32Array(shaderParamSize(shader));
+    const published = binding.values ?? new Float32Array(staging.length);
+    let dirty = false;
     const isCurrent = () =>
       generation === this.generation && entries.get(entity) === binding && valid();
     const check = () => {
@@ -83,35 +87,39 @@ export class SpatialMaterials {
       isCurrent,
       set(name, value) {
         check();
+        if (!Object.hasOwn(shader.uniforms, name))
+          throw new Error(shader.name + ": unknown uniform " + name);
         pending[name] = value;
+        dirty = true;
       },
-      commit(sample = {}) {
+      commit(sample) {
         check();
         try {
-          if (sample.detail !== undefined)
+          if (sample?.detail !== undefined)
             throw new Error(shader.name + ": detail requires a spatial material");
-          if (sample.layers !== undefined)
+          if (sample?.layers !== undefined)
             throw new Error(shader.name + ": material layers require a spatial material");
-          if (sample.map !== undefined || sample.time !== undefined)
+          if (sample?.map !== undefined || sample?.time !== undefined)
             throw new Error(shader.name + ": use the camera clock and PostShader.map");
-          // Patch the last published floats, never the caller's mutable source arrays.
-          const previous = binding.values;
-          if (previous && !sample.uniforms) {
-            if (!Object.keys(pending).length) return;
-            for (const slot of slots) {
-              if (Object.hasOwn(pending, slot.name)) continue;
-              pending[slot.name] =
-                slot.isArray || slot.size > 1
-                  ? previous.subarray(slot.offset, slot.offset + slot.size)
-                  : previous[slot.offset]!;
-            }
-          }
-          binding.values = packShaderParams(
+          if (!dirty && !sample?.uniforms && binding.values) return;
+          writeShaderParamsInto(
             shader,
-            sample.uniforms ?? (pending as SpatialMaterialValues<U>["uniforms"]),
+            sample?.uniforms ?? pending,
+            staging,
+            sample?.uniforms ? undefined : binding.values,
           );
+          if (binding.values) {
+            let i = 0;
+            while (i < staging.length && Object.is(staging[i], published[i])) i++;
+            if (i === staging.length) return;
+          }
+          published.set(staging);
+          binding.values = published;
         } finally {
-          pending = {};
+          if (dirty) {
+            for (let i = 0; i < slots.length; i++) pending[slots[i]!.name] = undefined;
+            dirty = false;
+          }
         }
       },
       release() {
@@ -179,7 +187,17 @@ export class SpatialMaterials {
     const prior = entries.get(entity);
     if (prior?.current()) binding.values = prior.values;
     entries.set(entity, binding);
-    const pending: Record<string, number | ArrayLike<number>> = {};
+    const slots = uniformSlots(shader.uniforms, shader.sourceFile);
+    const pending: Record<string, number | ArrayLike<number> | undefined> = Object.create(null);
+    const published = new SpatialMaterialBuffer(shader);
+    const reset = () => {
+      for (let i = 0; i < slots.length; i++) {
+        const { name } = slots[i]!;
+        pending[name] = binding.values?.uniforms[name];
+      }
+    };
+    reset();
+    let dirty = false;
     const isCurrent = () =>
       generation === this.generation && entries.get(entity) === binding && binding.current();
     const check = () => {
@@ -189,27 +207,32 @@ export class SpatialMaterials {
       isCurrent,
       set(name, value) {
         check();
+        if (!Object.hasOwn(shader.uniforms, name))
+          throw new Error(label + ": unknown uniform " + name);
         pending[name] = value;
+        dirty = true;
       },
-      commit(sample = {}) {
+      commit(sample) {
         check();
         const previous = binding.values;
+        if (!dirty && !sample && previous) return;
         const map =
-          sample.map ??
+          sample?.map ??
           previous?.map ??
           (drawable === Billboard3D
             ? world.getField(entity, Billboard3D, "texture")
             : world.getField(entity, Surface3D, "texture"));
         try {
-          binding.values = sampleSpatialMaterial(shader, {
-            time: sample.time ?? previous?.time ?? 0,
+          binding.values = published.commit(
+            sample?.uniforms ?? pending,
+            sample?.time ?? previous?.time ?? 0,
             map,
-            detail: sample.detail ?? previous?.detail,
-            layers: sample.layers ?? previous?.layers,
-            uniforms: sample.uniforms ?? { ...previous?.uniforms, ...pending },
-          });
+            sample?.detail ?? previous?.detail,
+            sample?.layers ?? previous?.layers,
+          );
         } finally {
-          for (const key of Object.keys(pending)) delete pending[key];
+          if (dirty || sample?.uniforms) reset();
+          dirty = false;
         }
       },
       release() {

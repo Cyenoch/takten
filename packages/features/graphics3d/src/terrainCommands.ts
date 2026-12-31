@@ -16,11 +16,12 @@ export function terrainOf(data: DataRoot, file = "the terrain") {
 }
 
 const suffix = ".terrain.json";
+const fraction = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
 const stroke = Schema.Struct({
-  mode: Schema.Literals(["raise", "lower", "level", "smooth", "paint"]),
+  mode: Schema.Literals(["raise", "lower", "level", "smooth", "paint", "density"]),
   shape: Schema.optionalKey(Schema.Literals(["circle", "square"])),
   radius: Schema.Finite.check(Schema.isGreaterThan(0)),
-  strength: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  strength: fraction,
   points: Schema.Array(
     Schema.Struct({
       x: Schema.Finite,
@@ -29,6 +30,7 @@ const stroke = Schema.Struct({
     }),
   ).check(Schema.isBetweenLength(1, MAX_TERRAIN_POINTS)),
   color: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0xffffff }))),
+  density: Schema.optionalKey(fraction),
   height: Schema.optionalKey(Schema.Finite),
   bounds: Schema.optionalKey(
     Schema.Struct({
@@ -49,7 +51,7 @@ const editTerrain = defineCommand(
     file: Schema.NonEmptyString.annotate({ description: "Project-relative .terrain.json file" }),
     stroke: stroke.annotate({
       description:
-        "Points and the positive radius use local metres. Set start to true on a point to begin a disconnected line. A circle is the default. Strength sets the rise or drop in metres, or the blend fraction. Level uses the first point unless height is given. Paint uses 0xRRGGBB sRGB with white as the default. Bounds are inclusive vertex indices",
+        "Points and the positive radius use local metres. Set start to true on a point to begin a disconnected line. A circle is the default. Strength sets the rise or drop in metres, or the blend fraction. Level uses the first point unless height is given. Paint uses 0xRRGGBB sRGB with white as the default. Density blends toward the density value (default 1). Set density to 0 to erase. Bounds are inclusive vertex indices",
     }),
   }).annotate({
     examples: [

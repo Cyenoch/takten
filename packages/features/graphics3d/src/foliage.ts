@@ -94,21 +94,6 @@ export function foliageProfile3D(
   };
 }
 
-/** Positive bands reach full detail before the coarse model exceeds either bound. */
-export function detailBlend3D(
-  {
-    transition,
-    minimumDistance,
-    tolerance,
-  }: { transition: number; minimumDistance: number; tolerance: number },
-  distance: number,
-  pixels: number,
-) {
-  if (distance === 0) return 1;
-  const demand = Math.max(pixels / tolerance, minimumDistance ? 2 - distance / minimumDistance : 0);
-  return smoothstep(1 - transition, 1, demand);
-}
-
 const size = 256;
 const span = 48;
 const density = size / span;

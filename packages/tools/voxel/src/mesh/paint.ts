@@ -1,5 +1,6 @@
 import type { VoxelGrid } from "../index";
 import { voxelCrease, voxelCreases } from "../creases";
+import { voxelMaterial } from "../palette";
 import type { VoxelMeshOptions } from "./index";
 import { VoxelLimitError, type Rectangle } from "./surface";
 
@@ -15,11 +16,23 @@ function chartKey(columns: number, pixels: Uint8Array | Uint16Array) {
 export function paint(grid: VoxelGrid, rects: Rectangle[], options: VoxelMeshOptions) {
   const { size, palette } = grid.doc;
   const stride = [1, size[0], size[0] * size[1]];
-  const colors = grid.swatches.map((id) => Number.parseInt(palette[id]!.slice(1, 7), 16));
-  // Canonical role indices make the key an exact byte comparison even for duplicate palette colors.
-  const roles = [0, ...colors.map((color) => colors.indexOf(color))];
+  const materials = grid.swatches.map((id) => voxelMaterial(palette[id]!));
+  const colors = materials.map(({ color }) => Number.parseInt(color.slice(1), 16));
+  // Equal base colors can have different finishes, including beneath a crease.
+  const keys = materials.map((value) => JSON.stringify(value));
+  const roles = [0, ...keys.map((value) => keys.indexOf(value))];
+  const detailed = materials.some(
+    ({ roughness, metalness, emissive, emissiveIntensity }) =>
+      roughness !== 1 || metalness !== 0 || (emissive !== "#000000" && emissiveIntensity > 0),
+  );
   const creases = voxelCreases(grid);
-  const charts: { id: string; width: number; height: number; data: Uint8Array }[] = [];
+  const charts: {
+    id: string;
+    width: number;
+    height: number;
+    data: Uint8Array;
+    finishes?: Uint8Array;
+  }[] = [];
   const byPattern = new Map<string, number>();
   const owners = new Map<string, { part: string; faces: number; rectangles: number }>();
   let pageArea = 0;
@@ -104,6 +117,7 @@ export function paint(grid: VoxelGrid, rects: Rectangle[], options: VoxelMeshOpt
     if (pageArea > 2048 * 2048)
       throw new VoxelLimitError("texture area with gutters", pageArea, 2048 * 2048);
     const data = new Uint8Array(w * h * 4);
+    const finishes = detailed ? new Uint8Array(w * h) : undefined;
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < columns; x++) {
         const pixel = pixels[y * columns + x]!;
@@ -113,6 +127,7 @@ export function paint(grid: VoxelGrid, rects: Rectangle[], options: VoxelMeshOpt
           let j = ((y * sy + v) * w + x * sx) * 4;
           const rowEdge = (edge & 4 && v === 0) || (edge & 8 && v === sy - 1);
           for (let u = 0; u < sx; u++) {
+            if (finishes) finishes[j / 4] = pixel & 255;
             const dark = rowEdge || (edge & 1 && u === 0) || (edge & 2 && u === sx - 1);
             const shade = dark ? voxelCrease.shade : 1;
             data[j++] = (color >>> 16) * shade;
@@ -125,10 +140,17 @@ export function paint(grid: VoxelGrid, rects: Rectangle[], options: VoxelMeshOpt
     }
     r.chart = charts.length;
     byPattern.set(key, r.chart);
-    charts.push({ id: String(face).padStart(5, "0"), width: w, height: h, data });
+    charts.push({
+      id: String(face).padStart(5, "0"),
+      width: w,
+      height: h,
+      data,
+      ...(finishes && { finishes }),
+    });
   }
   return {
     charts,
+    materials,
     inferredFaces,
     changedSurfaceColors,
     owners: [...owners.values()].sort((a, b) => b.faces - a.faces || b.rectangles - a.rectangles),

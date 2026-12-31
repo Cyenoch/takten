@@ -15,7 +15,14 @@ import {
   type MotionTarget,
   type MotionTrack,
 } from "@takten/animation/motion";
-import { checkProfile, extensions, selectors, validateModelBytes } from "./profile";
+import {
+  checkProfile,
+  extensions,
+  readModelDocument,
+  selectors,
+  validateModelBytes,
+} from "./profile";
+import { generateModelTangents } from "./geometryBake";
 
 export type { MotionInspection } from "@takten/animation/motion";
 
@@ -88,7 +95,7 @@ class MotionIO extends NodeIO {
 }
 
 export async function openMotion(bytes: Uint8Array, model: string) {
-  await validateModelBytes(bytes);
+  await validateModelBytes(bytes, undefined, "source");
   const io = new MotionIO()
     .registerExtensions(extensions)
     .setLogger(new Logger(Logger.Verbosity.ERROR));
@@ -99,7 +106,7 @@ export async function openMotion(bytes: Uint8Array, model: string) {
   const checkValues = checkProfile(json);
   const scenes = selectors(json.scenes!, "scenes", "scene");
   const names = selectors(json.animations ?? [], "animations", "clip");
-  const document = await io.readJSON(input);
+  const document = await readModelDocument(io, input);
   const root = document.getRoot();
   checkValues(root);
   const nodes = root.listNodes();
@@ -308,6 +315,7 @@ export async function applyMotion(
       writeTrack(document, animation, node, track, extend && i === 0 ? clip.duration : undefined);
     }
   }
+  generateModelTangents(document);
   const encoded = await io.writeBinary(document);
   await validateModelBytes(encoded);
   return { bytes: encoded, targets: resolved };

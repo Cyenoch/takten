@@ -43,6 +43,10 @@ export const Camera3D = defineComponent(
     /** Cameras draw in ascending order, then entity slot. */
     order: i32(0),
     projection: enumField(["perspective", "orthographic"]),
+    /** Weighted blending for overlapping translucent surfaces on capable devices. */
+    transparency: enumField(["sorted", "wboit"]),
+    /** Test opaque batches against current-view depth. WebGPU uses medium and high quality. */
+    occlusionCulling: enumField(["off", "auto"]),
     /** Vertical perspective field of view in radians, strictly between zero and π. */
     fovY: f64(Math.PI / 3),
     /** Full vertical span in world units for orthographic projection. */
@@ -173,6 +177,8 @@ function spatialCameras(world: World, presentation: boolean) {
             },
           }),
           viewport: viewportOf(cam, target ?? size),
+          transparency: cam.transparency,
+          occlusionCulling: cam.occlusionCulling,
           clearColor,
           layerMask,
           pose: sampleTransform3D(world, camera, alpha),
@@ -186,8 +192,10 @@ function spatialCameras(world: World, presentation: boolean) {
           : authored;
         const entry = { order: cam.order, slot: entitySlot(camera), view };
         if (target) {
-          const { texture, clearAlpha, everyFrames } = target;
-          found.push({ ...entry, target: { view, texture, clearAlpha, everyFrames } });
+          const { texture, clearAlpha, everyFrames, samples } = target;
+          if (samples !== 1 && samples !== 2 && samples !== 4)
+            throw new Error(`[camera] camera ${camera}: RenderTarget2D.samples must be 1, 2 or 4`);
+          found.push({ ...entry, target: { view, texture, clearAlpha, everyFrames, samples } });
         } else {
           found.push(entry);
         }

@@ -46,9 +46,11 @@ A freed asset has the status `released`. Its handle stays valid, and it loads ag
 
 Use `assets.declare(kind, path)` to obtain a stable handle without starting I/O. Inside an Effect scope call `yield* assets.prefetch({ id, revision, roots: [{ asset: kind, path }] })`. Concurrent readers share the loader. Closing the final speculative reader interrupts pending work. Ready readers pin installed dependency versions through replacement until their scope closes. Check `lease.inspect()` for terminal invalidation before use. The revision labels the requested group. Runtime validity tracks the installed values.
 
+Ordinary requests and `assets.retain(handles)` take priority. A renderer that needs files for a declared set passes `priority: "preparation"` to `prefetch`. A visible detail level or shadow uses `assets.retain(handles, { priority: "detail", excess })`. Other prefetches are speculative. The model loader chooses the strongest remaining reader when a slot opens, including readers inherited through the loader's `needs` callback. It breaks ties by largest excess and then logical path. A later reader can promote queued work. Releasing it removes its demand without interrupting a shared load.
+
 The Pixi model loader runs up to `residency.maxLoads` model loads at once (default 2). Additional models wait for a slot before starting I/O or reserving bytes. Requests for the same model share a load. Its source, staging and estimated device limits default to 256, 128 and 384 MiB. Configure them through `residency`. A streamed image or geometry group larger than the per-frame allowance (default 2 MiB) fails mandatory preparation or keeps optional detail on its base.
 
-Before reading the parts, the loader reserves the declared buffer lengths and decoded RGBA8 image bytes against both source and staging limits. After parsing, it checks the device estimate before publishing the model. This covers the shared geometry buffers and every bound texture with its mip chain. Samplers and UV transforms can share pixels. Color and linear data require separate storage, as do different mip policies. A rejected load releases its reservations. A published model releases staging immediately and keeps its source and device reservations through its last reader.
+Before reading the parts, the loader reserves the declared buffer lengths and decoded RGBA8 image bytes against both source and staging limits. After parsing, it checks the device estimate before publishing the model. This covers the shared geometry buffers and every bound texture with its mip chain. Samplers and UV transforms can share pixels. Color and linear data require separate storage, as do different mip policies. A rejected load releases its reservations. A published model releases staging immediately and keeps its source and device reservations through its last reader. A capacity failure reports the path and required and available bytes. A deferred level can try again once the failed reservation fits. A pinned old revision continues to count until its last reader leaves.
 
 ## When the network is gone
 
@@ -76,14 +78,19 @@ A loader gets this by letting the `DownloadError` of `platform.fetchText` and th
 
 A file that names other files asks for them within the second parameter of `load`, as in `load: (path, needs) => Effect.map(read(path), (text) => needs(() => parse(text)))`. Without it `whenLoaded(handles)` does not know them. `createDataAssets` does it for its `parse`.
 
-An asset gets another value in two ways, and both put the value and what it needs in place together:
+Tools can replace a file, publish several files together or supply an immediate value from an unsaved document.
 
 | Who                                  | Call                                       | When it is there                                                                      |
 | ------------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------- |
 | A tool that saw a file change        | `registry.reload(kind, file)`              | At the start of the frame after it loaded; a file that cannot be read changes nothing |
+| A tool updating connected files      | `registry.reloadGroup(group, observer)`    | Together at a frame boundary after validation and device preparation                  |
 | An editor with content not saved yet | `binding.replace(path, () => parse(data))` | At once; if it throws, nothing changes                                                |
 
-`reload` works for loaders with `fileChanged`: images, where several regions change together and the last frame may still be drawn. A PNG that is only half written counts as read in Chrome, with the missing rows empty, until the rest is saved. `replace` is for data, where nothing has to be freed, and `createDataAssets` passes it on.
+Use `reload` for a single changed file, including a first load already in progress. The loader must implement `fileChanged`. All active regions of one image follow the same replacement. Use `binding.replace` for immediately available data that a frame cannot still be drawing. `createDataAssets` exposes this operation.
+
+Pass `{ id, revision, roots: [{ asset, path }, …] }` to `reloadGroup`. The registry returns `false` before staging if a file lacks a reloadable loader or an installed handle, or if an active region is still loading or failed. Declare cold siblings separately and let their first consumer load them. The editor groups installed model levels with their source and supplies the same proposed clips and machines in `observer.related.model3d`.
+
+Each loader can use `stageReplacement(previous)` to prepare its candidate privately and report whether its device is still current. The registry waits for external dependencies and calls `observer.ready()` when all candidates are staged. At the next `advance`, it checks their dependencies and device generations, runs each loader's `validateReplacement` and calls `observer.commit()` once. Validate any associated data before changing it in this synchronous callback. Returning `true` installs every member before retiring any old value. Returning `false`, losing a dependency or superseding a candidate cancels the group. `failed(error)` reports the group and revision on error. `cancelled()` and `failed(error)` allow tools to discard their private changes.
 
 `missingInSteps(handles)` names which of these assets have not loaded, for an error before the step that would need them. Whoever calls it knows which files steps read; for a scene that is the hint `inSteps` of each field. Of the files that these need, it names the kinds whose loader has `readInSteps: true` (`createDataAssets` takes it as an option): the tile set of a map, but not its picture.
 

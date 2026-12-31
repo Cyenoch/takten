@@ -128,7 +128,7 @@ test("camera grades follow the light rows and flags stay local to the view", () 
       image: 5,
       intensity: 2,
       exposure: 1.5,
-      toneMapping: "neutral" as const,
+      toneMapping: "linear" as const,
       shadows: true,
     },
     sky: { image: 3, yaw: 0, intensity: 2 },

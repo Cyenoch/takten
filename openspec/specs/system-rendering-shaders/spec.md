@@ -439,7 +439,7 @@ An effect requesting scene color or depth SHALL sample the completed input at a 
 
 ### Requirement: Shared particle output and measured cost
 
-A single set of particle attributes SHALL drive multiple compatible visual outputs. Admission SHALL bound live particles, trails, lights, geometry, field storage and scene passes by quality and priority across ordinary and composed effects. Diagnostics SHALL distinguish live work, per-view submissions, estimates, measured timings and unavailable counters.
+A single set of particle attributes SHALL drive multiple compatible visual outputs. Ordinary and composed effects SHALL share tier and priority limits for live instances, batches, trails, lights, geometry, fields, captures, history, program bytes and work. Diagnostics SHALL distinguish requested, admitted, dropped and culled copies, per-view draws and triangles, limiting resources, estimates, measured timings and unavailable counters.
 
 #### Scenario: Reduce quality under load
 
@@ -450,6 +450,16 @@ A single set of particle attributes SHALL drive multiple compatible visual outpu
 
 - **WHEN** a device lacks timing queries or a batch contains draws from several layers
 - **THEN** the report distinguishes unavailable GPU time and shared batch cost from measured layer time, labels estimated screen coverage and reconciles draw counts with recorded backend submissions
+
+#### Scenario: Separate copies from submissions
+
+- **WHEN** two compatible 25-copy bursts start on a low profile with 256 instance slots and 32 batch slots, then repeat with incompatible high-triangle models
+- **THEN** the compatible run admits all 50 with remaining headroom, the costly run identifies the limiting resource and affected layers, and recorded draws and triangles reconcile with actual submissions per view
+
+#### Scenario: Share the last slots
+
+- **WHEN** ordinary ambient and composed secondary births compete with simultaneous impact rings for the remaining capacity
+- **THEN** existing reservations count once, impacts win before secondary and ambient requests, admitted ring copies span the full turn and culled instances remain distinguishable from rejected births
 
 ### Requirement: Isolated per-material cascade shadow shading
 
@@ -772,3 +782,629 @@ A character SHALL support separately addressable surfaces with color, normal, em
 
 - **WHEN** a treatment needs a scene sample unavailable on the target
 - **THEN** the chosen declared variant shows its visual and resource differences or preparation identifies the missing input before publishing
+
+### Requirement: High-Precision Atmospheric LUT Shaders Across Backends
+
+Procedural physical sky and aerial-perspective shaders MUST declare `precision highp float;` on WebGL2 and produce consistent atmospheric transmittance, multi-scattering, sky-view, and froxel aerial-perspective results across WebGL2 and WebGPU.
+
+#### Scenario: Non-linear sky-view parameterization avoids horizon banding
+
+- **WHEN** the sky-view pass renders the horizon region at grazing elevation angles
+- **THEN** the shader evaluates the non-linear latitude parameterization in `highp` floating point so horizon gradients remain free of precision stepping and `fp16` overflow
+
+#### Scenario: Aerial perspective gracefully degrades when 3D float textures are unsupported
+
+- **WHEN** a host lacks half-float 3D render targets for the aerial-perspective froxel LUT
+- **THEN** the renderer falls back to analytical horizon height scattering evaluated from the transmittance LUT while preserving the sky-view backdrop
+
+### Requirement: Numerically Guarded Parallax-Corrected Box Projection
+
+Shaders evaluating box-projected `ReflectionProbe3D` reflections MUST execute ray-box intersection in `highp` and guard near-zero reflection direction components against division-by-zero, `+Inf`, and `NaN`.
+
+#### Scenario: Axis-aligned reflection vector produces finite box intersection
+
+- **WHEN** a glossy surface reflects a ray parallel to one or two local faces of a `ReflectionProbe3D` bounding box
+- **THEN** the box-projection routine clamps reciprocal direction denominators with a finite epsilon and produces a valid, normalized cubemap lookup vector without `NaN` artifacts
+
+### Requirement: Finite rectangular light integration
+
+WebGL2 and WebGPU SHALL evaluate rectangular diffuse, specular and clearcoat lighting using Linearly Transformed Cosines. The lookup SHALL use the true view angle. At normal incidence the integration basis SHALL remain finite. Each device SHALL account for its selected pair of linearly sampled LTC textures and restore that pair after device replacement.
+
+#### Scenario: Front-facing orthographic receiver
+
+- **WHEN** the surface normal is parallel to the view direction and a rectangular emitter faces the receiver
+- **THEN** the highlight retains finite positive intensity and follows the emitter dimensions, including on a clearcoat layer
+
+#### Scenario: Recreate an active lighting device
+
+- **WHEN** a device with active panels is replaced
+- **THEN** the first restored view matches the original lighting and resource accounting retains only the current device's pair of textures
+
+#### Scenario: WebGPU devices with different filtering capabilities
+
+- **WHEN** two devices in one page render the same panel and only one enables `float32-filterable`
+- **THEN** each device uploads exactly two LTC textures using its own filtering capability and preserves the panel's contribution in either creation order
+
+### Requirement: High-precision cluster lookup at projection boundaries
+
+A clustered fragment shader SHALL use high precision for the viewport and positive view-space depth lookup. Clamp each index to the grid. Orthographic projections SHALL use linear depth bands and perspective projections SHALL use logarithmic bands. Every admitted point or spot that can illuminate a receiver SHALL survive candidate selection.
+
+#### Scenario: Standard and reversed depth
+
+- **WHEN** a perspective view with 256 distributed local lights renders with standard and reversed depth
+- **THEN** both depth conventions light the same pools and agree with the direct reference
+
+#### Scenario: View boundary
+
+- **WHEN** a receiver projects to a viewport corner at either clip plane
+- **THEN** the selected tile and depth band are finite and in bounds, including the last bit of the last light word
+
+### Requirement: Directional diffuse irradiance at partitions
+
+A lit surface sampling a `LightProbeVolume3D` SHALL evaluate nine signed RGB coefficients with visibility-weighted trilinear interpolation at high precision. Geometric visibility SHALL reject contributions across separating surfaces. Clamp negative irradiance after evaluation and preserve the existing indirect lighting when every sample is blocked. WebGL2 and WebGPU surfaces with an active `lightMap` SHALL exclude the probe contribution.
+
+#### Scenario: Move a skinned receiver between rooms
+
+- **WHEN** a skinned actor crosses an open partition between two parts of one probe volume
+- **THEN** its diffuse bounce varies continuously with world position
+- **AND** closing the partition blocks contributions from the far side even on a normal-mapped receiver
+
+#### Scenario: Signed L2 lobes
+
+- **WHEN** an L2 term contributes opposite signs in two color channels
+- **THEN** the positive channel retains its bounce and negative ringing cannot reduce existing ambient light
+
+### Requirement: High-Precision Receiver-Plane Depth Bias
+
+Shadow-receiving fragment shaders MUST evaluate receiver-plane depth bias (`dZ/dU`, `dZ/dV`) in `precision highp float;` from light-space coordinate screen derivatives, clamping degenerate grazing Jacobians to prevent self-shadowing acne without introducing Peter Panning.
+
+#### Scenario: Steep grazing receiver stays free of shadow acne and light detachment
+
+- **WHEN** a shadow-receiving plane tilts to an 80-degree grazing angle relative to the light direction
+- **THEN** receiver-plane depth bias offsets each PCF/PCSS tap along the receiver tangent plane with finite Jacobian clamping so neither striping acne nor detached contact seams appear
+
+### Requirement: Guard-Band-Clamped Atlas PCSS Sampling Across Backends
+
+PCSS blocker search and variable-radius PCF sampling MUST clamp all shadow UV offsets strictly inside the active atlas tile's `[uvMin, uvMax]` guard band across WebGL2 and WebGPU so wide penumbra kernels never bleed into adjacent shadow tiles.
+
+#### Scenario: Maximum penumbra near tile edge never samples neighboring light shadow
+
+- **WHEN** a receiver projects within 2 texels of a shadow atlas tile border under maximum PCSS penumbra radius
+- **THEN** both blocker search and PCF filter taps clamp inside `[uvMin, uvMax]` and never read depth values belonging to an adjacent cascade or light tile
+
+### Requirement: Exact sRGB transfer and firefly-free 13-tap Bloom
+
+Linear HDR post-processing stages SHALL convert between linear and display sRGB using exact IEC 61966-2-1 EOTF/OETF equations instead of `pow(2.2)` approximations. `BloomPass` SHALL apply 4-group partial Karis luminance weighting on its initial prefilter downsample to suppress sub-pixel HDR fireflies and SHALL use a 13-tap overlapping downsample filter across both WebGL2 and WebGPU.
+
+#### Scenario: Moving sub-pixel HDR specular highlight under Bloom
+
+- **WHEN** a single bright linear specular pixel (`luminance = 40.0`) translates by half a pixel across frames through `BloomPass` on WebGL2 and WebGPU
+- **THEN** bloom intensity remains temporally stable without firefly popping or pulsing, midtone post-pass color transfer matches exact sRGB within 1 LSB, and both backends agree within declared tolerance
+
+### Requirement: FP16-Safe WBOIT Accumulation and Resolve Equations
+
+WBOIT fragment and resolve shaders MUST declare `precision highp float;` on WebGL2, clamp depth-alpha weights inside safe `RGBA16F` dynamic range, and divide accumulated color by clamped weight without `NaN` or `Inf` overflow.
+
+#### Scenario: Extreme near and far depths stay finite in RGBA16F accumulation
+
+- **WHEN** a WBOIT fragment renders at `0.05 m` or `500 m` camera distance with alpha near `0.0` or `1.0`
+- **THEN** the depth-alpha weight is clamped within `[1e-2, 3e3]` in `highp` so neither the `RGBA16F` accumulation buffer nor the resolve division produces `NaN`, `+Inf`, or black pixels
+
+#### Scenario: Revealage target composites accurately with premultiplied linear output
+
+- **WHEN** the WBOIT resolve pass composites `accum` and `revealage` over the linear opaque buffer
+- **THEN** pixels with `revealage == 1.0` leave the opaque background untouched and pixels with layered translucency preserve premultiplied linear alpha invariance
+
+### Requirement: Energy-Conserving Opaque Mip Pyramid and Shader Access
+
+The opaque background pyramid filter MUST use a firefly-safe, symmetric separable or Kawase blur kernel in linear HDR space and expose optional blurred background sampling (`sceneColorLod`) to managed `@spatial` shaders.
+
+#### Scenario: Managed spatial shader samples roughness-blurred opaque background
+
+- **WHEN** a `@spatial` shader declares opaque color input and calls `sceneColorLod(uv, lod)`
+- **THEN** both GLSL ES 3.00 and WGSL lowerings sample the mipmapped opaque pyramid with explicit LOD clamping and trigger pyramid generation for that view
+
+### Requirement: High-Precision Bitmask SSIL and Cross-Bilateral Denoising
+
+Visibility-bitmask SSIL and bent-normal GTAO shaders MUST declare `precision highp float;` and `precision highp int;` on WebGL2, use exact 32-bit unsigned bitmask sector operations (`uint`), and weight cross-bilateral upsampling by both linear depth and normal similarity to eliminate light leaks across geometry edges.
+
+#### Scenario: Bitmask shift operations stay free of undefined 32-bit shift overflow
+
+- **WHEN** a horizon sector spans zero or all 32 bits of a hemisphere slice
+- **THEN** sector bit-count and shift indices clamp strictly within `[0u, 31u]` so WebGL2 and WebGPU produce identical bitcounts with zero undefined shift behavior
+
+### Requirement: Specular-Isolated Separable SSS Kernel
+
+Separable screen-space SSS shaders MUST scatter only the diffuse irradiance buffer (adding specular radiance strictly after scattering) and attenuate kernel taps across depth discontinuities exceeding `subsurfaceRadius` so foreground skin never bleeds into distant background pixels.
+
+#### Scenario: Depth jump at cheek silhouette prevents background color bleed
+
+- **WHEN** the separable SSS filter steps across the silhouette edge between a lit cheek and a dark distant wall
+- **THEN** depth-aware tap weights fall to zero across the discontinuity, preventing haloing or background color bleeding
+
+### Requirement: Soft-Particle Depth Fade with Standard-Z and Reversed-Z Parity
+
+When `softDepthRange > 0`, 3D particle fragment shaders MUST read the single-pass opaque depth texture in `highp`, reconstruct linear view-space depth consistently across standard-Z and reversed-Z projections, and fade fragment coverage smoothly over `[0, softDepthRange]`.
+
+#### Scenario: Smoke billboard intersecting a floor fades smoothly without hard clipping
+
+- **WHEN** a billboard with `softDepthRange: 0.6` intersects an opaque floor plane
+- **THEN** fragment alpha attenuates smoothly toward zero as linear depth gap approaches `0.0 m` and reaches full alpha beyond `0.6 m` on both WebGL2 and WebGPU
+
+#### Scenario: Soft particles degrade cleanly when opaque depth capture is budget-skipped
+
+- **WHEN** a view's opaque capture budget (`effectLimits[tier].scenePasses`) skips depth capture
+- **THEN** soft particles render with standard depth testing without reading an unbound depth texture and record the skipped input in view diagnostics
+
+#### Scenario: Ordinary particles and hidden soft particles incur no extra capture
+
+- **WHEN** no visible output requests a positive soft-depth range and the view has no other opaque input consumer
+- **THEN** the view renders with ordinary depth testing and retains no sampled opaque target
+
+#### Scenario: Screenshots reuse the completed view input
+
+- **WHEN** a screenshot repaints the same frame repeatedly, including after shader preparation
+- **THEN** each camera uses its own completed opaque input or its original budget-skip decision
+- **AND** a new frame, a replacement camera, a resized target or a new device cannot consume stale depth
+
+#### Scenario: Editor helpers are excluded from screenshot inputs
+
+- **WHEN** the displayed frame contains helper geometry in some views and the first screenshot removes it
+- **THEN** only admitted opaque inputs drawn with helpers are redrawn to remove the helper color and depth
+- **AND** subsequent screenshots reuse the cleaned inputs, preserving the frame's budget and any previous skips
+
+### Requirement: Sub-UV Flipbook Cross-Fade and Flow-Map Blending
+
+Standard 3D particle shaders MUST support dual-frame sub-UV flipbook sampling with fractional frame interpolation and optional motion-vector flow-map UV warping in `precision highp float;` across WebGL2 and WebGPU.
+
+#### Scenario: Fractional flipbook cursor blends adjacent frames seamlessly without edge bleeding
+
+- **WHEN** a particle samples fractional frame `3.4` on a `4x4` flipbook atlas with `flipbookBlend: true`
+- **THEN** the shader clamps sub-tile UVs inside half-texel tile insets and blends frame `3` and frame `4` by `0.4` (warping both samples along flow vectors when `flowMap` is bound) with zero neighbor-tile bleeding
+
+### Requirement: Translucent Wrap and Forward-Scattering Shading for Lit Particles
+
+Lit 3D particle shaders MUST support an optional translucency/wrap factor that softens Lambertian self-shadowing and adds Henyey-Greenstein forward scattering from the primary directional light for volumetric-looking smoke and dust plumes.
+
+#### Scenario: Back-lit smoke plume exhibits bright rim scattering without turning flat black
+
+- **WHEN** a lit smoke billboard with positive wrap and forward-scatter strength sits between the camera and the primary directional light
+- **THEN** the shaded smoke receives smooth wrap diffuse fill and directional forward-scatter brightening on both WebGL2 and WebGPU
+
+### Requirement: Instanced picking and terrain vertex-morphing shader parity
+
+Instanced ID picking (`tkPickId` per-instance attribute) and continuous `Terrain3D` vertex morphing (interpolating fine-to-coarse position and normal targets with the same per-view weight in each vertex pass) SHALL execute identically on WebGL2 and WebGPU in `highp` while preserving exact depth, shadows and displayed-frame picking.
+
+#### Scenario: Morphed terrain shadow and pick alignment across backends
+
+- **WHEN** a morphed `Terrain3D` tile halfway through its LOD morph factor (`morph = 0.5`) casts/receives shadows and receives a displayed-frame pick query on WebGL2 and WebGPU
+- **THEN** the rendered surface, shadow depth and picked pixel agree on the exact morphed vertex elevation with zero backend divergence
+
+### Requirement: Linear spatial post stages
+
+Each spatial view SHALL process premultiplied linear RGB and linear coverage at every quality tier. Scene programs SHALL precede Bloom, then one exposure and tone mapping operation, display-linear programs and one sRGB transfer. Entries within a stage SHALL sort by order, stable part and full identity. A published texture SHALL identify its encoding and alpha association. UI composition SHALL preserve its own exposure.
+
+#### Scenario: Highlight before exposure
+
+- **WHEN** a high-tier HDR camera draws intensities 4 and 0.85 through fog, Bloom at threshold 1 and a display hit tint
+- **THEN** only the brighter patch seeds Bloom, changing scene order affects the expected intermediate and the hit tint never feeds Bloom
+
+#### Scenario: Compare coverage across tiers
+
+- **WHEN** two views publish asymmetric gray patches at 0.006, 0.18 and 0.85 with coverage 0, 0.25 and 1 through a held portrait under equivalent mapping
+- **THEN** the oriented premultiplied result differs from the high-tier reference by at most 3/255 per RGB channel outside the dark quantization interval, transparent black stays zero and the HUD receives no extra transfer
+- **AND** the report gives dark errors separately against half a linear quantization step converted to display units
+
+#### Scenario: One inexpensive target
+
+- **WHEN** a warmed 256 by 256 single-sample target runs one pointwise custom pass with no auxiliary reads for 600 frames
+- **THEN** each refresh uses at most two full color writes excluding final screen composition, with zero framebuffer creations or deletions and zero depth copies
+
+### Requirement: Camera post inputs and updates
+
+Authors SHALL be able to attach independently enabled and scaled effects to a camera or its explicitly bound children. Color, depth and world position SHALL refer to that view's completed input and actual projection. Parameter commits SHALL publish a coherent set in the same frame. A retired binding SHALL reject further writes.
+
+#### Scenario: Reproject a roof
+
+- **WHEN** orthographic and perspective cameras draw offset split views at DPR 1 and 2 with scaled post stages
+- **THEN** reconstructed roof positions project within half a target pixel of their samples and clear depth or degenerate homogeneous positions return invalid
+- **AND** removing the last depth reader removes the associated copy
+
+#### Scenario: Change two independent passes
+
+- **WHEN** two children share a shader, one commits new values, an idle commit follows and the first binding is then released or invalidated by replacement or restore
+- **THEN** only the selected pass changes together on that frame, the idle commit uploads nothing and a stale write reports the owner and binding
+
+### Requirement: Independent spatial resolution and samples
+
+A camera SHALL support fixed or adaptive world resolution under DPR and pixel limits, independent pass scales and physical named-target sizes. Sampling SHALL use a supported 1, 2 or 4 samples within budget. Reports SHALL identify actual dimensions, sample count, resolves, costs and downgrade reasons. Logical projection, pointer coordinates and UI density SHALL be independent of world scaling.
+
+#### Scenario: High density and adaptation
+
+- **WHEN** a high-tier canvas requests 5412 by 3044 pixels, has one timing spike, then sustains load above its adaptive threshold
+- **THEN** world pixels stay at or below 4.2 million, the spike alone causes no scale change, sustained load lowers scale and the same UI text bounds and pointer still align with the ray
+
+#### Scenario: Resolve before reading
+
+- **WHEN** a 4-sample named target feeds two readers, including a depth effect, on a device with limited resolve support
+- **THEN** the report gives the selected sample count and depth route, resolves multisampled color once before its first sample and preserves the fixed dimensions, clear alpha and update cadence
+
+### Requirement: High-precision shading derivatives and premultiplied debanding parity
+
+Shading-normal derivative variance filtering and display-transfer debanding SHALL execute in `highp` (`f32` in WGSL) on both WebGL2 and WebGPU, avoid `NaN` or `Inf` at grazing silhouettes and zero-alpha pixels, and enforce `rgb <= alpha` after dithering on translucent spatial targets. Managed `@spatial pbr` surface programs outputting `tangentNormal` SHALL participate in the same shading-normal specular anti-aliasing and horizon occlusion stages as built-in standard and physical materials.
+
+#### Scenario: Managed PBR surface with procedural normal detail
+
+- **WHEN** a `@spatial pbr` surface shader outputs high-frequency `tangentNormal` variation and low roughness on both WebGL2 and WebGPU, including mobile half-precision stress coordinates above 256 pixels
+- **THEN** both backends produce finite pixels matching within declared tolerance, suppress sub-pixel specular flicker identically to built-in lit materials, and preserve premultiplied alpha bounds on transparent display targets
+
+### Requirement: Reversed-Z-Aware Hi-Z Pyramid and Bounded Screen-Space Raymarching
+
+Hi-Z depth pyramid downsampling, Hi-Z SSR traversal, and contact-shadow raymarching shaders MUST declare `precision highp float;` on WebGL2, apply the correct conservative reduction operator (`min` for standard-Z, `max` for reversed-Z), and bound loop iterations strictly to prevent GPU timeouts.
+
+#### Scenario: Conservative Hi-Z reduction handles odd viewport dimensions without missing occluders
+
+- **WHEN** a viewport has odd pixel width or height during Hi-Z mip generation
+- **THEN** each mip downsample samples the extra border row/column (3x2, 2x3, or 3x3 conservative reduction) so thin distant geometry is never dropped from coarse Hi-Z cells
+
+#### Scenario: Bounded traversal checks the actual surface
+
+- **WHEN** a reflective pixel projects a ray across hierarchical cells
+- **THEN** the shader visits at most 32 cells, uses the nearest-depth bound only to skip empty segments and validates each accepted hit at full resolution in view-space metres
+- **AND** the traversal retains the native depth values and clip-space convention of the active camera on each backend
+- **AND** intermediate levels preserve full single-precision depth even when the device supports only half-float HDR color targets
+
+#### Scenario: Contact shadows and Hi-Z SSR operate identically under standard-Z and reversed-Z
+
+- **WHEN** the same scene renders under WebGL2 standard-Z and WebGPU/WebGL2 reversed-Z
+- **THEN** contact shadows and Hi-Z reflection hit masks match within sub-pixel tolerance with zero depth-inversion artifacts
+
+### Requirement: High-Precision SMAA, Log-Luminance, Bokeh, and 3D LUT Shaders
+
+SMAA 1x (3-pass LUT), FXAA 3.11, log-luminance histogram/downsample, CoC Bokeh, and 3D LUT shaders MUST execute coordinate math in `highp` across WebGL2 and WebGPU, preserving premultiplied alpha invariance (`0 <= rgb <= alpha`) and avoiding `NaN` on zero-luminance or zero-alpha pixels.
+
+#### Scenario: Spatial AA preserves coverage at transparent silhouettes
+
+- **WHEN** a half-transparent gray surface meets a clear background
+- **THEN** both filters smooth the diagonal in premultiplied RGBA and preserve the interior and exterior colors when composited over black and white
+- **AND** SMAA uses RG8 edge and RGBA8 weight targets with a single pair of immutable area and search tables per device
+
+#### Scenario: Log-luminance reduction handles completely black frames safely
+
+- **WHEN** auto-exposure evaluates an all-black frame (`luminance == 0`)
+- **THEN** log-luminance clamps inputs with a positive epsilon before `log2` and clamps output exposure strictly within `[minEv, maxEv]` with zero `NaN` or `-Inf`
+
+#### Scenario: 3D LUT lookup aligns texel centers across all cube sizes
+
+- **WHEN** a `N x N x N` 3D LUT is sampled at RGB `(0, 0, 0)` and `(1, 1, 1)`
+- **THEN** coordinates map through `rgb * ((N - 1.0) / N) + (0.5 / N)` so identity LUTs reproduce input colors within 8-bit quantization tolerance
+
+### Requirement: Explicit-gradient spatial texture sampling
+
+The spatial compiler SHALL lower `mapGrad(uv, ddx, ddy)` and `textureSampleGrad(tex, sampler, uv, ddx, ddy)` to GLSL `textureGrad` and WGSL `textureSampleGrad`, preserving explicit levels for `textureSampleLevel`. It SHALL validate `uMap/uMapSampler` and `uTexture/uTextureSampler` pairs, allow explicit samples in varying branches and loops, and require uniform flow for implicit map reads and derivatives.
+
+#### Scenario: Branched multi-tap sampling across WebGL2 and WebGPU
+
+- **WHEN** a managed `@spatial` surface shader computes `dFdx(uv)` and `dFdy(uv)` in uniform control flow and invokes `mapGrad` inside a conditional branch for wrapped or offset UVs
+- **THEN** compilation succeeds for both GLSL 300 es and WGSL, WebGPU uniformity validation passes, wrapped tile seams produce no coarse-mip artifacts, and both backends match within declared pixel tolerances
+
+#### Scenario: Explicit LOD preserved on uMap
+
+- **WHEN** a managed shader calls `textureSampleLevel(uMap, uMapSampler, uv, lod)` with a nonzero mip level
+- **THEN** both GLSL (`textureLod`) and WGSL (`textureSampleLevel`) sample the requested mip level instead of ignoring `lod`
+
+#### Scenario: Capture offsets and varying control flow
+
+- **WHEN** an opaque-color reader supplies an offset screen coordinate and explicit derivatives inside a varying branch
+- **THEN** both backends sample the same top-left coordinate, and replacing precomputed gradients with derivative expressions inside the branch fails at the authored location
+
+#### Scenario: Both values of a selection are evaluated
+
+- **WHEN** a `select` combines implicit and explicit samples and a helper discards a fragment while evaluating the unselected level or gradient
+- **THEN** WebGL2 and WebGPU both discard that fragment, accept a scalar Boolean or a matching Boolean vector mask, and preserve the scalar or vector value type
+
+### Requirement: Optional detail sampling on managed spatial surfaces
+
+The managed spatial compiler SHALL derive an independent detail read from reachable `detail(uv)` and `detailGrad(uv, dx, dy)` calls in the effect, its helpers and PBR channels. Both calls SHALL return straight linear RGBA. The compiler SHALL check high-precision two-component coordinates and gradients, require uniform control flow for implicit samples and allow precomputed gradients inside varying branches.
+
+#### Scenario: A channel uses a second image
+
+- **WHEN** a surface clamps a weight map and reads repeated detail with explicit gradients from a helper reached by a material channel
+- **THEN** the generated GLSL and WGSL use distinct samplers, preserve both gradient vectors and report both texture reads
+
+#### Scenario: Unused detail helper
+
+- **WHEN** a shader only reaches its primary map and leaves the detail helper unused
+- **THEN** it requires only the primary map and emits no detail binding
+
+### Requirement: Rotation-invariant UV footprint and NPOT mip helpers
+
+`uvFootprint(dx, dy, baseSize, maxAniso)` SHALL return the texel-space UV Jacobian singular values and estimated scale as `vec3<f32>(pMax, pMin, max(pMin, pMax / max(1, maxAniso)))`. It SHALL normalize gradients before squaring in high precision and return zero for a zero footprint. `mapSize(level: i32)` SHALL return the map region's exact integer mip dimensions as `vec2<f32>`.
+
+#### Scenario: Grazing large-texture derivatives stay finite and rotation-invariant
+
+- **WHEN** a 3075×2053 NPOT surface is viewed at an 8:1 grazing angle and rotated 45 degrees in yaw
+- **THEN** computed singular values `pMax` and `pMin` agree between axis-aligned and 45-degree orientations, remain finite with zero `NaN` or `Inf`, and produce exact integer mip dimensions matching `max(1, base >> level)`
+
+### Requirement: Comprehensive Hardware GPU Capability Probing
+
+`GpuCaps` (`@takten/render`) and `gpuCaps()` (`packages/backends/render-pixi/src/gpuCaps.ts`) MUST probe and cache hardware limits and optional extensions once per device generation — including `maxTextureImageUnits`, `maxTextureSize`, `maxAnisotropy`, `parallelShaderCompile`, `timestampQuery`, `drawBuffersIndexed`, `multiDraw`, `reversedZ`, and `float32Filterable` — resetting cleanly on context loss.
+
+#### Scenario: Capability flags drive feature degradation deterministically across backends
+
+- **WHEN** `openSpatialGL` or `openSpatialGPU` initializes or recovers from device loss
+- **THEN** `caps()` populates all extended capability fields accurately from the live GL/GPU device without re-querying GL parameters on hot per-frame paths
+
+### Requirement: Non-Blocking Async Shader and Pipeline Warmup
+
+The 3D renderer MUST expose an Effect-scoped async pipeline warmup API using `KHR_parallel_shader_compile` on WebGL2 and `createRenderPipelineAsync` (`compileAsync`) on WebGPU so declared scenes, materials, and post-process variants finish compiling before first presentation without stalling frames.
+
+#### Scenario: Parallel shader compilation polls without forcing synchronous GL link stalls
+
+- **WHEN** a project warms a declared scene/material set on a WebGL2 host supporting `KHR_parallel_shader_compile`
+- **THEN** the warmup scheduler initiates link jobs without calling blocking `getProgramParameter(LINK_STATUS)` until `COMPLETION_STATUS_KHR` reports ready, yielding cleanly across frames and reporting compilation counts and duration
+
+#### Scenario: Warmup cancellation releases scratch targets cleanly
+
+- **WHEN** a caller interrupts or cancels an in-flight async warmup Effect before completion
+- **THEN** the renderer stops scheduling further compilation batches and frees any temporary warmup resources without leaking targets or corrupting live views
+
+### Requirement: Zero-Stall Hardware Per-Pass GPU Timestamp Profiling
+
+When GPU timestamp queries are supported and diagnostics are enabled, the renderer MUST record hardware GPU execution time (in milliseconds) for every major 3D pass (`shadowAtlas`, `depthNormalPrepass`, `opaque`, `gtaoSsil`, `hizSsr`, `transparentWboit`, `particles`, `postProcess`) via multi-frame ring buffers without ever stalling the active frame.
+
+#### Scenario: Disjoint WebGL2 timer frames are discarded instead of reporting bogus spikes
+
+- **WHEN** a WebGL2 host reports `GPU_DISJOINT_EXT === true` during timestamp readout
+- **THEN** the profiler discards the tainted frame sample cleanly, retains valid pool capacity, and avoids injecting corrupted millisecond outliers into telemetry
+
+#### Scenario: Missing timestamp extension degrades cleanly to explicit unavailable status
+
+- **WHEN** a device or mini-game runtime does not expose `EXT_disjoint_timer_query_webgl2` or WebGPU `timestamp-query`
+- **THEN** the profiler records zero GL/GPU errors and reports `gpuTimings: undefined` explicitly alongside CPU submission metrics
+
+### Requirement: Managed linear material layers
+
+A managed spatial shader SHALL sample packed linear material layers with an integer layer selector and explicit UV gradients on WebGL2 and WebGPU. The renderer SHALL preserve the independent data channels, use a single sampled texture binding for the layers, filter each layer independently, and manage the resource for the lifetime of the source and device.
+
+#### Scenario: Two ground materials meet at grazing angles
+
+- **WHEN** adjacent fragments sample different material layers with repeating coordinates and the same projected gradients
+- **THEN** each sees its own filtered texels and continuous wrap, including normal components at fractional coverage or zero in the fourth channel
+
+#### Scenario: Layered material is replaced or reloaded
+
+- **WHEN** a layered input is replaced, its device is restored, or the view is released
+- **THEN** subsequent frames sample only the committed resource for the current device and unused copies are released
+
+### Requirement: Spatial maps with independent sRGB and alpha channels
+
+On WebGL2 and WebGPU a spatial shader SHALL sample a `*.srgba.png` through the existing map input with hardware sRGB filtering for RGB and an independent linear alpha channel. The renderer SHALL preserve the source bytes during import and upload, share one native texture and its mip chain across sampler views, and honour each binding's filtering, wrapping and UV transform.
+
+#### Scenario: Low visibility does not change the material weights
+
+- **WHEN** a shader samples pixels with the same RGB and different alpha values including zero alongside repeating detail and linear material layers
+- **THEN** the RGB weights agree within texture precision and the separate alpha values remain available at the same coordinates
+
+#### Scenario: A map is shared across views and restored
+
+- **WHEN** a clamped and a repeating binding read the same map before and after device recovery
+- **THEN** both read their own addressed texels with one copy on the active device, and releasing the last source releases the texture and its mip levels
+
+### Requirement: Gradient-Preserving Hex-Tiling and Triplanar Normal Reorientation
+
+Stochastic hex-tiling shaders MUST pass analytically rotated `dFdx(uv)` / `dFdy(uv)` into `textureGrad` / `textureSampleGrad`, rotate sampled tangent normals back into surface tangent space, and run in `precision highp float;` so tile boundaries never spark mipmap discontinuities or specular seams.
+
+#### Scenario: Hex cell boundary produces zero mipmap seam lines at grazing angles
+
+- **WHEN** a hex-tiled floor is viewed at an 80-degree grazing angle across hexagonal cell transitions
+- **THEN** each of the 3 hex taps supplies its rotated screen-space UV Jacobian to `textureGrad` so all taps select identical mip levels with zero boundary sparkle
+
+#### Scenario: Triplanar UDN/Whiteout normal blending preserves outward surface orientation
+
+- **WHEN** triplanar normal maps are sampled along X, Y, and Z projection planes on negative-facing cliffs
+- **THEN** sign-corrected Whiteout/UDN normal blending preserves right-handed world normals without flipping lighting on `-X`, `-Y`, or `-Z` faces
+
+### Requirement: High-Precision POM Raymarch Bounds and Foliage Vertex Deformation
+
+POM shaders MUST clamp tangent-space view ray slopes, bound loop iterations strictly per quality tier, and execute in `precision highp float;`; foliage wind and actor-bend vertex shaders MUST match identically across color, shadow-map, and GPU-pick passes.
+
+#### Scenario: Grazing POM view ray stays bounded and finite
+
+- **WHEN** a camera views a POM surface nearly edge-on (`dot(N, V) -> 0`)
+- **THEN** parallax step count scales up smoothly within the tier maximum and `parallaxScale / max(V.z, minZ)` clamps safely with zero `Inf` or UV smearing
+
+#### Scenario: Wind-swaying foliage shadows match rendered blades
+
+- **WHEN** a `Foliage3D` instanced batch casts shadows while swaying in `WindField3D`
+- **THEN** the shadow depth shader evaluates the exact same deterministic vertex wind and actor-bend displacement so blade shadows stay anchored to blade tips
+
+### Requirement: Shared wind and coverage across spatial passes
+
+WebGL2, browser WebGPU and native SHALL apply the same wind, local anchor, interaction field and distance response to the selected model material after placing each occurrence. The field SHALL track the displayed camera in world space and expire with its owner. A rigid level transition SHALL preserve complementary opaque and cutout coverage through depth, color, outline and shadow passes. Renderers with displayed picking SHALL use the same coverage and origin for the selected pixel.
+
+#### Scenario: Restore and move between views
+
+- **WHEN** a bender crosses a field texel boundary, the view pans, another camera renders, and a saved scene is restored
+- **THEN** the wake remains at the world-space contact until it recovers, the other view samples its own region and the restored scene inherits no stale compression
+- **AND** roots, rigid atlas samples and unaffected material slots remain fixed
+
+#### Scenario: A masked plant is picked in a held image
+
+- **WHEN** a view holds the old picture while the wind and geometric detail change in a live view
+- **THEN** the held pick uses the displayed displacement, cutout and transition and the live view uses the new values
+
+### Requirement: Standard-Z and Reversed-Z Oblique Clip Matrix Accuracy
+
+The oblique near-plane clipping matrix builder for `PlanarReflection3D` MUST derive valid clip-space plane transformations for both WebGL2 standard-Z (`[-1, 1]`) and WebGPU/WebGL2 reversed-Z (`[1, 0]`) projections without inverting depth test order or clipping visible near-plane reflections.
+
+#### Scenario: Reversed-Z planar reflection preserves crisp hardware clipping
+
+- **WHEN** a `PlanarReflection3D` camera renders on a reversed-Z WebGPU or WebGL2 view
+- **THEN** the oblique projection maps the reflection plane exactly to the near depth boundary (`z = 1.0` in reversed-Z) with finite non-singular matrix entries and zero depth-inversion glitches
+
+### Requirement: High-Precision Water Optics, Caustics, and Ripple Simulation
+
+Water fragment and ripple simulation shaders MUST declare `precision highp float;` on WebGL2, enforce CFL wave-equation stability bounds on ripple propagation, and guard refracted depth reconstruction against `NaN` on sky depth samples.
+
+#### Scenario: Ripple wave-equation ping-pong never diverges or explodes numerically
+
+- **WHEN** multiple `WaterDisturber3D` impulses overlap on a `Water3D` ripple target over 1000 frames
+- **THEN** wave propagation enforces CFL stability clamping and damping so ripple heights remain strictly bounded and free of `NaN`/`Inf`
+
+### Requirement: Conservative AABB Hi-Z Projection and Depth Comparison
+
+Hi-Z occlusion culling compute shaders MUST project all 8 corners of each world-space AABB into clip space, pass any AABB intersecting the near plane conservatively, select the mip level where the screen footprint spans at most `2x2` texels, and compare the AABB's nearest depth against the conservative Hi-Z depth with precision margin.
+
+#### Scenario: Object straddling the camera near plane is never falsely culled
+
+- **WHEN** a large mesh's AABB intersects or encloses the camera near clipping plane
+- **THEN** the culling kernel marks the object visible immediately without dividing by non-positive clip `w`
+
+#### Scenario: Conservative mip selection handles both standard-Z and reversed-Z
+
+- **WHEN** an AABB projects to a `12 x 10` pixel screen rectangle
+- **THEN** the kernel samples the `4`-texel footprint at mip level `ceil(log2(max(12, 10))) - 1` using `max` comparison under standard-Z (`min` under reversed-Z) with conservative epsilon bias so partially visible objects are never falsely dropped
+
+### Requirement: Stylized Ramp, Depth-Normal Ink, and Weather Modulation Shaders
+
+Toon ramp evaluation, depth-normal edge detection, and weather wetness/snow shaders MUST execute in `precision highp float;` with identical linear-space lighting math across WebGL2 and WebGPU, guarding steep grazing normals against depth-edge false positives.
+
+#### Scenario: Grazing floor surface does not turn solid black under depth-normal ink outlines
+
+- **WHEN** a flat floor is viewed at an oblique angle with depth-normal stylized ink outlines enabled
+- **THEN** grazing-angle depth threshold modulation prevents false depth-discontinuity lines across smooth floors while keeping object silhouettes crisp
+
+### Requirement: Instanced Bone-Palette and VAT Vertex Skinning Across Backends
+
+Instanced skinning and VAT vertex shaders MUST fetch per-instance joint matrices or baked vertex displacements using a per-instance row attribute (`tkSkinRow`) across WebGL2 and WebGPU, producing results matching non-instanced `SkinnedMesh` rendering in color, shadow depth, and pick passes.
+
+#### Scenario: Instanced skinned mesh matches single-mesh pose and normals
+
+- **WHEN** an animated `SkinnedMesh` renders through the instanced bone-palette shader on WebGL2 or WebGPU
+- **THEN** vertex positions and transformed normals match individual `SkinnedMesh` evaluation within `1e-4` world units across color, shadow-map, and GPU-pick passes
+
+#### Scenario: Instanced skinning honors mobile float texture capability limits
+
+- **WHEN** a host supports `RGBA16F` but not `RGBA32F` vertex texture fetch
+- **THEN** the bone-palette uploader selects a supported float/half-float texture format (or falls back deterministically to individual `SkinnedMesh` draws when vertex texture fetch is unsupported) without WebGL/WebGPU validation errors
+
+### Requirement: Physical resource attribution per view
+
+Render diagnostics SHALL relate each pass to its view, device generation, physical extent, contributing content, draws, instances, triangles, copies, resolves and estimated bytes. Optional lifetime tracing SHALL distinguish creation, retirement, release and loss, identify the owner and distinguish live readers from idle resources. Shared storage SHALL count once.
+
+#### Scenario: A shared attachment churns
+
+- **WHEN** two cameras and a UI group sample one allocation during a 600-frame capture and a temporary attachment is recreated each frame
+- **THEN** the report attributes each submission to its view and pass, charges the shared bytes once and identifies the temporary allocation site and equal creation and release totals
+
+#### Scenario: A reader survives the producing pass
+
+- **WHEN** a controlled reader holds a retired texture across scene exit and releases it before the end of 50 open and close cycles
+- **THEN** the trace identifies the outstanding reader until release and reconciles created, released, lost and surviving resources with the measured baseline
+
+#### Scenario: A viewport changes size on every frame
+
+- **WHEN** a high-density canvas or a single camera rectangle within a fixed canvas changes extent or pixel ratio while rendering full-screen effects
+- **THEN** the compositor releases idle attachments from superseded sizes by the end of the resized frame, preserves active views, borrowed surfaces and pending warmup targets, and reports the same resident storage when diagnostics start late
+
+#### Scenario: An extension leaves the resolved spatial image unchanged
+
+- **WHEN** post-processing samples resolved spatial color and an extension records no work, a culled pass or a pass touching only the final output
+- **THEN** the live graph samples the producer's image at its actual extent with no extra color attachment or resolve
+- **AND** a live extension drawing into scene color receives a writable target at the output extent and configured sample count
+
+#### Scenario: Only another camera needs the normal map
+
+- **WHEN** cameras on a shared layer cover disjoint sprite groups and only one group has a visible normal map
+- **THEN** each refreshed view submits its own visible sprites and only the view with a visible normal map allocates a normal pass
+- **AND** holding that view adds no sprite submissions or normal pass to the other views
+
+#### Scenario: A spatial output reuses a previous picture
+
+- **WHEN** all visible spatial outputs reuse published pictures between scheduled refreshes
+- **THEN** no new geometry is submitted and the renderer can release transient draw attachments while preserving the published images and their picking data
+- **AND** a periodic view retains the detail requests of its still-visible models until its next refresh, invalidation or removal
+
+### Requirement: Asynchronous graphics timing evidence
+
+A GPU measurement SHALL identify the frame and generation that issued it. Unsupported, disjoint, interrupted or expired measurements SHALL expose the reason for missing evidence. Disabled diagnostics SHALL add no readback, timer queries or per-object allocation.
+
+#### Scenario: Results arrive out of order
+
+- **WHEN** a later frame's timer completes first, another interval is disjoint and a device reset invalidates a pending read
+- **THEN** the completed time belongs to its issuing frame, unavailable samples have separate reasons and the next generation inherits no prior timing
+- **AND** disabling collection leaves the same displayed pixels and stops diagnostic GPU work
+
+#### Scenario: WebGPU render passes overlap
+
+- **WHEN** a logical pass covers 0–5 ms and 6–8 ms across overlapping native render passes, and another covers 3–5 ms and 7–10 ms
+- **THEN** their measured times are 7 ms and 5 ms, and the frame sample and summary both report 9 ms
+- **AND** encoding order does not affect the result, each overlapping interval contributes once per measurement, and the 5–6 ms gap contributes nothing
+
+### Requirement: Locate costly spatial submissions
+
+On request, a captured view SHALL identify its largest submitted groups by draw count and uploaded bytes, with their originating content where known. A group shared by several instances SHALL report the submitted work once. GPU durations SHALL retain the scope at which they were measured.
+
+#### Scenario: A shared model appears costly
+
+- **WHEN** two cameras see different numbers of instances of one model, one batch falls back to individual draws and the second camera later reuses its prior output
+- **THEN** the capture identifies the submitting view, relevant model or group, instance count, draw count, uploads and available fallback reason
+- **AND** the held output contributes no new model submissions and a pass timer supplies no inferred per-instance times
+
+### Requirement: Declared variant readiness on the active devices
+
+A public scoped operation SHALL prepare a named set of model, material, particle and sound variants without displaying them. Completion SHALL require every selected dependency and executable path on the current devices. Evidence SHALL identify the set, variant, profile, revision, device generation and outcome. Cancellation, invalidation and failure SHALL be distinguishable from success.
+
+#### Scenario: Prepare before any occurrence is visible
+
+- **WHEN** a project requests an unseen model with two material variants, a shadow pass, a particle program and alternate sounds before the first spatial view exists
+- **THEN** completed work identifies each prepared path on the actual outputs, pending work prevents readiness and preparation adds no visible frame, live entity, particle birth, audible voice or simulation step
+- **AND** file availability, offline validation and an empty current view cannot certify the set
+
+#### Scenario: Share and interrupt a preparation
+
+- **WHEN** two scopes request overlapping variants, one cancels mid-link and a required pass of the other fails
+- **THEN** cancellation detaches one consumer, the survivor receives the failing backend, set, variant and source or pass, neither reports complete readiness and a later valid request can reuse still-owned work
+
+#### Scenario: Invalidate a completed set
+
+- **WHEN** a required source changes, the selected pipeline configuration changes, a prepared allocation is reclaimed, a device is replaced or the owning scope closes
+- **THEN** the affected evidence immediately reports its invalidation reason, delayed results cannot restore it and a fresh request qualifies the current versions while unrelated valid sets remain usable
+
+### Requirement: First use of prepared spatial variants
+
+The first normal use of a still-ready variant SHALL reuse its prepared resources with zero blocking shader compilation, program linking, pipeline creation, asset upload or sound decoding. Device evidence SHALL distinguish preparation, first use and repeated use, including stalls and unavailable measurements. A backend unable to establish readiness SHALL identify the missing guarantee.
+
+#### Scenario: Reveal every declared path
+
+- **WHEN** a cold run prepares the set and first uses each declared variant through ordinary rendering, shadow, picking, particle and sound operations
+- **THEN** backend traces record zero first-use compile, link, pipeline creation, blocking resource transfer and decode events for the set, including after requalification on a replacement device
+- **AND** first-use intervals appear in frame statistics with the selected profile and actual work, and a separate cold control detects deferred work
+
+#### Scenario: Change one material permutation
+
+- **WHEN** a renderer prepares a single-sample masked variant and a later draw requests an undeclared blend or sample count
+- **THEN** the earlier evidence covers only the declared combination, the new path reports its missing preparation and a new request can qualify it independently
+
+### Requirement: Coherent environment parameters and cost evidence
+
+A spatial pass SHALL use one committed set of range, atmosphere, lighting and terrain inputs per view. Environment updates SHALL reuse the existing typed bindings. Diagnostics SHALL attribute tested and rejected chunks, selected levels, visible instances, shadow work, light limits and physical submissions to the originating view and pass.
+
+#### Scenario: Update several environment fields together
+
+- **WHEN** two cameras share a program and one updates 22 scalar inputs together 10,000 times after warmup, then repeats the final values
+- **THEN** the selected camera observes each complete update, the other camera keeps its own values, the parameter writer allocates zero new arrays or objects during the measured updates and the idle commit uploads zero bytes
+
+#### Scenario: Composite a transparent surface at the horizon
+
+- **WHEN** a spatial program reads `horizonVisibility` in perspectives or orthographic views with different horizon intervals
+- **THEN** the input SHALL be one before the interval, decline with inverse smoothstep of forward view depth and reach zero at the end
+- **AND** a view without a range SHALL supply one, including after a bounded view used the same program
+- **AND** the input alone SHALL require neither a scene texture nor an additional pass
+
+#### Scenario: Reconcile optimized and uncapped draws
+
+- **WHEN** the same recorded views run with interior culling and grouping enabled and then with those optimizations disabled at identical levels, resolution, lighting and coverage
+- **THEN** color agrees within target quantization, depth coverage and contributing pick identities agree and recorded color and shadow draws, instances and triangles reconcile with device submissions
+- **AND** the low profile adds no full-screen volume pass for horizon fog and unavailable counters carry a reason

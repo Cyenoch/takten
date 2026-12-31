@@ -301,6 +301,7 @@ export function createPlayer(
       if ("program" in source) {
         const { graphs, sources } = composition.resources;
         const program = graphs.programs.get(layer.id)!;
+        const visuals = program.emitters[0]!.def.outputs;
         const active: Active =
           source.execution === "compute" && !anchorAt
             ? { kind: "compute", plays: [] }
@@ -333,6 +334,7 @@ export function createPlayer(
             const sampleParameters = parametersAt;
             const play = scene.play(id, program, {
               ...input,
+              ...(visuals && options.overrides?.[layer.id]),
               ...(sampleParameters && {
                 parametersAt: (age) => sampleParameters(origin + clip.start + age),
               }),
@@ -351,7 +353,24 @@ export function createPlayer(
             active.plays.push(play);
             const view = play.view(source.program.id);
             active.views.push(view);
-            if (source.output) {
+            if (visuals) {
+              const rows = {
+                emitter: layer.id,
+                priority: view.priority,
+                reservedInstances: view.reservedInstances,
+                get count() {
+                  return active.visible ? view.count : 0;
+                },
+                birthId: (row: number) => view.birthId(row),
+                worldPosition: (row: number) => view.worldPosition(row),
+                worldVelocity: (row: number) => view.worldVelocity(row),
+                value: (name: string, row: number) => view.value(name, row),
+              };
+              active.bindings.push({
+                rows,
+                unbind: output!.bindRecipe!(rows, visuals, renderLayer),
+              });
+            } else if (source.output) {
               const { opacity = 1 } = source.output;
               const rows = {
                 emitter: layer.id,
@@ -662,7 +681,11 @@ export function createPlayer(
       for (const { active, index, id } of windows) {
         if (!active || result[id] === true) continue;
         const { source } = layers[index]!.layer;
-        if ("program" in source && !source.output) {
+        if (
+          "program" in source &&
+          !source.output &&
+          !(active.kind === "program" && active.bindings.length)
+        ) {
           result[id] = "no output binding";
           continue;
         }
@@ -776,6 +799,9 @@ export function createPlayer(
                 : source.fallbackReason;
           for (const play of active.plays) {
             cost.allocatedBytes = (cost.allocatedBytes ?? 0) + play.allocatedBytes;
+            if (play.revisions.size)
+              cost.revisionBytes = (cost.revisionBytes ?? 0) + play.revisionBytes;
+            if (play.queries) cost.queries = (cost.queries ?? 0) + play.queries;
             cost.workPerTick =
               (cost.workPerTick ?? 0) + play.passes.reduce((sum, pass) => sum + pass.work, 0);
           }

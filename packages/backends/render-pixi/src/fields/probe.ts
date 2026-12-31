@@ -7,6 +7,7 @@ import { prepareSpatialCamera } from "../three/depth";
 /** Exercise dispatch, 3D filtering, depth reconstruction and the mixed compositor. */
 export function probeVolume(spatial: SpatialDevice, check: (texture: Texture) => void) {
   const volumes = spatial.volumes!;
+  const { bindings } = volumes.computed!;
   const field = { width: 2, height: 2, depth: 2, pressureIterations: 1 };
   const binding: FluidVolumeBinding = {
     plan: planFluidField("webgpu", field),
@@ -33,7 +34,7 @@ export function probeVolume(spatial: SpatialDevice, check: (texture: Texture) =>
   prepareSpatialCamera(camera, spatial.renderer);
   camera.position.z = 2;
   camera.updateMatrixWorld();
-  volumes.bindings.add(binding);
+  bindings.add(binding);
   try {
     spatial.beginFrame(0);
     check(
@@ -41,12 +42,12 @@ export function probeVolume(spatial: SpatialDevice, check: (texture: Texture) =>
         clearAlpha: 0,
         clearColor: 0,
         exposure: 1,
-        filmic: false,
+        toneMapping: "linear",
       }),
     );
   } finally {
     spatial.release(binding);
-    volumes.bindings.delete(binding);
+    bindings.delete(binding);
     volumes.beginFrame();
   }
 }

@@ -48,6 +48,7 @@ import {
 } from "./renderTestHarness";
 import { GlFrameCounter, type TimestampReadResult } from "./stats";
 import { spatialDevice } from "./three/device";
+import { planeGL } from "./three/waterGL";
 import { WebGLContextLost } from "./device";
 import { createSpatialSampler } from "./three/deviceGL";
 import {
@@ -121,6 +122,81 @@ function controlledGl() {
 }
 
 describe("PixiRender on-demand RenderFrameDiagnostic", () => {
+  test("GL splits nested stages and rejects all pending frames on one disjoint notification", () => {
+    const timer = controlledGl();
+    let disjoint = false;
+    const counter = new GlFrameCounter({
+      gl: {
+        ...timer.gl,
+        getParameter() {
+          const latched = disjoint;
+          disjoint = false;
+          return latched;
+        },
+      },
+    } as never);
+    const results: TimestampReadResult[] = [];
+    function capture(frame: number) {
+      counter.beginTimestamps();
+      const startSlot = counter.beginTimedPass();
+      const middle = counter.currentTimestampSlot();
+      const endSlot = counter.endTimedPass();
+      counter.finishTimestamps();
+      counter.readTimestamps(
+        [{} as import("@takten/render").RenderPassRecord],
+        [
+          { passIndex: 0, startSlot, endSlot },
+          { passIndex: 0, startSlot: middle, endSlot, stage: "postProcess" },
+        ],
+        (sample) => results.push(sample),
+        frame,
+      );
+    }
+    capture(1);
+    disjoint = true;
+    capture(2);
+    counter.pollTimestamps();
+    expect(results).toEqual([{ disjoint: true }, { disjoint: true }]);
+    // A clock change while no frame was being measured cannot invalidate the next sample.
+    disjoint = true;
+    timer.ready(true);
+    capture(3);
+    expect(results[2]?.passGpuMs?.get(0)).toBe(6.5);
+    expect(results[2]?.stageGpuMs?.get(0)?.postProcess).toBe(3.25);
+    expect(results[2]?.gpuMs).toBe(6.5);
+    expect(timer.deletedQueries).toHaveLength(6);
+    counter.stop();
+  });
+
+  test("a GL shadow and its stage share one interval within the world pass", () => {
+    const timer = controlledGl();
+    timer.ready(true);
+    const renderer = { gl: timer.gl, renderPipes: {} } as never;
+    const counter = new GlFrameCounter(renderer);
+    const session = new DiagnosticSession(renderer, counter);
+    const cost: SpatialLightingCost = {};
+    try {
+      counter.beginTimestamps();
+      session.beginPass("world3D", "screen", "rgba8", 32, 32, 0, undefined, undefined);
+      const start = session.timestampSlot();
+      session.recordStage("shadowAtlas", start, cost);
+      session.endPass();
+      counter.finishTimestamps();
+      const results: TimestampReadResult[] = [];
+      counter.readTimestamps(session.passes, session.passTimestampRanges, (sample) =>
+        results.push(sample),
+      );
+      const sample = results[0]!;
+      expect(sample.stageGpuMs?.get(0)?.shadowAtlas).toBe(3.25);
+      expect(sample.shadowGpuMs?.get(cost)).toBe(3.25);
+      expect(sample.gpuMs).toBe(9.75);
+      expect(timer.deletedQueries).toHaveLength(3);
+    } finally {
+      session.dispose();
+      counter.stop();
+    }
+  });
+
   test("app frames keep a one-shot WebGL timer alive until it completes", async () => {
     await loadWebGPU();
     await withHeadlessDomAdapter(async () => {
@@ -148,6 +224,7 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
               gl: timer.gl,
               context: { isLost: false, extensions: {} },
             });
+            expect(render.gpuTimingSupported).toBe(true);
             const samples: (string | number | undefined)[] = [];
             render.onGpuTiming((sample) => samples.push(sample.gpuMs ?? sample.unavailable));
             for (const delay of [0, 3]) {
@@ -162,6 +239,7 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
               app.frame(1 / 60);
               expect(samples).toEqual(["pending", 3.25]);
               expect(report.gpuMs).toBe(3.25);
+              expect(render.gpuTimingSupported).toBe(true);
               expect(report.gpuUnavailable).toBeUndefined();
               expect(render.consumeFrameDiagnostic()).toBeUndefined();
             }
@@ -252,6 +330,10 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
               return render.consumeFrameDiagnostic()!;
             };
             const first = capture();
+            const second = capture();
+            const third = capture();
+            expect(second.gpuUnavailable).toBe("pending");
+            expect(third.gpuUnavailable).toBe("pending");
             expect(capture().gpuUnavailable).toBe("busy_skipped");
             yield* Effect.promise(() => Promise.resolve());
             expect(first.gpuMs).toBeGreaterThan(0);
@@ -863,6 +945,9 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
           { shadow: first, startSlot: 0, endSlot: 1 },
           { shadow: first, startSlot: 2, endSlot: 4 },
           { shadow: second, startSlot: 4, endSlot: 5 },
+          { passIndex: 0, stage: "opaque", startSlot: 0, endSlot: 4 },
+          { passIndex: 0, stage: "shadowAtlas", startSlot: 0, endSlot: 1 },
+          { passIndex: 0, stage: "hizSsr", startSlot: 2, endSlot: 4 },
           { passIndex: 0, startSlot: 0, endSlot: 4 },
           { passIndex: 1, startSlot: 4, endSlot: 5 },
           { passIndex: 1, startSlot: 5, endSlot: 8 },
@@ -879,6 +964,7 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
         [2, 0],
       ]),
     );
+    expect(result.stageGpuMs?.get(0)).toEqual({ opaque: 4, shadowAtlas: 2, hizSsr: 4 });
     // The gap from 5 to 6 ms and the unassigned slot are outside the measured passes.
     expect(result.gpuMs).toBe(9);
     expect(result.shadowGpuMs?.get(first)).toBe(6);
@@ -973,55 +1059,45 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     });
   });
 
-  test("GpuFrameCounter beginTimestamps skips arming while readingTimestamps is true", () => {
-    let resolveMap!: () => void;
-    const mapPromise = new Promise<void>((resolve) => {
-      resolveMap = resolve;
-    });
-    const readBuf = {
-      mapState: "unmapped" as GPUBufferMapState,
-      destroy() {},
-      mapAsync: () => mapPromise,
-      getMappedRange: () => new ArrayBuffer(16),
-      unmap() {
-        readBuf.mapState = "unmapped";
-      },
-    };
-    const passDescriptors: GPURenderPassDescriptor[] = [];
+  test("three pending readbacks resolve out of order and the fourth skips without blocking", async () => {
+    const reads: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
     const { device, counter } = makeTimestampCounter({
-      onBeginRenderPass: (descriptor) => {
-        passDescriptors.push(descriptor);
+      createBuffer({ usage }) {
+        if (!(usage & 1)) return { destroy() {} };
+        const read = Promise.withResolvers<void>();
+        const duration = BigInt(reads.length + 1) * 1_000_000n;
+        reads.push(read);
+        return {
+          mapState: "unmapped",
+          mapAsync: () => read.promise,
+          getMappedRange: () => new BigUint64Array([0n, duration]).buffer,
+          destroy() {},
+        };
       },
-      createBuffer: ({ usage }) => ((usage & 0x0001) !== 0 ? readBuf : { destroy() {} }),
     });
-    counter.beginTimestamps();
-    device.createCommandEncoder().beginRenderPass({ colorAttachments: [] });
-    counter.finishTimestamps();
-    counter.readTimestamps(
-      [
-        {
-          id: "world",
-          targetName: "canvas",
-          targetFormat: "rgba8unorm",
-          width: 100,
-          height: 100,
-          draws: 1,
-          vertices: 6,
-          cpuMs: 0.1,
-          gpuMs: undefined,
-        },
-      ],
-      [{ passIndex: 0, startSlot: 0, endSlot: 1 }],
-    );
-
-    // readBuf.mapState is still "unmapped" in this mock, but readingTimestamps is true: must not attach timestampWrites.
-    passDescriptors.length = 0;
-    counter.beginTimestamps();
-    device.createCommandEncoder().beginRenderPass({ colorAttachments: [] });
-    expect(passDescriptors).toHaveLength(1);
-    expect(passDescriptors[0]?.timestampWrites).toBeUndefined();
-
-    resolveMap();
+    const results: Array<[number, string | number | undefined]> = [];
+    for (let frame = 0; frame < 4; frame++) {
+      counter.beginTimestamps();
+      device.createCommandEncoder().beginRenderPass({ colorAttachments: [] });
+      counter.finishTimestamps();
+      counter.readTimestamps(
+        [{} as import("@takten/render").RenderPassRecord],
+        [{ passIndex: 0, startSlot: 0, endSlot: 1 }],
+        (result) => results.push([frame, result.gpuMs ?? result.unavailable]),
+        frame,
+      );
+    }
+    expect(reads).toHaveLength(3);
+    expect(results).toEqual([[3, "busy_skipped"]]);
+    counter.cancelTimestamp(1);
+    for (const index of [2, 1, 0]) reads[index]!.resolve();
+    await Promise.resolve();
+    expect(results).toEqual([
+      [3, "busy_skipped"],
+      [2, 3],
+      [0, 1],
+    ]);
+    expect(counter.hasPendingTimestamps).toBe(false);
     counter.stop();
   });
 
@@ -1426,21 +1502,45 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       pixi: pixiStub,
       caps: () => ({
         halfFloatTargets: false,
-        reversedDepth: false,
+        reversedZ: false,
+        maxTextureImageUnits: 16,
+        maxTextureSize: 8192,
+        float32Filterable: false,
+        timestampQuery: false,
+        parallelShaderCompile: false,
+        multiDraw: false,
+        drawBuffersIndexed: false,
+        depthStencilTexture: true,
         mobile: false,
         maxAnisotropy,
         limits: { maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 },
       }),
       samples: 1,
       Target: WebGLRenderTarget,
+      createPlane: planeGL,
+      createRipples() {
+        throw new Error("unexpected water pass");
+      },
       createOptics() {
         throw new Error("unexpected optical pass");
       },
       createSurface() {
         throw new Error("unexpected spatial prepass");
       },
+      createDepthReducer() {
+        throw new Error("unexpected depth pyramid");
+      },
+      createScattering() {
+        throw new Error("unexpected subsurface pass");
+      },
       createSnapshot() {
         throw new Error("unexpected spatial snapshot");
+      },
+      createDestination() {
+        throw new Error("unexpected destination reader");
+      },
+      renderSplit() {
+        throw new Error("unexpected split color pass");
       },
       available: true,
       renderer: {} as never,
@@ -1449,7 +1549,7 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       },
       createFilter: () => ({ fromEquirectangular: () => ({}) as never, dispose: () => {} }),
       bind: () => {},
-      publish: () => ({ texture: Texture.EMPTY, update: () => {}, dispose: () => {} }),
+      publish: () => Texture.EMPTY,
       borrow: () => ({}) as never,
       bindSampler,
       decode: () => {},
@@ -1624,84 +1724,12 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     device.dispose();
   });
 
-  test("GpuFrameCounter distinguishes busy_skipped and not_requested, and GlFrameCounter supports bounded async completion & cancel", async () => {
-    let resolveMap: (() => void) | undefined;
-    const fakeReadBuffer = {
-      mapState: "unmapped" as "unmapped" | "pending" | "mapped",
-      mapAsync: () => {
-        fakeReadBuffer.mapState = "pending";
-        return new Promise<void>((resolve) => {
-          resolveMap = () => {
-            fakeReadBuffer.mapState = "mapped";
-            resolve();
-          };
-        });
-      },
-      getMappedRange: () => new BigUint64Array([1000n, 2_500_000n]).buffer,
-      unmap: () => {
-        fakeReadBuffer.mapState = "unmapped";
-      },
-      destroy: () => {},
-    };
-    const fakeDevice = {
-      features: new Set(["timestamp-query"]),
-      createQuerySet: () => ({ destroy: () => {} }),
-      createBuffer: ({ label }: { label?: string }) =>
-        label?.includes("read") ? fakeReadBuffer : { destroy: () => {} },
-      createRenderPipeline: () => ({}),
-      createCommandEncoder: () => ({
-        beginRenderPass: (_descriptor?: unknown) => ({
-          draw: () => {},
-          drawIndexed: () => {},
-          drawIndirect: () => {},
-          drawIndexedIndirect: () => {},
-          setStencilReference: () => {},
-          setScissorRect: () => {},
-        }),
-        resolveQuerySet: () => {},
-        copyBufferToBuffer: () => {},
-        finish: () => ({}),
-      }),
-      queue: {
-        writeBuffer: () => {},
-        writeTexture: () => {},
-        copyExternalImageToTexture: () => {},
-        submit: () => {},
-      },
-    };
-    const gpuCounter = new GpuFrameCounter({
-      gpu: { device: fakeDevice },
-      texture: { managedTextures: [] },
-    } as never);
-
-    // 0 slots -> not_requested (never "pending")
+  test("empty captures are not requested and idle GL readbacks finish or cancel", async () => {
+    const { counter: gpuCounter } = makeTimestampCounter({});
     gpuCounter.beginTimestamps();
     const emptyResults: TimestampReadResult[] = [];
-    gpuCounter.readTimestamps([], [], (r) => emptyResults.push(r));
+    gpuCounter.readTimestamps([], [], (result) => emptyResults.push(result));
     expect(emptyResults[0]?.unavailable).toBe("not_requested");
-
-    // Busy readBuffer -> busy_skipped (never "pending")
-    gpuCounter.beginTimestamps();
-    fakeDevice.createCommandEncoder().beginRenderPass({} as never);
-    gpuCounter.finishTimestamps();
-    const passList = [
-      { gpuMs: undefined },
-    ] as unknown as import("@takten/render").RenderPassRecord[];
-    const firstResults: TimestampReadResult[] = [];
-    gpuCounter.readTimestamps(passList, [{ passIndex: 0, startSlot: 0, endSlot: 1 }], (r) =>
-      firstResults.push(r),
-    );
-    expect(gpuCounter.hasPendingTimestamps).toBe(true);
-
-    gpuCounter.beginTimestamps();
-    const busyResults: TimestampReadResult[] = [];
-    gpuCounter.readTimestamps([], [], (r) => busyResults.push(r));
-    expect(busyResults[0]?.unavailable).toBe("busy_skipped");
-
-    resolveMap!();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(firstResults[0]?.gpuMs).toBeCloseTo(2.499, 3);
     gpuCounter.stop();
 
     // WebGL counter bounded async completion & cancelTimestamp

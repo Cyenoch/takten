@@ -54,6 +54,7 @@ export const SPATIAL_BUILTINS = new Set([
   "mapSize",
   "uvFootprint",
   "sourceGap",
+  "sceneColorLod",
   "textureSample",
   "textureSampleLevel",
   "textureSampleGrad",
@@ -118,8 +119,10 @@ export class ShaderChecker {
     custom: false,
   };
   private usesDepth = false;
+  private reconstruct = false;
   private readsTint = false;
   private samplesDepth = false;
+  private samplesColorLod = false;
   private usesHorizon = false;
   private usesDetail = false;
   private usesLayers = false;
@@ -139,6 +142,7 @@ export class ShaderChecker {
     functions: readonly FnDecl[],
     private readonly spatial = false,
     private readonly channels: readonly string[] = [],
+    private readonly post?: "scene" | "display",
   ) {
     this.pushScope();
     for (const c of consts) {
@@ -251,6 +255,15 @@ export class ShaderChecker {
     }
   }
 
+  get postInputs() {
+    if (!this.post) return;
+    const reads: ("color" | "depth" | "inverseViewProjection")[] = [];
+    if (this.builtins.source) reads.push("color");
+    if (this.samplesDepth) reads.push("depth");
+    if (this.reconstruct) reads.push("inverseViewProjection");
+    return { stage: this.post, reads };
+  }
+
   get spatialInputs() {
     if (!this.spatial) return undefined;
     return {
@@ -261,6 +274,7 @@ export class ShaderChecker {
       viewDependent:
         this.usesView || this.builtins.screenUv || this.builtins.uSize || this.builtins.source,
       color: this.builtins.source,
+      ...(this.samplesColorLod && { colorLod: true }),
       depth: this.usesDepth || this.samplesDepth,
       ...(this.readsTint && { tint: true }),
       ...(this.samplesDepth && { depthSamples: true }),
@@ -283,8 +297,11 @@ export class ShaderChecker {
 
   private checkSpatialName(name: string, line: number, column: number) {
     if (
-      this.spatial &&
+      (this.spatial || this.post === "scene") &&
       (name.startsWith("tk") ||
+        name === "sceneDepth" ||
+        name === "worldPosition" ||
+        name === "DepthInput" ||
         name === "taktenSurface" ||
         SPATIAL_BUILTINS.has(name) ||
         Object.hasOwn(SURFACE_INPUTS, name) ||
@@ -606,6 +623,7 @@ export class ShaderChecker {
   }
 
   private typesCompatible(target: ShaderType, value: ShaderType): boolean {
+    if (target.kind === "depthInput") return value.kind === "depthInput";
     if (target.kind === "scalar" && value.kind === "scalar") {
       if (target.scalar === value.scalar) return true;
       if (value.scalar === "abstract-int") {
@@ -677,7 +695,7 @@ export class ShaderChecker {
           if (trackBuiltins && expr.name === "viewNormal") this.usesNormal = true;
           return SURFACE_INPUTS[expr.name]!;
         }
-        if (this.spatial && expr.name === "custom") {
+        if ((this.spatial || this.post) && expr.name === "custom") {
           throw new ShaderCompileError(
             this.file,
             expr.line,
@@ -744,6 +762,17 @@ export class ShaderChecker {
       }
       case "member": {
         const target = this.checkExpr(expr.target, trackBuiltins);
+        if (target.kind === "depthInput") {
+          if (expr.prop === "valid") return TYPE_BOOL;
+          if (expr.prop === "depth") return TYPE_F32;
+          if (expr.prop === "world") return TYPE_VEC3_F32;
+          throw new ShaderCompileError(
+            this.file,
+            expr.line,
+            "unknown DepthInput field " + expr.prop,
+            expr.column,
+          );
+        }
         if (target.kind !== "vec") {
           throw new ShaderCompileError(
             this.file,
@@ -1048,12 +1077,35 @@ export class ShaderChecker {
 
     const argTypes = expr.args.map((a) => this.checkExpr(a, trackBuiltins));
 
+    if (expr.callee === "sceneDepth" || expr.callee === "worldPosition") {
+      if (this.post !== "scene")
+        throw new ShaderCompileError(
+          this.file,
+          expr.line,
+          expr.callee + " requires // @post scene on a spatial camera",
+          expr.column,
+        );
+      if (argTypes.length !== 1)
+        throw new ShaderCompileError(
+          this.file,
+          expr.line,
+          expr.callee + " expects a vec2 UV",
+          expr.column,
+        );
+      this.assertAssignable(TYPE_VEC2_F32, argTypes[0]!, expr.line, expr.column, expr.callee);
+      if (trackBuiltins) {
+        this.samplesDepth = true;
+        if (expr.callee === "worldPosition") this.reconstruct = true;
+      }
+      return expr.callee === "worldPosition" ? { kind: "depthInput" } : TYPE_F32;
+    }
     if (this.spatial && SPATIAL_BUILTINS.has(expr.callee)) {
       const gap = expr.callee === "sourceGap";
+      const colorLod = expr.callee === "sceneColorLod";
       const size = expr.callee === "mapSize";
       const footprint = expr.callee === "uvFootprint";
       const layer = expr.callee === "layerGrad";
-      const expected = size || gap ? 1 : footprint || layer ? 4 : 3;
+      const expected = size || gap ? 1 : colorLod ? 2 : footprint || layer ? 4 : 3;
       if (argTypes.length !== expected)
         throw new ShaderCompileError(
           this.file,
@@ -1066,7 +1118,7 @@ export class ShaderChecker {
         this.assertAssignable(
           size || (layer && index === 0)
             ? TYPE_I32
-            : footprint && index === 3
+            : (footprint && index === 3) || (colorLod && index === 1)
               ? TYPE_F32
               : TYPE_VEC2_F32,
           type,
@@ -1079,6 +1131,8 @@ export class ShaderChecker {
         if (gap) {
           this.samplesDepth = true;
           this.usesView = true;
+        } else if (colorLod) {
+          this.samplesColorLod = this.builtins.source = true;
         } else if (footprint) this.reachableFns.add(expr.callee);
         else if (layer) this.usesLayers = true;
         else if (expr.callee === "detailGrad") this.usesDetail = true;

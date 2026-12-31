@@ -27,10 +27,9 @@ import { aroundVertices, measureWith } from "./bounds";
 import { activeDiagnostic, type DiagnosticSession } from "./diagnostics";
 import { Part, spriteReach } from "./drawList";
 import { createLookOf, NodeMap, pixelsPerUnit } from "./drawn";
-import { MeshNode, type CustomShader } from "./meshNode";
+import { MeshNode, spriteQuad, type CustomShader } from "./meshNode";
 import { isBatchedSpriteShader } from "./customUniforms";
 import { globalUboOf } from "./globalUbo";
-import { spriteQuad } from "./materials";
 import { ShadedSprite } from "./shadedSprites";
 import { OutlineNode } from "./outlines";
 

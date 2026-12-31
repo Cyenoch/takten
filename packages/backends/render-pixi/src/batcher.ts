@@ -34,6 +34,7 @@ import { ColorMesh, NO_EFFECTS, type BatchEffects } from "./batchNodes";
 import { cutQuads } from "./cut";
 import type { Drawable } from "./device";
 import { activeDiagnostic, type DiagnosticSession } from "./diagnostics";
+import { canvasGroupPipe } from "./groupFade";
 import { programs, webGPUCode } from "./programs";
 import { TextureTables } from "./textureTables";
 
@@ -42,7 +43,7 @@ import { TextureTables } from "./textureTables";
  * flash and whether the sprite is additive; Pixi would start another draw call for either.
  */
 
-/** x, y, u, v, colour, flash, and a byte each for texture, rounding and additive. */
+/** x, y, u, v, colour, flash, and a byte each for texture, rounding, additive and outline. */
 const VERTEX_SIZE = 7;
 const NAME = "engine";
 
@@ -63,7 +64,14 @@ uniform float uMergeAdditive;
 out vec2 vUV;
 out vec4 vColor;
 out float vTexture;
-${flashing ? "in vec4 aFlash;\nout vec3 vFlash;" : ""}
+${
+  flashing
+    ? `in vec4 aFlash;
+uniform vec4 uViewport;
+out vec3 vFlash;
+out vec3 vOutlinePixel;`
+    : ""
+}
 void main() {
   vUV = aUV;
   vTexture = aTags.x;
@@ -73,12 +81,16 @@ void main() {
   vec2 p = (uProjectionMatrix * uWorldTransformMatrix * vec3(aPosition, 1.0)).xy;
   if (aTags.y == 1.0) p = floor((p * 0.5 + 0.5) * uResolution + 0.5) / uResolution * 2.0 - 1.0;
   gl_Position = vec4(p, 0.0, 1.0);
+  ${flashing ? "vOutlinePixel = vec3(uViewport.xy + (p * 0.5 + 0.5) * uViewport.zw, aTags.w);" : ""}
 }`;
 
-const sample = (textures: number): string =>
+const sample = (textures: number, flashing: boolean): string =>
   Array.from({ length: textures }, (_, i) => {
     const test = i < textures - 1 ? `if (vTexture < ${i}.5) ` : "";
-    return `${test}c = texture(uTextures[${i}], vUV);`;
+    const read = flashing
+      ? `textureGrad(uTextures[${i}], uv, dx, dy)`
+      : `texture(uTextures[${i}], vUV)`;
+    return `${test}c = ${read};`;
   }).join("\n  else ");
 
 const fragment = (textures: number, flashing: boolean): string => `#version 300 es
@@ -86,21 +98,41 @@ precision highp float;
 in vec2 vUV;
 in vec4 vColor;
 in float vTexture;
-${flashing ? "in vec3 vFlash;" : ""}
+${flashing ? "in vec3 vFlash;\nin vec3 vOutlinePixel;" : ""}
 uniform sampler2D uTextures[${textures}];
 out vec4 finalColor;
 void main() {
   vec4 c;
-  ${sample(textures)}
+  ${
+    flashing
+      ? `// Snapping rotated vertices to the raster grid shifts the UVs of each
+  // outline copy differently after trimming. Sample at the actual pixel centre.
+  vec2 dx = dFdx(vUV);
+  vec2 dy = dFdy(vUV);
+  vec2 error = (gl_FragCoord.xy - vOutlinePixel.xy) * vOutlinePixel.z;
+  vec2 uv = vUV + error.x * dx + error.y * dy;`
+      : ""
+  }
+  ${sample(textures, flashing)}
   finalColor = c * vColor;
   ${flashing ? "finalColor.rgb += vFlash * c.a;" : ""}
 }`;
 
 class BatchShader extends Shader {
-  readonly merge: UniformGroup<{ uMergeAdditive: { value: number; type: "f32" } }>;
+  readonly merge: UniformGroup<{
+    uMergeAdditive: { value: number; type: "f32" };
+    uViewport: { value: Float32Array; type: "vec4<f32>" };
+  }>;
 
-  constructor(maxTextures: number, flashing: boolean, merging: boolean) {
-    const merge = new UniformGroup({ uMergeAdditive: { value: 1 as number, type: "f32" } });
+  constructor(
+    maxTextures: number,
+    readonly flashing: boolean,
+    merging: boolean,
+  ) {
+    const merge = new UniformGroup({
+      uMergeAdditive: { value: 1 as number, type: "f32" },
+      uViewport: { value: new Float32Array(4), type: "vec4<f32>" },
+    });
     const name = `engine-batch${flashing ? "-flash" : ""}${merging ? "" : "-keep"}`;
     super({
       ...programs(
@@ -206,8 +238,13 @@ const effectsOf = (element: BatchableElement): Readonly<BatchEffects> => {
 
 const flashes = (element: BatchableElement): boolean => effectsOf(element).flash !== 0;
 
-const tagsOf = (textureId: number, roundPixels: number, additive: boolean): number =>
-  textureId | (roundPixels << 8) | (additive ? 0x10000 : 0);
+const tagsOf = (
+  textureId: number,
+  roundPixels: number,
+  additive: boolean,
+  spriteOutline = false,
+): number =>
+  textureId | (roundPixels << 8) | (additive ? 0x10000 : 0) | (spriteOutline ? 0x1000000 : 0);
 
 type Packed = {
   color: number;
@@ -296,7 +333,7 @@ export class EngineBatcher extends Batcher {
     textureId: number,
   ): void {
     const { a, b, c, d, tx, ty } = element.transform;
-    const { flash, additive, cut } = effectsOf(element);
+    const { flash, additive, cut, spriteOutline } = effectsOf(element);
     if (flash !== 0) this.packedFlash = true;
     const { attributeSize } = element;
     let { positions, uvs, attributeOffset } = element;
@@ -307,7 +344,7 @@ export class EngineBatcher extends Batcher {
       attributeOffset = 0;
     }
     const tint = element.color >>> 0;
-    const tags = tagsOf(textureId, element.roundPixels, additive);
+    const tags = tagsOf(textureId, element.roundPixels, additive, spriteOutline);
     const colors = ColorMesh.colorsOf(element);
     const end = attributeOffset + attributeSize;
     for (let i = attributeOffset, at = index; i < end; i++, at += VERTEX_SIZE) {
@@ -427,8 +464,8 @@ const erases = (instruction: object): boolean => {
 
 /**
  * Sends everything to the batcher above. An additive sprite leaves the alpha behind it alone when it is merged, while
- * the GPU's additive blending raises it. That is the same where the alpha is 1 already; on other targets every run of
- * additive sprites is a draw call of its own.
+ * the GPU's additive blending raises it. Merge on opaque targets and inside fading groups, where alpha measures
+ * how much of the backdrop the group occludes. On other targets each additive run gets its own draw call.
  */
 export class EngineBatcherPipe extends BatcherPipe {
   private readonly adaptor: BatcherAdaptor;
@@ -535,7 +572,7 @@ export class EngineBatcherPipe extends BatcherPipe {
     if (!first && shader === this.bound) return shader;
     this.bound = shader;
     this.adaptor.start(this, batcher.geometry, shader);
-    if (!gpu && shader instanceof BatchShader) this.uploadMerging(shader);
+    if (!gpu && shader instanceof BatchShader) this.uploadBatchUniforms(shader);
     return shader;
   }
 
@@ -544,15 +581,28 @@ export class EngineBatcherPipe extends BatcherPipe {
     const { target } = this;
     const active = this.renderer.renderTarget.renderTarget?.colorTexture;
     if (active && active !== (target ?? this.renderer.view.texture.source)) {
-      return this.filled.get(active) === true;
+      return (
+        canvasGroupPipe(this.renderer)?.isGroupTarget(active) || this.filled.get(active) === true
+      );
     }
     if (!target) return true;
     if (this.erasing.size > 0) this.filled.set(target, false);
     return this.filled.get(target) === true;
   }
 
-  private uploadMerging({ merge }: BatchShader): void {
+  private uploadBatchUniforms({ merge, flashing }: BatchShader): void {
     merge.uniforms.uMergeAdditive = this.merging ? 1 : 0;
+    if (flashing) {
+      const { viewport, renderTarget } = this.renderer.renderTarget;
+      const rect = merge.uniforms.uViewport;
+      // Pixi flips the root viewport's origin when it calls gl.viewport.
+      rect[0] = viewport.x;
+      rect[1] = renderTarget.isRoot
+        ? renderTarget.pixelHeight - viewport.y - viewport.height
+        : viewport.y;
+      rect[2] = viewport.width;
+      rect[3] = viewport.height;
+    }
     (this.renderer as WebGLRenderer).shader.updateUniformGroup(merge);
   }
 

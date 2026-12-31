@@ -48,6 +48,7 @@ import { bundleCode, gameEntry } from "./bundle";
 import { buildDevPage } from "./devPage";
 import { hashCode } from "./codeHash";
 import { engineSourceInputs } from "./engineResolver";
+import { captureBuildInputs, savedBuildInputs } from "./snapshot";
 import { looseFiles, replayHeadless, runHeadless } from "./headless";
 import { askedTarget } from "./runtime/runHashes";
 import {
@@ -3119,15 +3120,16 @@ export const configure = options => Effect.gen(function* () {
 });
 
 test("spatial views ship only the selected filters, reflections and lookup data", async () => {
-  for (const [name, spatial, option, fxaa, smaa, ssr] of [
-    ["planar", false, 'aa: "auto", ssr: {}', false, false, false],
-    ["default", true, "", false, false, false],
-    ["fast", true, 'aa: "fxaa"', true, false, false],
-    ["morphological", true, 'aa: "smaa", ssr: {}', false, true, true],
+  for (const [name, spatial, option, fxaa, smaa, ssr, ssil] of [
+    ["planar", false, 'aa: "auto", ssr: {}, ssil: {}', false, false, false, false],
+    ["default", true, "", false, false, false, false],
+    ["fast", true, 'aa: "fxaa", ssil: {}', true, false, false, true],
+    ["morphological", true, 'aa: "smaa", ssr: {}', false, true, true, false],
     [
       "per-view",
       true,
-      'aa: (view) => view.camera ? "auto" : "off", ssr: () => false',
+      'aa: (view) => view.camera ? "auto" : "off", ssr: () => false, ssil: () => false',
+      true,
       true,
       true,
       true,
@@ -3159,9 +3161,13 @@ export const configure = options => Effect.gen(function* () {
     expect(code.includes("smaaWeights")).toBe(smaa);
     expect(code.includes("vec4 tkReflection(")).toBe(ssr);
     expect(code.includes("fn tkReflection(")).toBe(ssr);
-    expect(code.includes("spatial.view.hiz")).toBe(ssr);
+    // Water and camera culling can request depth independently of screen reflections.
+    expect(code.includes("spatial.view.hiz")).toBe(spatial);
     expect(code.includes("spatial.view.reflections")).toBe(ssr);
     expect(code.includes("ssr requires maxRoughness")).toBe(ssr);
+    expect(code.includes("uint popcnt32(")).toBe(ssil);
+    expect(code.includes("fn tkIndirect(")).toBe(ssil);
+    expect(code.includes("spatial.view.ssil")).toBe(ssil);
   }
 });
 
@@ -4655,6 +4661,139 @@ import { spatialEffects } from "@takten/animation/vfx/spatial";`;
     await expect(ctx.build.run("web", out)).rejects.toThrow(/body.vfx.json.*web.*body.*rare/);
   });
 
+  const debrisRecipe = {
+    space: "spatial",
+    seed: 8,
+    maximum: 8,
+    spawn: { kind: "burst", count: 4 },
+    shape: { kind: "point" },
+    lifetime: [1, 1],
+    speed: [1, 1],
+    gravity: { x: 0, y: 0, z: 0 },
+    drag: 0,
+    ground: { kind: "none" },
+    size: [[0, 0.2]],
+    opacity: [[0, 1]],
+    tint: 0xffffff,
+    priority: "secondary",
+  };
+  test("spatial recipe diagnostics locate vector and slot errors before publishing a profile", async () => {
+    const plate = Bun.file(
+      new URL("../../../backends/render-pixi/pixels/fixtures/vfx/fx/plate.glb", import.meta.url),
+    );
+    const cast = (output: object) =>
+      encode({
+        formatVersion: 2,
+        space: "spatial",
+        definitions: {
+          debris: { kind: "emitter", recipe: { ...debrisRecipe, outputs: [output] } },
+        },
+        layers: [layer("bits", { program: { id: "debris" } })],
+      });
+    const ctx = await newProject(
+      "vfx-debris",
+      [{ use: "@takten/media/models" }],
+      {
+        "plate.glb": await plate.bytes(),
+        "cast.vfx.json": cast({ kind: "beam", width: 1, endAttribute: "missing" }),
+      },
+      {},
+      {
+        "src/main.ts": spatialGame("{}"),
+        "src/authoring.ts": authoring,
+        "src/recipes.ts": recipes,
+      },
+    );
+    const path = join(ctx.project.current.assetsDir, "cast.vfx.json");
+    await expect(ctx.build.generate()).rejects.toThrow(
+      /cast.vfx.json.*definitions\/debris\/recipe\/outputs\/0\/endAttribute.*full program/,
+    );
+    await Bun.write(path, cast({ kind: "ribbon", width: 1, length: 4, edgeAttribute: "velocity" }));
+    await expect(ctx.build.generate()).rejects.toThrow(
+      /cast.vfx.json.*definitions\/debris\/recipe\/outputs\/0\/edgeAttribute.*full program/,
+    );
+    const model = { kind: "mesh", model: "plate.glb", lit: false };
+    await Bun.write(path, cast({ ...model, slot: "Lost" }));
+    await expect(ctx.build.generate()).rejects.toThrow(
+      /cast.vfx.json.*definitions\/debris\/recipe\/outputs\/0\/slot.*Lost/,
+    );
+    await Bun.write(path, cast({ ...model, slot: "Shell" }));
+    const out = await ctx.build.run("web", join(temp, "vfx-debris-out"));
+    expect(out.files.some((item) => item.asset === "plate.glb")).toBe(true);
+  });
+
+  test("portable recipe dependencies are checked at their library and shipped only on reachable profiles", async () => {
+    const library = "debris.vfxlib.json";
+    const debris = (model: string, slot: string) =>
+      encode({
+        formatVersion: 1,
+        definitions: {
+          rock: {
+            kind: "emitter",
+            recipe: {
+              ...debrisRecipe,
+              outputs: [
+                { kind: "mesh", model, slot, lit: false },
+                { kind: "billboard", texture: "shard.png" },
+              ],
+            },
+          },
+        },
+      });
+    const ctx = await newProject(
+      "vfx-fallback-recipe",
+      [{ use: "@takten/media/models" }],
+      {
+        "plate.glb": await Bun.file(
+          new URL(
+            "../../../backends/render-pixi/pixels/fixtures/vfx/fx/plate.glb",
+            import.meta.url,
+          ),
+        ).bytes(),
+        "shard.png": await image(4, 4, BLUE).png().toBuffer(),
+        [library]: debris("missing.glb", "Shell"),
+        "cast.vfx.json": encode({
+          formatVersion: 2,
+          space: "spatial",
+          definitions: { gpu: { kind: "emitter", capacity: 8, lifetime: 1 } },
+          layers: [
+            layer("bits", {
+              execution: "compute",
+              program: { id: "gpu" },
+              fallback: { library, id: "rock" },
+            }),
+          ],
+        }),
+      },
+      {},
+      {
+        "src/main.ts": spatialGame(
+          'import.meta.env.PLATFORM === "web" ? {backend:"webgpu",particleCompute:true} : {}',
+        ),
+        "src/authoring.ts": authoring,
+        "src/recipes.ts": recipes,
+      },
+    );
+    const path = join(ctx.project.current.assetsDir, library);
+    await expect(ctx.build.generate()).rejects.toThrow(
+      /debris.vfxlib.json.*definitions\/rock\/recipe\/outputs\/0\/model.*missing.glb/,
+    );
+    await Bun.write(path, debris("plate.glb", "Lost"));
+    await expect(ctx.build.generate()).rejects.toThrow(
+      /debris.vfxlib.json.*definitions\/rock\/recipe\/outputs\/0\/slot.*Lost/,
+    );
+    await Bun.write(path, debris("plate.glb", "Shell"));
+    for (const target of ["wechat", "douyin", "web"] as const) {
+      const out = await ctx.build.run(target, join(temp, "fallback-" + target));
+      const assets = out.files.flatMap((file) => (file.asset ? [file.asset] : []));
+      expect(assets).toContain("cast.vfx.json");
+      const optional = [library, "plate.glb", "shard.png"];
+      expect(optional.filter((asset) => assets.includes(asset))).toEqual(
+        target === "web" ? [] : optional,
+      );
+    }
+  });
+
   test("model material slots are checked against the imported scene before preview", async () => {
     const plate = Bun.file(
       new URL("../../../backends/render-pixi/pixels/fixtures/vfx/fx/plate.glb", import.meta.url),
@@ -4789,55 +4928,340 @@ test("a project can import an unseen preparation set before any view exists", as
   expect(await Bun.file(file).text()).toBe(next);
 });
 
-test("reusing spatial checks accounts for scene, tolerance, descriptor and private buffers", async () => {
-  const { verifyLevels } = await import("./spatialLevels");
-  const ctx = await newProject("spatial-verification", [{ use: "@takten/media/models" }], {});
-  const project = ctx.project.current;
-  const plate = Bun.file(
+test("a preparation set selects a private material, registered outputs and every alternate clip", async () => {
+  const plate = await Bun.file(
     new URL("../../../backends/render-pixi/pixels/fixtures/vfx/fx/plate.glb", import.meta.url),
-  );
-  const base = await ctx.assets.convert("base.glb", plate, { project, target: "dev" });
-  const exact = await ctx.assets.convert("fine.glb", plate, { project, target: "dev" });
-  const files = new Map([
-    ["base.glb", base],
-    ["fine.glb", exact],
-  ]);
-  const check = (deviation: number, scene = "") =>
-    verifyLevels(
-      project.root,
-      [{ location: "plate", exact: "fine.glb", base: "base.glb", deviation, scene }],
-      files,
-    );
-  await check(0.1);
-  await check(0.1);
-  await expect(check(0.1, "Missing")).rejects.toThrow(/Missing/);
-  const descriptor = (await base.file.content.json()) as {
-    gltf: { nodes: { translation: number[] }[] };
+  ).bytes();
+  const shader = "src/shaders/screen.shader.wgsl";
+  const code = `// @spatial opaque
+// @uniform level: f32
+fn effect(uv: vec2f) -> vec4f { return map(uv) * level; }`;
+  const column = {
+    space: "spatial",
+    seed: 11,
+    maximum: 4,
+    spawn: { kind: "burst", count: 4 },
+    shape: { kind: "point" },
+    lifetime: [1, 1],
+    speed: [1, 2],
+    gravity: { x: 0, y: 0, z: 0 },
+    drag: 0,
+    ground: { kind: "none" },
+    size: [[0, 1]],
+    opacity: [[0, 1]],
+    tint: 0xffffff,
+    priority: "impact",
+    outputs: [
+      { kind: "mesh", model: "plate.glb", slot: "Shell", lit: false },
+      { kind: "ribbon", texture: "ribbon.png", edgeAttribute: "origin", length: 4, width: 0.1 },
+    ],
   };
-  descriptor.gltf.nodes[0]!.translation = [0.05, 0, 0];
-  const shifted = new Blob([JSON.stringify(descriptor)]);
-  files.set("base.glb", { ...base, file: { ...base.file, content: shifted } });
-  await check(0.1);
-  await expect(check(0.01)).rejects.toThrow(/plate.*deviation exceeds/);
-  descriptor.gltf.nodes[0]!.translation = [1, 0, 0];
-  files.set("base.glb", {
-    ...base,
-    file: { ...base.file, content: new Blob([JSON.stringify(descriptor)]) },
-  });
-  await expect(check(0.1)).rejects.toThrow(/plate.*deviation exceeds/);
-  files.set("base.glb", base);
-  files.set("fine.glb", {
-    ...exact,
-    file: {
-      ...exact.file,
-      siblings: exact.file.siblings!.map(({ path, bytes }) => ({
-        path,
-        bytes: new Uint8Array(bytes.length),
-      })),
+  const sounds = { "chime.mp3": { others: [{ path: "other.mp3", weight: 2 }] } };
+  const selection = {
+    materials: [
+      {
+        id: "mesh",
+        path: "plate.glb",
+        slot: "Shell",
+        texture: "ribbon.png",
+        alphaMode: "mask",
+        shader,
+        uniforms: { level: 1 },
+        passes: ["color", "pick"],
+        projection: "orthographic",
+      },
+    ],
+    particles: [{ id: "column", path: "column", recipe: column, passes: ["color"] }],
+    sounds: [{ path: "chime.mp3", ...sounds["chime.mp3"] }],
+    alternatives: {
+      wechat: {
+        reason: "Use the static single-sample mesh",
+        models: [{ id: "mesh", path: "plate.glb", passes: ["color"], samples: 1 }],
+      },
     },
+  };
+  const authoring = (set: object) =>
+    AUTHORING +
+    "export const preparationSets = " +
+    JSON.stringify({
+      arrival: set,
+      closeup: {
+        models: [
+          {
+            id: "mesh",
+            path: "plate.glb",
+            projection: "perspective",
+            passes: ["color"],
+            samples: 1,
+          },
+        ],
+      },
+      chime: { sounds: [{ path: "chime.mp3", ...sounds["chime.mp3"] }] },
+    }) +
+    ";";
+  const ctx = await newProject(
+    "preparation-dependencies",
+    [{ use: "@takten/media/models" }],
+    {
+      "plate.glb": plate,
+      "ribbon.png": await image(8, 8, RED).png().toBuffer(),
+      "chime.mp3": new Uint8Array([1]),
+      "other.mp3": new Uint8Array([2]),
+    },
+    { subpackages: { detail: ["plate.glb"] } },
+    {
+      "src/authoring.ts": authoring(selection),
+      [shader]: code,
+      "src/main.ts": GAME.replace("(options)", "(options: Parameters<typeof createApp>[0])"),
+      "src/prepare.ts": `import type { App } from "@takten/core";
+      import { prepareVariants, preparationSets } from "@project/presentation";
+      const prepare = (app: App) => prepareVariants(app, "arrival");
+      const bytes: number = preparationSets.arrival.resources["plate.glb"].bytes;
+      export { prepare, bytes };`,
+    },
+  );
+  const { root } = ctx.project.current;
+  const file = join(root, ".takten/presentation.ts");
+  const saved = await ctx.build.generate();
+  const latest = () => Bun.file(file).text();
+  const original = await latest();
+  expect(original).toContain("screen.shader.wgsl");
+  expect(original).toContain("other.mp3");
+  expect(original).toContain("programRevision");
+  expect(original).toContain('"subpackage":"detail"');
+  const types = Bun.spawnSync(
+    [
+      join(dirname(ENGINE_ROOT), "node_modules/.bin/tsc"),
+      "--noEmit",
+      "-p",
+      join(root, ".takten/tsconfig.game.json"),
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect([types.exitCode, types.stdout.toString(), types.stderr.toString()]).toEqual([0, "", ""]);
+  expect((await ctx.build.generate()).modules!.get("presentation")).toBe(
+    saved.modules!.get("presentation"),
+  );
+  const sound = "assets/other.mp3";
+  await Bun.write(join(root, sound), new Uint8Array([3]));
+  await ctx.build.ensureTypes(undefined, new Set(["documents"]));
+  expect(await latest()).not.toBe(original);
+  const prior = await latest();
+  const edit = code.replace("level;", "(level * 0.5);");
+  const session = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const snapshot = yield* captureBuildInputs(
+          root,
+          Effect.succeed({
+            source: "session" as const,
+            revision: "shader-edit",
+            diskRevision: savedBuildInputs(ctx.project.current).receipt.revision,
+            files: { [shader]: edit },
+            deleted: [],
+          }),
+        );
+        const build = yield* snapshot.host.service(BuildServiceKey);
+        return (yield* build.generate()).modules!.get("presentation")!;
+      }),
+    ),
+  );
+  expect(session).not.toBe(prior);
+  expect(await latest()).toBe(prior);
+  await Bun.write(join(root, shader), edit);
+  const change = ctx.build.typeTargetsFor({
+    fileChanges: [{ file: shader, kind: "changed" }],
+    paths: new Set([shader]),
+    assetsFolder: "assets/",
+    isDocument: () => false,
   });
-  await expect(check(0.1)).rejects.toThrow(/plate.*deviation exceeds/);
+  expect(change.has("documents")).toBe(true);
+  await ctx.build.ensureTypes(undefined, change);
+  const revised = await latest();
+  expect(revised).not.toBe(prior);
+  expect(revised).toBe(session);
+  const amend = (set: object) => Bun.write(join(root, "src/authoring.ts"), authoring(set));
+  await amend({ ...selection, materials: [{ ...selection.materials[0], texture: undefined }] });
+  await expect(ctx.build.generate()).rejects.toThrow(/arrival.*mesh.*missing map/);
+  await amend({ ...selection, materials: [{ ...selection.materials[0], samples: 3 }] });
+  await expect(ctx.build.generate()).rejects.toThrow(/arrival.*mesh.*samples.*1, 2 or 4/);
+  await amend({ ...selection, materials: [{ ...selection.materials[0], layers: "ribbon.png" }] });
+  await expect(ctx.build.generate()).rejects.toThrow(/arrival.*mesh.*layers.*layers[.]png/);
+  await amend({ ...selection, materials: [{ ...selection.materials[0], alphaMode: "cut" }] });
+  await expect(ctx.build.generate()).rejects.toThrow(/arrival.*mesh.*alphaMode/);
+  await amend({
+    ...selection,
+    sounds: [{ path: "chime.mp3", others: [{ path: "other.mp3", weight: 0 }] }],
+  });
+  await expect(ctx.build.generate()).rejects.toThrow(/chime.mp3.*other.mp3.*weight 0/);
+  await amend({
+    ...selection,
+    particles: [
+      {
+        ...selection.particles[0],
+        recipe: {
+          ...column,
+          outputs: [{ ...column.outputs[1], edgeAttribute: "absent" }],
+        },
+      },
+    ],
+  });
+  await expect(ctx.build.generate()).rejects.toThrow(/arrival.*column.*edgeAttribute/);
+  await amend({ ...selection, sounds: [{ path: "chime.mp3", others: ["missing.mp3"] }] });
+  await expect(ctx.build.generate()).rejects.toThrow(/arrival.*chime.mp3.*missing.mp3/);
+  expect(await latest()).toBe(revised);
+  await amend(selection);
+  const planar = await ctx.build.stage("web", join(temp, "unused-set"));
+  expect(planar.problems).toEqual([]);
+  expect(
+    planar.files.filter(
+      (f) => f.asset && ["plate.glb", "ribbon.png", "other.mp3"].includes(f.asset),
+    ),
+  ).toHaveLength(0);
+  expect(planar.modules.some((f) => f.includes("/three/"))).toBe(false);
+  const main =
+    SPATIAL_GAME +
+    `
+    import { pixiRender } from "@takten/render-pixi";
+    import { particlesPlugin } from "@takten/particles";
+    import { spatialParticles } from "@takten/particles/spatial";
+    import { audioPlugin } from "@takten/audio";
+    import { webAudio } from "@takten/audio-webaudio";
+    import { Scope } from "effect";
+    import { prepareVariants } from "@project/presentation";
+    export const configure = options => Effect.succeed(base(options).use(graphics3D())
+      .use(pixiRender({backend:"webgl2"}))
+      .use(particlesPlugin({ spatial: spatialParticles({column: ${JSON.stringify(column)}}) }))
+      .use(audioPlugin({backend:webAudio(), sounds:${JSON.stringify(sounds)}}))
+      .startup(app => app.forkEngine(prepareVariants(app, "arrival").pipe(Scope.provide(app.scope)))));`;
+  await Bun.write(ctx.project.current.entry, main);
+  const web = await ctx.build.stage("web", join(temp, "selected-set"));
+  expect(web.problems).toEqual([]);
+  expect(web.generatedModules!.get("presentation")).toContain("other.mp3");
+  expect(web.files.some((f) => f.asset === "ribbon.png")).toBe(true);
+  expect(web.files.filter((f) => f.asset === "plate.glb").length).toBeGreaterThan(1);
+  await Bun.write(
+    ctx.project.current.entry,
+    main.replace('backend:"webgl2"', 'backend:"webgl2",spatialPicking:false'),
+  );
+  await expect(ctx.build.stage("web", join(temp, "missing-picking"))).rejects.toThrow(
+    /web.*arrival.*mesh.*spatialPicking/,
+  );
+  await Bun.write(ctx.project.current.entry, main.replace('backend:"webgl2"', 'backend:"webgpu"'));
+  await amend({ ...selection, materials: [{ ...selection.materials[0], samples: 2 }] });
+  await expect(ctx.build.stage("web", join(temp, "missing-samples"))).rejects.toThrow(
+    /web.*arrival.*mesh.*2 samples/,
+  );
+  await amend(selection);
+  await Bun.write(
+    ctx.project.current.entry,
+    main
+      .replace("@takten/audio-webaudio", "@takten/audio-silent")
+      .replaceAll("webAudio", "silentAudio"),
+  );
+  await expect(ctx.build.stage("web", join(temp, "missing-mixer"))).rejects.toThrow(
+    /web.*arrival.*chime.mp3.*silent/,
+  );
+  await Bun.write(ctx.project.current.entry, main.replace('"maximum":4', '"maximum":8'));
+  await expect(ctx.build.stage("web", join(temp, "mismatched-set"))).rejects.toThrow(
+    /web.*arrival.*column.*spatialParticles/,
+  );
+  await Bun.write(ctx.project.current.entry, main.replace('"other.mp3"', '"chime.mp3"'));
+  await expect(ctx.build.stage("web", join(temp, "mismatched-pool"))).rejects.toThrow(
+    /web.*arrival.*chime.mp3.*other.mp3/,
+  );
+  await Bun.write(ctx.project.current.entry, main);
+  const mini = await ctx.build.generate(undefined, "wechat");
+  expect(mini.modules!.get("presentation")).toContain("Use the static single-sample mesh");
+  expect(mini.modules!.get("presentation")).not.toContain("programRevision");
+  expect(await latest()).toBe(revised);
 });
+
+test.each(["none", "meshopt"] as const)(
+  "reusing spatial checks accounts for scene, tolerance, descriptor and private buffers (%s)",
+  async (compression) => {
+    const { verifyLevels } = await import("./spatialLevels");
+    const { affine3D } = await import("@takten/math");
+    const ctx = await newProject(
+      "spatial-verification-" + compression,
+      [{ use: "@takten/media/models", config: { compression } }],
+      {},
+    );
+    const project = ctx.project.current;
+    const plate = Bun.file(
+      new URL("../../../backends/render-pixi/pixels/fixtures/vfx/fx/plate.glb", import.meta.url),
+    );
+    const base = await ctx.assets.convert("base.glb", plate, { project, target: "dev" });
+    const exact = await ctx.assets.convert("fine.glb", plate, { project, target: "dev" });
+    const files = new Map([
+      ["base.glb", base],
+      ["fine.glb", exact],
+    ]);
+    const check = (deviation: number, scene = "") =>
+      verifyLevels(
+        project,
+        [
+          {
+            location: "plate",
+            exact: "fine.glb",
+            base: "base.glb",
+            deviation,
+            scene,
+            placement: {
+              file: "main.scene",
+              part: "plate",
+              chunk: "plate",
+              zone: undefined,
+              transform: affine3D.identity(),
+              near: 0,
+              far: 0,
+              minimumDistance: 0,
+              tolerance: 1,
+              shadowTolerance: 0,
+              slot: "",
+              alphaMode: undefined,
+              layer: 0,
+            },
+          },
+        ],
+        files,
+        "dev",
+      );
+    await check(0.1);
+    await check(0.1);
+    await expect(check(0.1, "Missing")).rejects.toThrow(/Missing/);
+    const descriptor = (await base.file.content.json()) as {
+      gltf: { nodes: { translation: number[] }[] };
+    };
+    descriptor.gltf.nodes[0]!.translation = [0.05, 0, 0];
+    const shifted = new Blob([JSON.stringify(descriptor)]);
+    files.set("base.glb", { ...base, file: { ...base.file, content: shifted } });
+    await check(0.1);
+    await expect(check(0.01)).rejects.toThrow(/plate.*deviation exceeds/);
+    descriptor.gltf.nodes[0]!.translation = [1, 0, 0];
+    files.set("base.glb", {
+      ...base,
+      file: { ...base.file, content: new Blob([JSON.stringify(descriptor)]) },
+    });
+    await expect(check(0.1)).rejects.toThrow(/plate.*deviation exceeds/);
+    files.set("base.glb", base);
+    files.set("fine.glb", {
+      ...exact,
+      file: {
+        ...exact.file,
+        siblings: exact.file.siblings!.map(({ path, bytes }) => ({
+          path,
+          bytes: new Uint8Array(bytes.length),
+        })),
+      },
+    });
+    await expect(check(0.1)).rejects.toThrow(
+      compression === "meshopt"
+        ? /plate.*fine\.glb.*Malformed buffer data/
+        : /plate.*deviation exceeds/,
+    );
+  },
+);
 
 test("a spatial build validates the delivered base and defers only the exact presentation part", async () => {
   const plate = await Bun.file(
@@ -4880,6 +5304,8 @@ test("a spatial build validates the delivered base and defers only the exact pre
     deferred: true,
   });
   expect(part.components.VisibilityRange3D?.base).toEqual({ asset: "model3d", path: "base.glb" });
+  expect(generated.models.spatialIndex!.resources["fine.glb"]!.subpackage).toBe("detail");
+  expect(generated.models.spatialIndex!.resources["base.glb"]!.subpackage).toBeNull();
   expect(generated.modules?.get("presentation")).toContain('"fine.glb"');
   const bundle = await bundleCode(
     ctx.project.current,
@@ -4900,7 +5326,11 @@ test("a spatial build validates the delivered base and defers only the exact pre
       Effect.gen(function* () {
         const app = yield* buildApp(createApp().use(assetsPlugin).use(headlessRender()));
         const result = yield* Effect.flip(mod.prepareVariants(app, "display"));
-        expect(result).toMatchObject({ reason: "capability", subject: "fine" });
+        expect(result).toMatchObject({
+          reason: "capability",
+          subject: "fine",
+          detail: expect.stringContaining("display"),
+        });
         const unknown = yield* Effect.flip(mod.prepareVariants(app, "toString" as "display"));
         expect(unknown).toMatchObject({
           _tag: "PreparationFailure",
@@ -4967,6 +5397,25 @@ test("a spatial build validates the delivered base and defers only the exact pre
       for (const part of detail) expect(part.path).toStartWith("subpackages/detail/");
     }
   }
+  const config = join(ctx.project.current.root, "takten.json");
+  await Bun.write(
+    config,
+    JSON.stringify({
+      ...(await Bun.file(config).json()),
+      startScene: "scenes/main.scene",
+      subpackages: { detail: ["fine.glb", "base.glb"] },
+    }),
+  );
+  await ctx.project.refresh(new Set(["takten.json"]));
+  const invalid = await ctx.build.stage("wechat", join(temp, "spatial-deferred-base"));
+  expect(invalid.problems).toMatchObject([
+    {
+      target: "wechat",
+      entity: "plate",
+      file: "scenes/main.scene",
+      message: expect.stringMatching(/chunk "plate".*required base.*base.glb.*detail/),
+    },
+  ]);
 });
 
 test("a managed lit entry reflects every reachable channel and rejects an indirect self-read", () => {

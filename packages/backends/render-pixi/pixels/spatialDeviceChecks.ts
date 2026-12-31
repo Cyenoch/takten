@@ -22,22 +22,66 @@ import {
   OrthographicCamera,
   PlaneGeometry,
   Scene,
+  ShaderMaterial,
 } from "three";
 import { openWebGL2, type RendererOptions } from "../src/device";
 import type { SpatialDevice } from "../src/three/device";
+import { sectorMaskGLSL } from "../src/three/indirectGL";
 import { gpuCaps } from "../src/gpuCaps";
-import { shareModelTextures } from "../src/three/modelTextures";
+import { shareModelTextures, textureStorage } from "../src/three/modelTextures";
 import { measureScene } from "../src/three/measure";
 import { loadWebGPU } from "../src/programs";
 import { check, close, shots } from "./report";
 import { BACKEND } from "./scene";
 import { checkIdBytes } from "./spatialPickChecks";
+import { checkDeblocking } from "./spatialDeblock";
 import { checkSpatialFiltering } from "./spatialFiltering";
+import { checkMobileShadowCache } from "./shadowAtlas";
 
-const neutral = { clearColor: 0, clearAlpha: 0, exposure: 1, filmic: false };
+const neutral = { clearColor: 0, clearAlpha: 0, exposure: 1, toneMapping: "linear" } as const;
 
 declare const TEST_OPAQUE_COLOR: SurfaceProgram;
 declare const TEST_LENS: SurfaceProgram;
+
+// Exercise the actual SSIL mask functions at all 32 sector boundaries. The first
+// suffix and last prefix cover the entire hemisphere, including the top bit.
+async function sectorMaterial() {
+  if (BACKEND === "webgl2")
+    return new ShaderMaterial({
+      vertexShader: "void main(){gl_Position=vec4(position.xy,0.0,1.0);}",
+      fragmentShader: `precision highp float;
+precision highp int;
+${sectorMaskGLSL}
+void main(){
+  uint i=uint(gl_FragCoord.x)/2u;
+  float lo=float(i)/32.0, hi=float(i+1u)/32.0;
+  gl_FragColor=vec4(
+    float(popcnt32(sectors(vec2(-1.0,hi)))==i+1u),
+    float(popcnt32(sectors(vec2(lo,2.0)))==32u-i),
+    float(sectors(vec2(lo,lo))==0u && sectors(vec2(lo,hi))==(1u<<i)),
+    1.0);
+}`,
+    });
+  const [{ NodeMaterial }, { screenCoordinate, wgslFn }, { sectorMaskWGSL }] = await Promise.all([
+    import("three/webgpu"),
+    import("three/tsl"),
+    import("../src/three/indirectGPU"),
+  ]);
+  const material = new NodeMaterial();
+  material.fragmentNode = wgslFn(`
+fn sectorCounts(pixel:vec2f)->vec4f {
+  let i=u32(pixel.x)/2u;
+  let lo=f32(i)/32.0;
+  let hi=f32(i+1u)/32.0;
+  return vec4f(
+    select(0.0,1.0,countOneBits(tkSectors(vec2f(-1,hi)))==i+1u),
+    select(0.0,1.0,countOneBits(tkSectors(vec2f(lo,2)))==32u-i),
+    select(0.0,1.0,tkSectors(vec2f(lo,lo))==0u && tkSectors(vec2f(lo,hi))==(1u<<i)),
+    1.0);
+}
+${sectorMaskWGSL}`)({ pixel: screenCoordinate });
+  return material;
+}
 
 function checkOpaqueSnapshot(
   device: SpatialDevice,
@@ -471,6 +515,30 @@ export async function spatialDeviceChecks() {
       recovered,
     );
     spatial.release(interruptedKey);
+    const beforeStencil = ledger.snapshot().targets;
+    const stencilKey = {};
+    const stencilCount = { linear: 0, display: 0 };
+    const stopTrace = ledger.trace(({ kind, owner }) => {
+      if (kind !== "create") return;
+      if (owner === "spatial.view.linear") stencilCount.linear++;
+      if (owner === "spatial.view.display") stencilCount.display++;
+    });
+    try {
+      for (const stencil of [false, true, false, true, false])
+        spatial.draw(scene, camera, stencilKey, 64, 64, { ...neutral, samples: 1, stencil });
+    } finally {
+      spatial.release(stencilKey);
+      stopTrace();
+    }
+    const afterStencil = ledger.snapshot().targets;
+    check(
+      "stencil transitions replace only the linear attachment and release every live target",
+      stencilCount.linear === 5 &&
+        stencilCount.display === 1 &&
+        beforeStencil.live === afterStencil.live &&
+        beforeStencil.estimatedBytes === afterStencil.estimatedBytes,
+      { stencilCount, beforeStencil, afterStencil },
+    );
     const first = draw();
     const second = spatial.draw(scene, camera, other, 64, 64, neutral);
     for (let i = 0; i < 10; i++) {
@@ -528,26 +596,32 @@ export async function spatialDeviceChecks() {
     );
     near.visible = red.visible = false;
     far.material.color.set(0x808080);
-    const exposed = [false, true].map((filmic) =>
-      read(spatial.draw(scene, camera, key, 64, 64, { ...neutral, exposure: 2, filmic }))(32, 32),
+    const modes = ["linear", "neutral", "agx", "aces"] as const;
+    const exposed = modes.map((toneMapping) =>
+      read(spatial.draw(scene, camera, key, 64, 64, { ...neutral, exposure: 2, toneMapping }))(
+        32,
+        32,
+      ),
     );
     check(
-      "2x linear and ACES exposure on sRGB 128",
+      "2x linear, PBR Neutral, AgX and ACES exposure on sRGB 128",
       close(exposed, [
         [176, 176, 176, 255],
+        [168, 168, 168, 255],
+        [168, 168, 168, 255],
         [188, 188, 188, 255],
       ]),
       exposed,
     );
     // The right edge passes halfway through pixel 32, covering two of four samples.
     far.position.x = -31.5 / 32;
-    for (const filmic of [false, true]) {
-      const edge = spatial.draw(scene, camera, key, 64, 64, { ...neutral, filmic });
+    for (const toneMapping of modes) {
+      const edge = spatial.draw(scene, camera, key, 64, 64, { ...neutral, toneMapping });
       const coverage = [read(edge)(32, 32), read(edge, 1)(32, 32)];
-      const mid = filmic ? 70 : 64;
+      const mid = { linear: 64, neutral: 58, agx: 68, aces: 70 }[toneMapping];
       const reference = [mid, mid + 127].map((value) => [value, value, value, 255]);
       check(
-        `MSAA ${filmic ? "ACES" : "neutral"} coverage over black and white`,
+        `MSAA ${toneMapping} coverage over black and white`,
         close(coverage, reference),
         coverage,
       );
@@ -665,7 +739,30 @@ export async function spatialDeviceChecks() {
     repeat.dispose();
     image.width = image.height = 1;
     checkOpaqueSnapshot(spatial, read);
-    checkSpatialFiltering(spatial, read, gpuCaps(renderer, "web").maxAnisotropy);
+    checkMobileShadowCache(spatial, read);
+    const sectors = new Scene();
+    const material = await sectorMaterial();
+    sectors.add(new Mesh(geometry, material));
+    try {
+      const at = read(
+        spatial.draw(sectors, camera, sectors, 64, 64, {
+          ...neutral,
+          deband: false,
+          linearOutput: true,
+        }),
+      );
+      const counts = Array.from({ length: 32 }, (_, i) => at(i * 2 + 1, 32));
+      check(
+        "visibility masks preserve empty, single-bit and complete 32-bit ranges",
+        counts.every((pixel) => pixel.every((value) => value === 255)),
+        counts,
+      );
+    } finally {
+      spatial.release(sectors);
+      material.dispose();
+    }
+    if (opened.readsAstc) checkDeblocking(spatial, read);
+    await checkSpatialFiltering(spatial, read, gpuCaps(renderer, "web").maxAnisotropy, ledger);
     far.material.transparent = true;
     far.material.needsUpdate = true;
     for (const [index, tint] of [0x804020, 0x208040, 0x402080, 0x808080].entries()) {
@@ -860,6 +957,34 @@ export async function spatialDeviceChecks() {
     far.material.map = null;
     far.material.needsUpdate = true;
     const beforeSky = spatial.targetBytes();
+    const straight = new Texture({
+      source: new BufferImageSource({
+        label: "dawn.srgba.png",
+        width: 2,
+        height: 1,
+        format: "rgba8unorm-srgb",
+        alphaMode: "no-premultiply-alpha",
+        scaleMode: "nearest",
+        resource: new Uint8Array([96, 32, 128, 0, 96, 32, 128, 255]),
+      }),
+    });
+    const skyScene = new Scene();
+    try {
+      const surface = spatial.sample(straight, "color");
+      skyScene.background = spatial.sample(straight, "sky");
+      skyScene.environment = spatial.sample(straight, "environment");
+      const at = read(spatial.draw(skyScene, camera, key, 64, 64, neutral))(8, 8);
+      check(
+        "the straight-sRGB panorama reads independent RGB from the material's native upload",
+        textureStorage(surface) === textureStorage(skyScene.background) &&
+          surface.magFilter !== skyScene.background.magFilter &&
+          close([at], [[96, 32, 128, 255]]),
+        at,
+      );
+    } finally {
+      straight.destroy(true);
+      skyScene.dispose();
+    }
     const sky = RenderTexture.create({ width: 128, height: 64 });
     const secondSky = RenderTexture.create({ width: 128, height: 64 });
     const lighting = new Scene();

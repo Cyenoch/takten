@@ -7,7 +7,7 @@ import { ComponentRegistry, parseDocument } from "@takten/scene";
 import { authoring as transforms } from "@takten/transform/authoring";
 import { EditSession } from "@takten/commands";
 import { collisionKind } from "@takten/build/collision";
-import { planPlacement } from "./placement";
+import { planPlacements } from "./placement";
 import { polygonArea } from "@takten/math";
 import { bake } from "./bake";
 import { hulls } from "./hulls";
@@ -182,10 +182,6 @@ test("mask pieces keep source identities through fractional pivot and unit edits
   const documents = new Map([
     [scene, parseDocument('{"entities":{"wall":{"Transform2D":{}}}}', scene, registry)],
   ]);
-  const initial = planPlacement(file, recipe, original, documents, registry, {
-    file: scene,
-    body: "wall",
-  });
   const session = new EditSession({
     registry,
     documents,
@@ -193,8 +189,15 @@ test("mask pieces keep source identities through fractional pivot and unit edits
     data: new Map([[file, recipe]]),
   });
   const actor = "user:artist";
+  const initial = planPlacements(
+    [{ file, recipe, result: original, destination: { file: scene, body: "wall" } }],
+    documents,
+    registry,
+    session.data,
+  );
   session.runBatch(initial.commands, actor);
-  const child = initial.placement!.children[0]!.id;
+  const placement = initial.placements.get(file)!;
+  const child = placement.children[0]!.id;
   session.run(
     "component.set",
     { file: scene, entity: child, component: "Collider2D", fields: { friction: 0.3 } },
@@ -204,9 +207,14 @@ test("mask pieces keep source identities through fractional pivot and unit edits
     [1.3, 2.2, 1],
     [0.5, 0.5, 0.1],
   ] as const) {
-    const next = { ...mask, pivot: [x, y], unitsPerPixel, placement: initial.placement } as const;
+    const next = { ...mask, pivot: [x, y], unitsPerPixel, placement } as const;
     const moved = await bake(file, next, bytes);
-    const plan = planPlacement(file, next, moved, session.documents, registry);
+    const plan = planPlacements(
+      [{ file, recipe: next, result: moved }],
+      session.documents,
+      registry,
+      session.data,
+    );
     session.runBatch(plan.commands, actor);
     expect(session.resolve(scene).entities.get(child)?.components.Collider2D).toMatchObject({
       friction: 0.3,

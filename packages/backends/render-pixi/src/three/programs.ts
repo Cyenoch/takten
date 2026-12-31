@@ -77,6 +77,9 @@ export const surfaceSettings = {
 } as const;
 
 export interface ProgramBinding {
+  readonly toon?: import("./toon").ToonProfile;
+  readonly weatherMask?: number;
+  readonly scattering?: import("./materials").ScatteringProfile;
   readonly imported?: Texture;
   /** Resolved images can change independently of their asset handles. */
   map?: Texture;
@@ -88,3 +91,6 @@ export interface ProgramBinding {
   readonly handles: readonly number[];
   readonly values: SpatialMaterialValues;
 }
+
+/** Both plain draws and per-view material variants use the same committed inputs. */
+export const surfaceBindings = new WeakMap<Material, ProgramBinding>();

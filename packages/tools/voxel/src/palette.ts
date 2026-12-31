@@ -2,7 +2,23 @@ import { own, sortedKeys } from "@takten/scene";
 import { mixColor } from "@takten/tween";
 import { readVoxelPalette } from "./document";
 import { invalid } from "./geometry";
-import type { VoxelChange, VoxelDocument, VoxelGrid, VoxelPalette } from "./schema";
+import type { VoxelChange, VoxelDocument, VoxelGrid, VoxelPalette, VoxelSwatch } from "./schema";
+
+export function voxelColor(swatch: VoxelSwatch) {
+  return typeof swatch === "string" ? swatch : swatch.color;
+}
+
+export function voxelMaterial(swatch: VoxelSwatch) {
+  const {
+    color,
+    roughness = 1,
+    metalness = 0,
+    emissive = "#000000",
+    emissiveIntensity = 1,
+  } = typeof swatch === "string" ? { color: swatch } : swatch;
+  return { color, roughness, metalness, emissive, emissiveIntensity };
+}
+
 export function voxelColors(doc: VoxelPalette): string[] {
   const groups = doc.paletteGroups?.flatMap((g) => g.swatches) ?? [];
   const used = new Set(groups);
@@ -10,17 +26,20 @@ export function voxelColors(doc: VoxelPalette): string[] {
 }
 export function voxelUsage(grid: VoxelGrid) {
   const rows = new Map(
-    voxelColors(grid.doc).map((id) => [
-      id,
-      {
+    voxelColors(grid.doc).map((id) => {
+      const swatch = grid.doc.palette[id]!;
+      return [
         id,
-        color: grid.doc.palette[id]!,
-        cells: 0,
-        parts: new Set<string>(),
-        operations: 0,
-        hidden: 0,
-      },
-    ]),
+        {
+          id,
+          ...(typeof swatch === "string" ? { color: swatch } : swatch),
+          cells: 0,
+          parts: new Set<string>(),
+          operations: 0,
+          hidden: 0,
+        },
+      ];
+    }),
   );
   const active = new Uint8Array(grid.operations.length);
   for (let i = 0; i < grid.cells.length; i++)

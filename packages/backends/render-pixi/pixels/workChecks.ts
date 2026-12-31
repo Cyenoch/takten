@@ -20,12 +20,44 @@ import { CHUNK_SIZE, spawnTilemap, tilemapPlugin, Tilemaps } from "@takten/tilem
 import { addTransform, Transform2D } from "@takten/transform";
 import { Effect } from "effect";
 
-import { pixiParticles, pixiTilemap } from "../src/index";
-import { gpuIdle, GpuTimer, GpuWorkCounter, saltShaders, type GpuWork } from "./gpuWork";
+import { PixiRender, pixiParticles, pixiTilemap } from "../src/index";
+import { gpuIdle, measuredFrame, GpuWorkCounter, saltShaders, type GpuWork } from "./gpuWork";
 import { check, close, shots } from "./report";
 import { BACKEND, makeApp, type Scene } from "./scene";
 
 const [WIDTH, HEIGHT] = [1280, 720];
+
+/** Include the dependent pick or read in the first-use interval, while retaining the frame counters. */
+export async function spatialFirstUse(s: Scene, read: () => Promise<void>) {
+  const { app, render } = s;
+  if (!(render instanceof PixiRender)) throw new Error("Missing Pixi device");
+  const stop = render.collectStats();
+  try {
+    render.requestFrameDiagnostic(undefined, {});
+    const start = performance.now();
+    app.frame(0);
+    const frameMs = performance.now() - start;
+    const report = render.consumeFrameDiagnostic()!;
+    await read();
+    const { stats } = report;
+    return {
+      programs: render.compilationCount,
+      backend: report.backend,
+      tier: render.quality,
+      generation: render.deviceGeneration,
+      gpu: report.gpuMs ?? report.gpuUnavailable,
+      colorPrograms: stats.programsCompiled,
+      uploads: stats.uploadBytes,
+      textures: stats.textureUploads?.length ?? 0,
+      samples: report.spatial!.views[0]!.quality?.samples,
+      shadowTriangles: report.spatial!.views[0]!.lighting?.cost.shadowTriangles,
+      frameMs,
+      completeMs: performance.now() - start,
+    };
+  } finally {
+    stop();
+  }
+}
 
 const PULSE = defineShader({
   name: "pulse",
@@ -197,17 +229,15 @@ async function timeOf({ s, move }: Running): Promise<{ cpuMs: number; gpuMs: num
   if (!device?.features.has("timestamp-query")) {
     return { cpuMs: ms(mean(cpu)), gpuMs: "no timer" };
   }
-  const timer = new GpuTimer(device);
   const gpu: number[] = [];
-  try {
-    for (let i = 0; i < 150; i++) {
-      move();
-      s.app.frame(0);
-      const time = await timer.take();
-      if (i >= 30) gpu.push(time);
-    }
-  } finally {
-    timer.stop();
+  for (let i = 0; i < 150; i++) {
+    move();
+    const handle = s.render.requestFrameDiagnostic();
+    s.app.frame(0);
+    const report = await measuredFrame(s.render, handle);
+    if (report.gpuMs === undefined)
+      return { cpuMs: ms(mean(cpu)), gpuMs: report.gpuUnavailable ?? "no timer" };
+    if (i >= 30) gpu.push(report.gpuMs);
   }
   return { cpuMs: ms(mean(cpu)), gpuMs: ms(mean(gpu)) };
 }

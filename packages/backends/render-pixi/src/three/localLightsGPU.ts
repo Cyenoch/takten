@@ -22,6 +22,7 @@ import {
   type LightingNode,
   LightsNode,
   MeshBasicNodeMaterial,
+  MeshStandardNodeMaterial,
   type Node,
   type NodeBuilder,
   NodeUtils,
@@ -40,6 +41,10 @@ import {
   getDistanceAttenuation,
   int,
   ivec2,
+  normalView,
+  normalViewGeometry,
+  positionViewDirection,
+  negateOnBackSide,
   positionView,
   renderGroup,
   sharedUniformGroup,
@@ -51,7 +56,9 @@ import {
 } from "three/tsl";
 import { lightingView, type LightingView } from "./lightingView";
 import { LocalSpotLight, localLightBounds } from "./lights";
+import { directAreaLight } from "./areaLightsGPU";
 import { setupIndoorLightsGPU } from "./indoorGPU";
+import { setupScatteringGPU, transmitBacklight } from "./scatteringGPU";
 
 type LocalLight = PointLight | SpotLight;
 const { columns, rows: tileRows, slices } = LightClusters;
@@ -395,6 +402,7 @@ class ViewLightsNode extends LightsNode {
   }
 
   override setupLights(builder: NodeBuilder, nodes: LightingNode[]) {
+    setupScatteringGPU(builder);
     setupIndoorLightsGPU(builder, nodes, (lights) => super.setupLights(builder, lights));
     // Three's basic model uses the lighting stack for baked and environment terms only.
     if (
@@ -402,7 +410,46 @@ class ViewLightsNode extends LightsNode {
       builder.material instanceof MeshBasicNodeMaterial
     )
       return;
+    const material = builder.material;
+    if (
+      material instanceof MeshStandardNodeMaterial &&
+      (material.normalMap || material.normalNode)
+    ) {
+      const geometric = material.flatShading
+        ? normalViewGeometry
+        : negateOnBackSide(normalViewGeometry);
+      const reflection = positionViewDirection.negate().reflect(normalView);
+      const horizon = reflection.dot(geometric).mul(1.3).add(1).clamp();
+      const { radiance } = builder.context as { radiance: Node<"vec3"> };
+      radiance.mulAssign(horizon.mul(horizon));
+    }
     this.table?.setup(builder, this);
+  }
+
+  override setupDirectRectAreaLight(
+    builder: NodeBuilder,
+    light: Node,
+    data: Parameters<LightsNode["setupDirectRectAreaLight"]>[2],
+  ) {
+    if (!directAreaLight(builder, data)) super.setupDirectRectAreaLight(builder, light, data);
+  }
+
+  override setupDirectLight(
+    builder: NodeBuilder,
+    light: Node,
+    data: Parameters<LightsNode["setupDirectLight"]>[2],
+  ) {
+    const { tkParallax } = builder.context as {
+      tkParallax?: { sun: Light; visibility: Node<"float"> };
+    };
+    if (tkParallax && light instanceof AnalyticLightNode && light.light === tkParallax.sun)
+      data = { ...data, lightColor: (data.lightColor as Node<"vec3">).mul(tkParallax.visibility) };
+    super.setupDirectLight(builder, light, data);
+    transmitBacklight(
+      builder,
+      data.lightDirection as Node<"vec3">,
+      data.lightColor as Node<"vec3">,
+    );
   }
 }
 

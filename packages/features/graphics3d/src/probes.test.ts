@@ -545,20 +545,27 @@ test("a compiled volume follows its displayed parent and disappears on scene rep
   expect(selection.enabled).toBe(false);
 });
 
-test("an editor preview collects the presentation volume from its merged World", () => {
-  const app = buildTestApp(
-    createApp({
-      maxEntities: 16,
-      defaultPlugins: [transformPlugin, assetsPlugin, spritePlugin, cameraPlugin],
-    })
-      .use(graphics3D({ storage: "presentation", probes: { hall: redField(1) } }))
-      .use(headlessRender())
-      .includePresentationComponentsInPreview(),
-  );
-  const id = app.world.spawn();
-  addTransform3D(app.world, id, { z: -2 });
-  app.world.add(id, LightProbeVolume3D, { source: "hall" });
-  const selection = new LightProbeView3D();
-  selection.collect(app, view, app.frame(0).alpha, "high");
-  expect(selection.volumes.map((v) => v.id)).toEqual([id]);
-});
+test.each([undefined, 16])(
+  "an editor preview reads merged probes with presentation capacity %s",
+  (presentationEntities) => {
+    const app = buildTestApp(
+      createApp({
+        maxEntities: 16,
+        presentationEntities,
+        defaultPlugins: [transformPlugin, assetsPlugin, spritePlugin, cameraPlugin],
+      })
+        .use(graphics3D({ storage: "presentation", probes: { hall: redField(1) } }))
+        .use(headlessRender())
+        .includePresentationComponentsInPreview(),
+    );
+    const id = app.world.spawn();
+    addTransform3D(app.world, id, { z: -2 });
+    app.world.add(id, LightProbeVolume3D, { source: "hall" });
+    const selection = new LightProbeView3D();
+    selection.collect(app, view, app.frame(0).alpha, "high");
+    expect(selection.volumes.map((v) => v.id)).toEqual([id]);
+    app.get(Render).setEntityVisibilityFilter!(() => false);
+    selection.collect(app, view, app.frame(0).alpha, "high");
+    expect(selection.volumes).toHaveLength(0);
+  },
+);

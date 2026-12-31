@@ -59,7 +59,20 @@ export function voxelPalette({
 function normalizePalette(value: VoxelPalette, file: string): VoxelPalette {
   const keys = sortedKeys(value.palette);
   if (keys.length > 255) invalid(file, "/palette", `${keys.length} swatches exceed 255`);
-  const palette = Object.fromEntries(keys.map((k) => [k, value.palette[k]!.toUpperCase()]));
+  const palette = Object.fromEntries(
+    keys.map((key) => {
+      const swatch = value.palette[key]!;
+      if (typeof swatch === "string") return [key, swatch.toUpperCase()] as const;
+      return [
+        key,
+        {
+          ...swatch,
+          color: swatch.color.toUpperCase(),
+          ...(swatch.emissive && { emissive: swatch.emissive.toUpperCase() }),
+        },
+      ] as const;
+    }),
+  );
   const grouped = new Set<string>(),
     groups = new Set<string>();
   for (const [index, group] of (value.paletteGroups ?? []).entries()) {

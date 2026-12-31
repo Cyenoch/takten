@@ -8,6 +8,8 @@ import { hashString, type Vec3 } from "@takten/math";
 import type { Instruction } from "./instructions";
 import { bindParticleProgram, bindParticleScalars } from "./bind";
 import { cloneSourceValue } from "../effect";
+import { readCurve, type Curve } from "@takten/tween";
+import { validateVisuals, type ParticleVisual3D, type ContactPlane } from "../recipe3D";
 import type { ParticlePriority } from "../budget";
 
 export type ProgramExpression =
@@ -16,6 +18,7 @@ export type ProgramExpression =
   | Readonly<Vec3>
   | { readonly op: "parameter"; readonly name: string; readonly initial: number | Readonly<Vec3> }
   | { readonly op: "curve"; readonly source: string; readonly at: ProgramExpression }
+  | { readonly op: "ageCurve"; readonly keys: Curve }
   | { readonly op: "random"; readonly lane: number }
   | { readonly op: "normalize"; readonly vector: ProgramExpression }
   | {
@@ -45,7 +48,17 @@ interface Stages {
 }
 
 export interface ProgramEmitter {
-  readonly collision?: { readonly source: string; readonly bounce: number };
+  readonly seed?: number;
+  readonly outputs?: readonly ParticleVisual3D[];
+  readonly collision?: { readonly bounce: number; readonly friction?: number } & (
+    | {
+        readonly source: string;
+        readonly radius?: number;
+        readonly layers?: number;
+        readonly alternative?: ContactPlane;
+      }
+    | { readonly plane: ContactPlane }
+  );
   readonly listen?: readonly string[];
   readonly publish?: Partial<Readonly<Record<EventKind, string>>>;
   readonly event?: readonly ProgramModule[];
@@ -204,6 +217,20 @@ function compileStage(
         operations.push({ op: "curve", curve, at: at.index, out: out.index });
         return out;
       }
+      if (expr.op === "ageCurve") {
+        const out = temp(1);
+        const age = layout.slots.get("age"),
+          life = layout.slots.get("lifetime");
+        if (!age || !life) throw new Error(port + ": ageCurve requires particle age and lifetime");
+        operations.push({
+          op: "ageCurve",
+          keys: readCurve(new DataReader(expr.keys, port + ".keys")),
+          age: age.index,
+          life: life.index,
+          out: out.index,
+        });
+        return out;
+      }
       if (expr.op === "random") {
         const out = temp(1);
         const lane = new DataReader(expr.lane, port + ".lane").integer(0, 0xffffffff);
@@ -347,11 +374,23 @@ export function emitParticleProgram(
     const event = compileStage(layout, def.event, path + ".event", space);
     if (def.bursts?.length || def.rate || def.distance) layout.endLocals(eventOffset);
     const contacted = def.collision ? layout.add("contact.recorded", 1) : -1;
-    const contacts = def.collision
-      ? bindings.require(def.collision.source, "contacts", path + ".collision", space)
-      : undefined;
-    if (def.collision) reader.at("collision").at("bounce").number(0, 1);
-    if (def.publish?.contact && !contacts) reader.at("publish").fail("contact requires collision");
+    const contacts =
+      def.collision && "source" in def.collision
+        ? bindings.require(
+            def.collision.source,
+            "contacts",
+            path + ".collision",
+            space,
+            !!def.collision.alternative,
+          )
+        : undefined;
+    if (def.collision) {
+      const hit = reader.at("collision");
+      hit.at("bounce").number(0, 1);
+      hit.optional("friction", (v) => v.number(0, 1), 0);
+    }
+    if (def.publish?.contact && !def.collision)
+      reader.at("publish").fail("contact requires collision");
     const updateOffset = layout.size;
     const update = compileStage(layout, def.update, path + ".update", space);
     layout.endLocals(updateOffset);
@@ -398,6 +437,12 @@ export function emitParticleProgram(
       def.space ?? "world",
       layout.size,
     );
+    if (def.outputs)
+      validateVisuals(
+        new DataReader(def.outputs, path + ".outputs"),
+        layout.slots,
+        def.space ?? "world",
+      );
     if (layout.size > 256) throw new Error(path + ": attribute limit exceeds 256");
     for (const { index, width } of layout.slots.values()) {
       if (index >= layout.time && index < emitter.customOffset) continue;

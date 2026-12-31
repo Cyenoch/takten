@@ -1,8 +1,22 @@
-import type { Camera, DepthTexture, Material, Matrix4 } from "three";
+import {
+  ShaderChunk,
+  type Camera,
+  type DepthTexture,
+  type Material,
+  type Matrix4,
+  type Texture,
+  type Scene,
+} from "three";
+import { lightSlot } from "./bakedShadowGL";
+import { lightingView } from "./lightingView";
 import { spatialDepthGLSL } from "./depth";
+import { deblockShader, type Deblock } from "./deblock";
 
 export interface ParticleShader {
   readonly flipbook?: { cols: number; rows: number; blend: boolean };
+  readonly flowMap?: number;
+  readonly flowStrength?: number;
+  readonly smoke?: { wrap: number; forwardScatter: number };
   readonly centerline?: boolean;
   readonly normal?: boolean;
   readonly billboard?: "camera" | "velocityStretched";
@@ -14,9 +28,24 @@ export interface ParticleShader {
 export type BindParticleDepth = (camera: Camera, depth?: DepthTexture) => void;
 export const particleDepth = new WeakMap<Material, BindParticleDepth>();
 
-export function installParticleGL(material: Material, particle: ParticleShader) {
+export function installParticleGL(
+  material: Material,
+  particle: ParticleShader,
+  scene: Scene,
+  flow?: Texture,
+  deblock?: Deblock,
+) {
+  const filter = particle.flipbook && deblock;
   const compile = material.onBeforeCompile;
-  const key = material.customProgramCacheKey() + "/particle/" + JSON.stringify(particle);
+  const associate = material.userData.tkAssociateMap;
+  const key =
+    material.customProgramCacheKey() +
+    "/particle/" +
+    JSON.stringify(particle) +
+    "/" +
+    !!associate +
+    "/" +
+    !!filter;
   material.customProgramCacheKey = () => key;
   const range = particle.softDepthRange;
   const soft = range
@@ -37,6 +66,11 @@ export function installParticleGL(material: Material, particle: ParticleShader) 
     if (particle.flipbook) {
       const { cols, rows, blend } = particle.flipbook;
       const max = cols * rows - 1;
+      if (filter) {
+        shader.uniforms.tkBlockGrid = { value: filter.grid };
+        shader.uniforms.tkInspection = { value: filter.inspection };
+      }
+      if (flow) shader.uniforms.tkParticleFlow = { value: flow };
       shader.vertexShader =
         "attribute float tkParticleFrame; varying highp float tkFrame;\n" +
         shader.vertexShader.replace(
@@ -45,11 +79,18 @@ export function installParticleGL(material: Material, particle: ParticleShader) 
         );
       shader.fragmentShader =
         `precision highp float;
+        ${flow ? "uniform highp sampler2D tkParticleFlow;" : ""}
         varying highp float tkFrame;
+        ${filter ? "uniform vec4 tkBlockGrid, tkInspection;\n" + deblockShader("glsl", filter.map, particle.flipbook) : ""}
         vec2 tkTile(float frame, vec2 uv, vec2 inset) {
           vec2 grid = vec2(${cols}., ${rows}.);
           vec2 cell = vec2(mod(frame, grid.x), grid.y - 1. - floor(frame / grid.x));
           return cell / grid + clamp(uv / grid, inset, 1. / grid - inset);
+        }
+        vec4 tkFrameColor(highp sampler2D sheet, vec2 p) {
+          vec4 color = ${filter ? "tkFilter(sheet,p,tkBlockGrid,tkInspection,gl_FragCoord.x)" : "textureLod(sheet, p, 0.)"};
+          ${associate ? "color.rgb *= color.a;" : ""}
+          return color;
         }
       ` +
         shader.fragmentShader.replace(
@@ -58,18 +99,65 @@ export function installParticleGL(material: Material, particle: ParticleShader) 
         float tkCursor = clamp(tkFrame, 0., ${max}.);
         float tkFirst = floor(tkCursor);
         vec2 tkInset = 0.5 / vec2(textureSize(map, 0));
-        vec4 tkTileColor = textureLod(map, tkTile(tkFirst, vMapUv, tkInset), 0.);
+        vec2 tkMotion = vec2(0.);
+        ${
+          flow
+            ? `
+          vec2 tkFlowInset = 0.5 / vec2(textureSize(tkParticleFlow, 0));
+          tkMotion = (textureLod(tkParticleFlow, tkTile(tkFirst, vMapUv, tkFlowInset), 0.).rg * 2. - 1.) * float(${particle.flowStrength ?? 1});
+        `
+            : ""
+        }
+        vec4 tkTileColor = tkFrameColor(map, tkTile(tkFirst, vMapUv - tkMotion * fract(tkCursor), tkInset));
         ${
           blend
             ? `
           float tkNext = min(tkFirst + 1., ${max}.);
-          tkTileColor = mix(tkTileColor, textureLod(map, tkTile(tkNext, vMapUv, tkInset), 0.), fract(tkCursor));
+          tkTileColor = mix(tkTileColor, tkFrameColor(map, tkTile(tkNext, vMapUv + tkMotion * (1. - fract(tkCursor)), tkInset)), fract(tkCursor));
         `
             : ""
         }
         diffuseColor *= tkTileColor;
       `,
         );
+    }
+    if (particle.smoke) {
+      const { wrap, forwardScatter } = particle.smoke;
+      const lights = shader.uniforms.directionalLights!;
+      const matrices = shader.uniforms.directionalShadowMatrix!;
+      shader.uniforms.tkSmokeLight = {
+        get value() {
+          const view = lightingView(scene);
+          return view?.sun
+            ? lightSlot(
+                scene,
+                { light: view.sun, camera: view.camera },
+                matrices.value,
+                lights.value.length,
+              )
+            : -1;
+        },
+      };
+      // Replace the primary light's surface reflection after shadow attenuation.
+      shader.fragmentShader =
+        `precision highp float;
+        uniform highp int tkSmokeLight;
+      ` +
+        shader.fragmentShader
+          .replace("#include <lights_fragment_begin>", ShaderChunk.lights_fragment_begin)
+          .replace(
+            /(getDirectionalLightInfo\( directionalLight, directLight \);[\s\S]*?)(RE_Direct\([^;]+;)/,
+            `$1
+          if (tkSmokeLight == UNROLLED_LOOP_INDEX) {
+            float tkWrap = float(${wrap});
+            float tkDiffuse = max(0., dot(geometryNormal, directLight.direction) + tkWrap) / ((1. + tkWrap) * (1. + tkWrap));
+            float tkPhase = 1.36 + 1.2 * dot(geometryViewDir, directLight.direction);
+            float tkScatter = float(${forwardScatter}) * 0.16 / (tkPhase * sqrt(tkPhase));
+            reflectedLight.directDiffuse += directLight.color * material.diffuseColor * (tkDiffuse + tkScatter) * RECIPROCAL_PI;
+          } else {
+            $2
+          }`,
+          );
     }
     if (soft) {
       Object.assign(shader.uniforms, soft);

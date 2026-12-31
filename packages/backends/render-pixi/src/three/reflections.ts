@@ -14,7 +14,7 @@ import {
   type Texture,
 } from "three";
 import type { PixiRenderOptions, SpatialSSR } from "../backend";
-import { DepthPyramid, type DepthReducer, type TargetFactory } from "./hiz";
+import type { DepthPyramid, TargetFactory } from "./hiz";
 import { bytesOf } from "./measure";
 
 export type ReflectionSettings = Required<SpatialSSR>;
@@ -71,49 +71,40 @@ export class ReflectionUniforms {
   }
 }
 
-export interface ReflectionPipeline<T extends RenderTarget = RenderTarget> extends DepthReducer<T> {
+export interface ReflectionPipeline<T extends RenderTarget = RenderTarget> {
   readonly uniforms: ReflectionUniforms;
-  trace(targets: ReflectionTargets<T>, surface: T, color: Texture): void;
+  trace(target: T, depth: DepthPyramid<T>, surface: T, color: Texture): void;
   resolve(target: T, surface: T, trace: Texture, color: Texture, sky: Texture | null): void;
   dispose(): void;
 }
 
 export class ReflectionTargets<T extends RenderTarget> {
-  readonly depth: DepthPyramid<T>;
   readonly trace: T;
   readonly bytes: number;
   private id?: number;
 
-  constructor(
-    Target: TargetFactory<T>,
-    width: number,
-    height: number,
-    type: DepthReducer<T>["type"],
-  ) {
-    this.depth = new DepthPyramid(Target, width, height, type);
+  constructor(Target: TargetFactory<T>, width: number, height: number) {
     this.trace = new Target(Math.ceil(width / 2), Math.ceil(height / 2), {
       type: HalfFloatType,
       depthBuffer: false,
       minFilter: NearestFilter,
       magFilter: NearestFilter,
     });
-    this.bytes = this.depth.bytes + bytesOf(this.trace.texture);
+    this.bytes = bytesOf(this.trace.texture);
   }
 
   track(ledger: PhysicalResourceLedger) {
-    this.depth.track(ledger);
     if (!ledger.isLive(this.id))
       this.id = ledger.create({
         resourceClass: "target",
         owner: "spatial.view.reflections",
         pass: "world3D",
-        bytes: bytesOf(this.trace.texture),
+        bytes: this.bytes,
       });
   }
 
   dispose(ledger?: PhysicalResourceLedger) {
     if (this.id !== undefined) ledger?.release(this.id);
-    this.depth.dispose(ledger);
     this.trace.dispose();
   }
 }

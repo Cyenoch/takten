@@ -118,7 +118,7 @@ export function room(s: Scene) {
   const eye = world.spawn();
   addTransform3D(world, eye, { z: 10 });
   world.add(eye, Camera3D, { projection: "orthographic", height: 8, far: 30 });
-  world.add(eye, Environment3D, { exposure: 1, toneMapping: "neutral", localLights: "clustered" });
+  world.add(eye, Environment3D, { exposure: 1, toneMapping: "linear", localLights: "clustered" });
   const wall = world.spawn();
   addTransform3D(world, wall, { scaleX: 15, scaleY: 8 });
   world.add(wall, Primitive3D, { kind: "plane", receiveShadow: true });
@@ -341,6 +341,18 @@ async function compareRoom(s: Scene, setup: Room, kind: Emitter) {
   const clear = await capture(s, prefix + "direct");
   world.set(eye, Environment3D, { shadows: true });
   const initial = world.snapshot();
+  const trace = [];
+  for (const opacity of [0, 0.5, 1]) {
+    world.set(setup.right, Surface3D, { alphaMode: "hash", opacity });
+    const frame = await capture(s);
+    const values = patch(frame, 205, 80, 7);
+    trace.push(values.reduce((a, b) => a + b, 0) / values.length);
+  }
+  check(
+    kind + " hashed coverage casts a partial shadow",
+    trace[0]! > trace[1]! + 0.003 && trace[1]! > trace[2]! + 0.003,
+    trace,
+  );
 
   // Run the complete route before forcing a redraw. Toggling the cache in the middle
   // would lose the history needed to reveal stale casters or a partial refresh.
@@ -683,7 +695,7 @@ async function sectionedRoof() {
     // A 6 cm gap exposes any accidental reliance on camera distance.
     addTransform3D(world, camera, { z: 2.08 });
     world.add(camera, Camera3D, { projection: "orthographic", height: 4, near: 0.01 });
-    world.add(camera, Environment3D);
+    world.add(camera, Environment3D, { toneMapping: "linear" });
     const lamp = world.spawn();
     addTransform3D(world, lamp, { z: 4 });
     world.add(lamp, Light3D, { kind: "spot", intensity: 38, range: 10, castShadow: true });
@@ -820,7 +832,7 @@ async function horizonMask() {
     const eye = world.spawn();
     addTransform3D(world, eye);
     world.add(eye, Camera3D, { projection: "orthographic", height: 3, far: 12 });
-    world.add(eye, Environment3D, { localLights: "clustered" });
+    world.add(eye, Environment3D, { localLights: "clustered", toneMapping: "linear" });
     app.get(LocalCamera).setRange3D(eye, {
       far: 12,
       horizonStart: 6.1,
@@ -943,6 +955,10 @@ export async function lightingSkin() {
   const published: PublishedAssets = await (await fetch("/published.json")).json();
   const s = await makeApp(256, 128, { graphics3D: true, published });
   const { world, render } = s;
+  const atlasEvents: { kind: string; id: number; bytes: number }[] = [];
+  const stop = render.traceResources(({ kind, owner, id, bytes }) => {
+    if (owner === "spatial.shadow.atlas") atlasEvents.push({ kind, id, bytes });
+  });
   try {
     const { eye, lamp, actor, door, right } = room(s);
     world.set(eye, Camera3D, { height: 4 });
@@ -971,6 +987,41 @@ export async function lightingSkin() {
     await Effect.runPromise(s.assets.whenLoaded());
     await Effect.runPromise(render.prepare("startup"));
     const standing = await capture(s, "lighting-skin-standing");
+    atlasEvents.length = 0;
+    const preview = await Effect.runPromise(
+      render
+        .prepare({
+          variants: [
+            {
+              kind: "model",
+              id: "fox-shadow",
+              revision: "1",
+              path: "Fox.glb",
+              passes: ["color", "shadow"],
+            },
+          ],
+        })
+        .pipe(
+          Effect.map((lease) => lease.inspect()),
+          Effect.scoped,
+        ),
+    );
+    const [allocated, released] = atlasEvents;
+    check(
+      "a shadow recipe uses a temporary atlas and releases it after warming the displayed model",
+      preview.kind === "ready" &&
+        atlasEvents.length === 2 &&
+        allocated?.kind === "create" &&
+        allocated.bytes === 128 ** 2 * 4 &&
+        released?.kind === "release" &&
+        released.id === allocated.id,
+      { preview, atlasEvents },
+    );
+    compareLighting(
+      "model shadow preparation preserves the displayed light and pose",
+      await capture(s),
+      standing,
+    );
     world.set(model, ModelAnimation3D, { seconds: 0.25 });
     const stride = await capture(s, "lighting-skin-stride");
     world.set(eye, Environment3D, { shadowCache: false });
@@ -998,6 +1049,7 @@ export async function lightingSkin() {
       { skinned, changed, shaded },
     );
   } finally {
+    stop();
     s.dispose();
   }
 }

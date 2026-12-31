@@ -4,6 +4,7 @@ import {
   FRAME_ORDER,
   ROLLBACK_WINDOW,
   type App,
+  type AnyAppBuilder,
   type AppExecutionPhase,
   type Plugin,
 } from "@takten/core";
@@ -23,7 +24,18 @@ import type { ObstructionOptions } from "./obstruction";
 import type { spatialAudio3D } from "./spatial3d";
 import { GLIDE_SECONDS } from "./sources";
 import type { SoundLimit } from "./limits";
-import { soundKey, type SoundConfig } from "./sounds";
+import { soundKey, soundPoolPaths, type SoundConfig } from "./sounds";
+
+const configurations = new WeakMap<AnyAppBuilder, Readonly<Record<string, SoundConfig>>>();
+
+/** Read the configured mixer pools without opening its output. */
+export function configuredSoundPools(builder: AnyAppBuilder) {
+  const sounds = configurations.get(builder);
+  return (
+    sounds &&
+    Object.entries(sounds).map(([path, config]) => [path, soundPoolPaths(path, config)] as const)
+  );
+}
 
 export interface AudioPluginOptions<E = never, R = never> {
   readonly spatial3D?: typeof spatialAudio3D;
@@ -67,6 +79,7 @@ export function audioPlugin<E = never, R = never>(
     requires: ["assets", "transform"],
     includes: options.spatial3D ? [options.spatial3D.registration] : [],
     build(b) {
+      configurations.set(b, sounds);
       const mixerOf = (app: App) => app.get(AudioMixer) as Mixer;
 
       const b2 = provideAudio(

@@ -181,6 +181,26 @@ Adjacent quads can share a draw across different colors, clocks and uniform valu
 
 Run `bun packages/backends/render-pixi/pixels/run.ts particles-` and repeat with `--webgpu` to check atlas sampling, overlapping draws, target feedback, the detached strip and 2,000 live particles on high quality.
 
+## Spatial recipes
+
+Install `transform3D()` or `graphics3D()` first to select simulation or presentation storage. Register a named recipe with `particlesPlugin({ spatial: spatialParticles({ embers }) })`. Import `spatialParticles` from `@takten/particles/spatial`. See [Afterglow](../../../examples/afterglow/src/recipes.ts) for a complete example. Request the output images and rigid models through Assets and await loading before playback.
+
+```ts
+const particles = app.get(Particles);
+const handle = particles.effect3D("embers");
+const play = particles.burst3D(handle, { x: 0, y: 1, z: 0 }, 17, { clock: "scaled" });
+// Read play.rows and play.cost after the frame. The owner may cancel twice.
+play.cancel();
+```
+
+Attach `ParticleEmitter3D` and `Transform3D` to the same entity. Set `effect` to the handle. `active` and `rateScale` control new rate births. Existing rows finish while emission is off. A local emitter follows its displayed pose. World particles leave the anchor at birth. A scaled clock follows game time, while a real clock advances during holds. The burst seed belongs to the caller. A continuous source combines the recipe seed, entity identity and bound seed. The program derives each sample from its emitter ID and birth ordinal without touching gameplay randomness.
+
+Use metres for positions, radii, widths and size, seconds for lifetime, metres per second for launch speed, radians for cone half-angle, and metres per second squared for gravity. Drag decays velocity exponentially per second. Size and opacity interpolate linearly over strictly increasing normalized ages. Use `origin` for a beam ending at the birth position or for a ribbon extending toward that point at the authored width. Custom vectors require full program stages. Collision planes use a unit normal and a signed distance from the origin. For a query, pass a read-only `ground` contacts source as the second argument to `spatialParticles`. It receives the program tick and requested revision. The sweep receives the segment and the authored radius and layer mask. Missing history uses the explicit alternative plane when available and records `plane:alternative`.
+
+`defineEffect3D(recipe, id, space)` returns a regular particle program. A spatial VFX document can reference the same recipe as `definitions[id] = { kind: "emitter", recipe }` with `source.program.id`. Recipe outputs share rows, with one visibility decision per camera and a single reservation for each live birth. The frame report counts the triangles and contributing sources of each submitted transparent run.
+
+To prepare a dormant registered recipe, include a particle variant in a [preparation set](../../tools/build/README.md#declared-preparation-sets). Its path names the key passed to `spatialParticles`. Match the launch space and projection. The CPU preparation uses a private budget, sample rows and output bindings on the active device. It validates the requested contact source and renders every output without consuming live slots, ticks, seeds or events. The render lease identifies the program revision, execution path, space and outputs. A changed material or device requires a new lease.
+
 ## Portable particle programs
 
 Use a program when several outputs share particle state, an emitter moves through a field, or
@@ -345,9 +365,37 @@ iterations, 4,194,304 cell visits per tick and 128 MiB. Lower `cells`, `work` or
 
 ### Lit smoke and fire
 
-Enable `graphics3D()` and `pixiRender({ layers, backend: "webgpu", particleCompute: true })`.
-Startup checks actual dispatch, depth, 3D filtering and compositing. Use the presentation
-handle from `@takten/particles` for automatic device recovery.
+Enable `graphics3D()` and import the volume functions from `@takten/particles`.
+For a static or CPU-updated grid, use `bindVolumeTexture` with either WebGL2 or WebGPU.
+The data is linear RGBA8 with X varying fastest, then Y, then Z. Green stores heat and
+blue stores density. Each dimension can reach 256, with at least two Z slices and at
+most 1,048,576 cells. The handle copies each complete grid and retains the latest copy
+across device replacement, including a switch to WebGL2.
+
+```ts
+const smoke = bindVolumeTexture(app, {
+  width: 32,
+  height: 32,
+  depth: 32,
+  data: voxels,
+  min: { x: -2, y: 0, z: -2 },
+  size: { x: 4, y: 4, z: 4 },
+  layer: 0,
+  fire: 0xff902a,
+  smoke: 0x897889,
+  emission: 2,
+  extinction: 2.3,
+  lighting: 0.4,
+  anisotropy: 0.6,
+  samples: 16,
+});
+smoke?.update(nextVoxels);
+// When the cast ends
+smoke?.release();
+```
+
+For a simulated grid, enable `pixiRender({ layers, backend: "webgpu", particleCompute: true })`.
+Startup checks dispatch, depth, 3D filtering and compositing.
 
 ```ts
 const plume = bindFluidVolume(app, {
@@ -360,6 +408,7 @@ const plume = bindFluidVolume(app, {
   emission: 2,
   extinction: 2.3,
   lighting: 0.4,
+  anisotropy: 0.6,
   samples: 48,
   maxSteps: 60,
   onOverflow: "error",
@@ -374,18 +423,23 @@ plume?.sample(elapsedTicks, source);
 ```
 
 Create one handle per cast. Sample the elapsed integer tick before drawing and call
-`release()` when the cast ends. Tick zero hides and clears the field. On WebGL2 and
-headless runs the handle is `undefined`. Camera-facing particles provide a portable
-fallback on those profiles; they can be viewed from any orbit angle
-but approximate smoke as separate layers without interior depth.
+`release()` when the cast ends. Tick zero hides and clears the field. `bindFluidVolume`
+returns `undefined` on profiles without qualified fluid compute. Headless runs return
+`undefined` for both bindings.
 
-Each visible view integrates through the axis-aligned world box from the near plane to
-the nearer of the exit and opaque geometry. Heat emits light, density attenuates it,
-and visible ambient and directional lights tint smoke. Frozen targets retain their last
-published image. The grid advances once across all views. `plan.samples` bounds steps
-per ray (1–128), `plan.maxSteps` bounds ticks per frame (1–128), and `plan.maxWork`
-reports the corresponding cell visits. Active volumes together reserve at most 128 MiB,
-67,108,864 visits and 256 samples per pixel.
+Both paths integrate linear light through an axis-aligned world box between the near
+plane and the first opaque surface or box exit. Heat emits light and density attenuates
+it. The highest-priority visible directional light uses the Henyey–Greenstein phase
+function. Positive `anisotropy` brightens backlit smoke, negative values favour front
+lighting, and zero gives isotropic scattering. The default is zero and the renderer
+clamps finite values to [−0.95, 0.95]. Ambient light and secondary directional lights
+remain isotropic. Supply `fire` and `smoke` as sRGB hex colours.
+
+Frozen targets retain their last published image. A simulated grid advances once across
+all views. `samples` bounds steps per ray (1–128), `plan.maxSteps` bounds simulation ticks
+per frame (1–128), and `plan.maxWork` reports the corresponding cell visits. Active
+volumes share a limit of 128 MiB, 67,108,864 visits and 256 samples per pixel. Supplied
+grids reserve eight bytes per cell for their CPU copy and device texture.
 
 Keep `injection(tick)` reproducible from tick one and change `revision` when editing
 earlier input. A new device, revision change or backward seek reconstructs from the origin.

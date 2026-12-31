@@ -720,7 +720,119 @@ async function splitLighting() {
   s.dispose();
 }
 
+async function perViewNormals() {
+  const s = await makeApp(640, 180);
+  const { world, camera: left, assets, render } = s;
+  try {
+    render.setQuality("high");
+    suns(s);
+    world.set(left, Camera2D, { viewportWidth: 0.5, layerMask: 1 });
+    world.set(left, Transform2D, { x: 160 });
+    const right = world.spawn();
+    addTransform(world, right, { x: 5160, y: 90 });
+    world.add(right, Camera2D, { viewportX: 0.5, viewportWidth: 0.5, layerMask: 1 });
+    s.sprite("pair", 160, 90, 96, 96);
+    const actor = s.sprite("pair", 5160, 90, 96, 96);
+    const texture = targetTexture(assets, "preview");
+    const normal = { texture: assets.texture("slopes") };
+    await Effect.runPromise(assets.whenLoaded());
+    s.frame();
+    const capture = async () => {
+      render.requestFrameDiagnostic();
+      s.frame();
+      const report = render.consumeFrameDiagnostic()!;
+      const normals = report.passes.filter((p) => p.id === "normalPass0");
+      const worldVertices = report.passes
+        .filter((p) => p.id === "worldGroup0")
+        .map((p) => p.vertices);
+      const pixels = await s.pixels("display");
+      return { normals, pixels, worldVertices, upload: report.stats.uploadBytes };
+    };
+    const flat = await capture();
+    const baseline = flat.pixels.all();
+    world.add(actor, SpriteNormal, normal);
+    const split = await capture();
+    const actual = split.pixels.all();
+    const pair = [split.pixels.at(136, 90), split.pixels.at(456, 90)];
+    check(
+      "the other camera's normal map leaves every pixel in the first view unchanged",
+      flat.normals.length === 0 &&
+        split.normals.length === 1 &&
+        split.normals[0]?.view?.entity === right &&
+        baseline.every((value, i) => (i >> 2) % 640 >= 320 || actual[i] === value) &&
+        near(pair, [litBy(0, 0), litBy(...slope(0))]),
+      { pair, cameras: split.normals.map((p) => p.view) },
+    );
+    const unchanged = await capture();
+    world.setField(actor, SpriteNormal, "strength", 0);
+    const changed = await capture();
+    const changedPixel = changed.pixels.at(456, 90);
+    world.setField(actor, SpriteNormal, "strength", 1);
+    const restored = await capture();
+    check(
+      "a stable normal map reuses its geometry and a changed strength updates its pixels",
+      unchanged.upload < changed.upload &&
+        near([changedPixel], [litBy(0, 0)]) &&
+        unchanged.pixels.png === split.pixels.png &&
+        restored.pixels.png === split.pixels.png,
+      { stable: unchanged.upload, changed: changed.upload, changedPixel },
+    );
+    check(
+      "each split view submits one quad and the mapped view writes one surface",
+      split.worldVertices.length === 2 &&
+        split.worldVertices.every((v) => v === 6) &&
+        split.normals[0]?.vertices === 6,
+      { world: split.worldVertices, normal: split.normals[0]?.vertices },
+    );
+    shots["normal-split"] = split.pixels.png;
+
+    world.add(right, RenderTarget2D, { texture, width: 320, height: 180, everyFrames: 0 });
+    const preview = s.sprite("target:preview", 480, 90, 64, 64, 3);
+    const first = await capture();
+    const lit = first.pixels.at(456, 90);
+    world.set(actor, Sprite, { tint: 0x00ffff });
+    const held = await capture();
+    const frozen = held.pixels.at(456, 90);
+    world.set(right, RenderTarget2D, { everyFrames: 1 });
+    const next = await capture();
+    const refreshed = next.pixels.at(456, 90);
+    check(
+      "a held target keeps its lit pixels and the next write updates only that target",
+      first.normals.length === 1 &&
+        first.normals[0]?.view?.destination === texture &&
+        held.normals.length === 0 &&
+        next.normals.length === 1 &&
+        next.normals[0]?.view?.destination === texture &&
+        near([lit, frozen], [litBy(...slope(0)), lit]) &&
+        refreshed[0]! < 5 &&
+        refreshed[1]! > 80 &&
+        near([next.pixels.at(136, 90)], [litBy(0, 0)]),
+      { lit, frozen, refreshed },
+    );
+
+    world.set(preview, Sprite, { visible: false });
+    world.remove(right, RenderTarget2D);
+    world.set(right, Transform2D, { x: 480 });
+    const crossing = s.sprite("pair", 320, 90, 80, 180);
+    world.set(crossing, Transform2D, { rotation: Math.PI / 2 });
+    world.add(crossing, SpriteNormal, normal);
+    s.frame();
+    const seam = await capture();
+    const edges = [seam.pixels.at(306, 70), seam.pixels.at(334, 70)];
+    const expected = litBy(...turned(slope(0), Math.PI / 2));
+    check(
+      "both views shade the same rotated sprite across the seam",
+      seam.normals.length === 2 && near(edges, [expected, expected]),
+      { edges, expected },
+    );
+    shots["normal-seam"] = seam.pixels.png;
+  } finally {
+    s.dispose();
+  }
+}
+
 export const NORMAL_SUITES: Record<string, () => Promise<unknown>> = {
+  "normals-per-view": perViewNormals,
   "light-coverage-empty": emptyFirstLayer,
   "light-coverage-split": splitLighting,
   "normals-only-where-shown": onlyWhereShown,

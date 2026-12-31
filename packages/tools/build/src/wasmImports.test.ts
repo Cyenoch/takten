@@ -9,7 +9,7 @@ import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { Platform } from "@takten/platform";
 import { Workers, workersPlatform } from "@takten/platform/workers";
 import { headlessPlatform } from "@takten/platform/headless";
-import { createHostEffect, ENGINE_ROOT } from "@takten/tools-host";
+import { catchUpAfterActivity, createHostEffect, ENGINE_ROOT } from "@takten/tools-host";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
 import {
@@ -854,6 +854,8 @@ test("a Web-only dynamic WASM import keeps dev URLs and replay versions isolated
     const changed = WASM.slice();
     changed[changed.length - 2] = 13;
     await Bun.write(file, changed);
+    // This process owns the save, which can fall outside the macOS watcher's initial scans.
+    catchUpAfterActivity();
     expect((await events.read()).value).toContain("data: {}");
     const second = await modulePath();
     expect(await (await get(first)).bytes()).toEqual(WASM);

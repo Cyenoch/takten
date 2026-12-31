@@ -1,24 +1,46 @@
 // Consumers of the model tools do not include the validator's ambient types.
 // oxlint-disable-next-line typescript/triple-slash-reference
 /// <reference path="./validator.d.ts" />
-import type { GLTF, JSONDocument, Root } from "@gltf-transform/core";
+import type { GLTF, JSONDocument, NodeIO, Root } from "@gltf-transform/core";
 import {
   EXTMeshGPUInstancing,
+  EXTMeshoptCompression,
+  KHRMaterialsAnisotropy,
   KHRMaterialsClearcoat,
   KHRMaterialsEmissiveStrength,
+  KHRMaterialsIOR,
+  KHRMaterialsIridescence,
+  KHRMaterialsSheen,
+  KHRMaterialsSpecular,
+  KHRMaterialsTransmission,
   KHRMaterialsUnlit,
+  KHRMaterialsVolume,
   KHRMeshQuantization,
   KHRTextureTransform,
 } from "@gltf-transform/extensions";
-import { DataReader, MODEL_SELECTOR_BYTES } from "@takten/assets";
+import {
+  DataReader,
+  MODEL_MATERIAL_TEXTURES,
+  MODEL_SELECTOR_BYTES,
+  modelBuffers3D,
+  modelColorTexture,
+} from "@takten/assets";
 
 import { validateBytes } from "gltf-validator";
+import { unpartition } from "@gltf-transform/functions";
 
-export async function validateModelBytes(bytes: Uint8Array, resources?: JSONDocument["resources"]) {
+export async function validateModelBytes(
+  bytes: Uint8Array,
+  resources?: JSONDocument["resources"],
+  phase: "source" | "delivery" = "delivery",
+) {
   const { issues } = await validateBytes(bytes, {
     format: resources ? "gltf" : "glb",
     maxIssues: 128,
-    ignoredIssues: ["UNUSED_OBJECT"],
+    // Anisotropy and clearcoat can arrive without a base normal map. The
+    // compiler generates their tangent space before strict output validation.
+    ignoredIssues:
+      phase === "source" ? ["UNUSED_OBJECT", "MESH_PRIMITIVE_NO_TANGENT_SPACE"] : ["UNUSED_OBJECT"],
     ...(resources && {
       externalResourceFunction: async (uri: string) => {
         if (!Object.hasOwn(resources, uri)) throw new Error(`unknown generated resource "${uri}"`);
@@ -40,14 +62,39 @@ export async function validateModelBytes(bytes: Uint8Array, resources?: JSONDocu
 
 export const extensions = [
   EXTMeshGPUInstancing,
+  EXTMeshoptCompression,
+  KHRMaterialsAnisotropy,
   KHRMaterialsClearcoat,
   KHRMaterialsEmissiveStrength,
+  KHRMaterialsIOR,
+  KHRMaterialsIridescence,
+  KHRMaterialsSheen,
+  KHRMaterialsSpecular,
+  KHRMaterialsTransmission,
   KHRMaterialsUnlit,
+  KHRMaterialsVolume,
   KHRMeshQuantization,
   KHRTextureTransform,
 ];
 
 const instancing = EXTMeshGPUInstancing.EXTENSION_NAME;
+
+/** Decode on import. The delivery target chooses its own encoding after editing. */
+export async function readModelDocument(io: NodeIO, input: JSONDocument) {
+  const compressed = input.json.extensionsUsed?.includes(EXTMeshoptCompression.EXTENSION_NAME);
+  if (compressed) {
+    modelBuffers3D(new DataReader(input.json, "glTF"));
+    const { MeshoptDecoder } = await import("meshoptimizer/decoder");
+    await MeshoptDecoder.ready;
+    io.registerDependencies({ "meshopt.decoder": MeshoptDecoder });
+  }
+  const document = await io.readJSON(input);
+  if (compressed) document.createExtension(EXTMeshoptCompression).dispose();
+  // A self-contained source may combine an embedded BIN with data URIs.
+  // GLTFLoader's in-memory GLB accepts one physical binary chunk.
+  if (document.getRoot().listBuffers().length > 1) await document.transform(unpartition());
+  return document;
+}
 
 export function selectors(
   items: GLTF.IChildRootProperty[],
@@ -72,20 +119,20 @@ export function selectors(
   });
 }
 
-function textures(material: GLTF.IMaterial) {
+export function textures(material: GLTF.IMaterial) {
   const pbr = material.pbrMetallicRoughness;
-  const coat = material.extensions?.KHR_materials_clearcoat as
-    Record<string, GLTF.ITextureInfo> | undefined;
-  return {
+  const slots: Record<string, GLTF.ITextureInfo | undefined> = {
     baseColorTexture: pbr?.baseColorTexture,
     emissiveTexture: material.emissiveTexture,
     normalTexture: material.normalTexture,
     occlusionTexture: material.occlusionTexture,
     metallicRoughnessTexture: pbr?.metallicRoughnessTexture,
-    clearcoatTexture: coat?.clearcoatTexture,
-    clearcoatNormalTexture: coat?.clearcoatNormalTexture,
-    clearcoatRoughnessTexture: coat?.clearcoatRoughnessTexture,
   };
+  for (const [name, fields] of Object.entries(MODEL_MATERIAL_TEXTURES)) {
+    const extension = material.extensions?.[name] as Record<string, GLTF.ITextureInfo> | undefined;
+    if (extension) for (const field of fields) slots[field] = extension[field];
+  }
+  return slots;
 }
 
 /** glTF Transform shares a binding by image and sampler. Three also stores the color space on it. */
@@ -95,7 +142,7 @@ export function splitTextureRoles(json: GLTF.IGLTF) {
   for (const material of json.materials ?? []) {
     for (const [field, info] of Object.entries(textures(material))) {
       if (!info) continue;
-      if (field === "baseColorTexture" || field === "emissiveTexture") colors.add(info.index);
+      if (modelColorTexture(field)) colors.add(info.index);
       else data.add(info);
     }
   }
@@ -109,16 +156,32 @@ export function splitTextureRoles(json: GLTF.IGLTF) {
   }
 }
 
+// The validator reports extra properties in extension payloads as warnings.
+// An extension must never introduce another asset, even inside a texture binding.
+function checkExtensionUris(value: unknown, pointer = "", inExtension = false) {
+  if (!value || typeof value !== "object") return;
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "extras") continue;
+    if (key === "uri" && inExtension)
+      throw new Error(`${pointer}/uri: external extension resource`);
+    if (child && typeof child === "object") {
+      const segment = key.replaceAll("~", "~0").replaceAll("/", "~1");
+      checkExtensionUris(child, pointer + "/" + segment, inExtension || key === "extensions");
+    }
+  }
+}
+
 export function checkProfile(json: GLTF.IGLTF) {
   const foliage = new Map<number, string>();
   if (json.asset.version !== "2.0") throw new Error("asset.version: expected glTF 2.0");
   if (!json.scenes?.length) throw new Error("scenes: expected at least one scene");
   for (const [i, extension] of (json.extensionsUsed ?? []).entries()) {
     if (!extensions.some((item) => item.EXTENSION_NAME === extension)) {
-      throw new Error(`extensionsUsed[${i}]: unsupported extension ${extension}`);
+      throw new Error(`/extensionsUsed/${i}: unsupported extension ${extension}`);
     }
   }
   if (json.cameras?.length) throw new Error("cameras[0]: use Camera3D for views");
+  checkExtensionUris(json);
   for (const [i, mesh] of (json.meshes ?? []).entries()) {
     for (const [j, primitive] of mesh.primitives.entries()) {
       const field = `meshes[${i}].primitives[${j}]`;

@@ -149,6 +149,78 @@ test("a corner touch is a non-manifold vertex, but touching different moving par
   expect(meshVoxel(split, { partitions: new Map([["other", 1]]) }).nonManifoldVertices).toBe(0);
 });
 
+test("corner shading follows all eight neighbors and the brighter diagonal across both windings", () => {
+  for (const sign of [-1, 1])
+    for (const transposed of [false, true]) {
+      for (let mask = 0; mask < 256; mask++) {
+        const cells = new Uint8Array(18);
+        const base = sign === 1 ? 0 : 9;
+        cells[base + 4] = 1;
+        for (const [bit, slot] of [0, 1, 2, 3, 5, 6, 7, 8].entries())
+          cells[9 - base + slot] = (mask >> bit) & 1;
+        const grid = sample([3, 3, 2], cells);
+        const lit = {
+          ...grid,
+          doc: {
+            ...grid.doc,
+            delivery: { ...grid.doc.delivery, ambientOcclusion: { enabled: true } },
+          },
+        };
+        const mesh = meshVoxel(lit, { transposed });
+        const patch = mesh.patches.find((r) => r.axis === 2 && r.plane === 1 && r.sign === sign)!;
+        const values = [];
+        for (let i = patch.firstVertex; i < patch.firstVertex + 4; i++) {
+          const right = mesh.positions[i * 3] === 2;
+          const up = mesh.positions[i * 3 + 1] === 2;
+          const horizontal = right ? 16 : 8;
+          const vertical = up ? 64 : 2;
+          const corner = up ? (right ? 128 : 32) : right ? 4 : 1;
+          const sides = Number(!!(horizontal & mask)) + Number(!!(vertical & mask));
+          const level = sides === 2 ? 0 : 3 - sides - Number(!!(mask & corner));
+          const value = 85 * level;
+          expect(Array.from(mesh.colors!.subarray(i * 4, i * 4 + 4))).toEqual([
+            value,
+            value,
+            value,
+            255,
+          ]);
+          values.push(value);
+        }
+        const triangles = mesh.indices.subarray(patch.firstIndex, patch.firstIndex + 6);
+        const diagonal = Array.from(triangles.subarray(0, 3)).filter((v) =>
+          triangles.subarray(3).includes(v),
+        );
+        const sum = diagonal.reduce((n, v) => n + mesh.colors![v * 4]!, 0);
+        expect(sum).toBe(Math.max(values[0]! + values[2]!, values[1]! + values[3]!));
+      }
+    }
+});
+
+test("corner occlusion keeps flat faces merged, splits crevices and respects moving parts", () => {
+  const floor = sample(
+    [8, 3, 2],
+    Uint8Array.from({ length: 48 }, (_, i) => Number(i < 24)),
+  );
+  expect(meshVoxel(floor).colors).toBeUndefined();
+  const delivery = { mode: "exact", ambientOcclusion: { enabled: true, strength: 0.6 } } as const;
+  const lit = { ...floor, doc: { ...floor.doc, delivery } };
+  expect(meshVoxel(lit).triangles).toBe(12);
+  lit.cells[25] = lit.owners[25] = 1;
+  lit.cells[32] = lit.owners[32] = 1;
+  checkSurface(lit, false);
+  checkSurface(lit, true);
+  const mesh = meshVoxel(lit);
+  expect(
+    mesh.patches.filter((r) => r.axis === 2 && r.sign === 1 && r.plane === 1).length,
+  ).toBeGreaterThan(1);
+  expect(Math.min(...mesh.colors!)).toBe(102);
+  const split = { ...lit, operations: [...lit.operations, { part: "other", id: "add" }] };
+  split.owners[25] = split.owners[32] = 2;
+  const parts = meshVoxel(split, { partitions: new Map([["other", 1]]) });
+  const end = parts.patches.find((r) => r.partition === 1)!.firstVertex;
+  expect(parts.colors!.subarray(0, end * 4).every((v) => v === 255)).toBeTrue();
+});
+
 test("the index type reserves the restart sentinel and an alternating 128³ surface fails before encoding", () => {
   function boundary(cubes: number, rows: string[]) {
     const cells = new Uint8Array(128 * 128);

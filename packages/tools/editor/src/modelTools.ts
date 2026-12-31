@@ -11,7 +11,8 @@ import {
 } from "@takten/media/model-tools";
 import type { LiveSession } from "@takten/session";
 import type { ToolHost } from "@takten/tools-host";
-import { Context, Effect, Result, Schema } from "effect";
+import { Effect, FiberSet, Result, Schema } from "effect";
+import { lightBake, lightReviewRequest } from "./lightBake";
 import {
   decodeStrictJsonBody,
   refusePostRequest,
@@ -35,7 +36,7 @@ export const mountModelTools = Effect.fn("Editor.mountModelTools")(function* (
   session: LiveSession<LoadedAuthoring>,
 ) {
   const auth = { origin: new URL(session.url).origin, token: session.token };
-  const run = Effect.runPromiseWith(Context.empty());
+  const run = yield* FiberSet.makeRuntimePromise();
   const headers = { ...SECURITY_HEADERS, "Cache-Control": "no-store" };
   const failure = (error: unknown) => {
     const diagnostic = modelError(error).problems[0]!;
@@ -45,6 +46,26 @@ export const mountModelTools = Effect.fn("Editor.mountModelTools")(function* (
     });
   };
   const assets = yield* host.service(AssetsServiceKey);
+  yield* host.server.route(
+    "/api/models/lighting",
+    async (request) => {
+      const refused = refusePostRequest(request, auth);
+      if (refused) return refused;
+      const input = await decodeStrictJsonBody(
+        request,
+        lightReviewRequest,
+        MAX_CODE_JSON_BODY_BYTES,
+      );
+      if (Result.isFailure(input)) return input.failure;
+      const result = await run(Effect.result(lightBake(session, assets, input.success)), {
+        signal: request.signal,
+      });
+      if (Result.isFailure(result)) return failure(result.failure);
+      if (Array.isArray(result.success)) return Response.json(result.success, { headers });
+      return new Response(result.success, { headers });
+    },
+    "editor-models",
+  );
   yield* host.server.route(
     "/api/models/generation",
     async (request) => {

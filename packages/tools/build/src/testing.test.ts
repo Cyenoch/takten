@@ -272,45 +272,33 @@ test("createTestGame subprocess exits cleanly with code 0 after await game.close
     },
   });
   const testingModule = join(import.meta.dir, "testing.ts");
-  // The script says when it has closed its games. From then on the process has to end on its own: how long the
-  // games took to open, on a machine that may be busy, is not what is asked here.
   const CLOSED = "closed\n";
-  const runSubprocess = async (script: string) => {
-    const proc = Bun.spawn(
-      [process.execPath, "-e", `${script}\nprocess.stdout.write(${JSON.stringify(CLOSED)});`],
-      {
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let hung = false;
-    const readStdout = async () => {
-      let text = "";
-      const decoder = new TextDecoder();
-      for await (const chunk of proc.stdout) {
-        text += decoder.decode(chunk, { stream: true });
-        if (timer === undefined && text.endsWith(CLOSED)) {
-          timer = setTimeout(() => {
-            hung = true;
-            proc.kill("SIGKILL");
-          }, 5_000);
-        }
-      }
-      return text;
-    };
-    try {
-      const result = await Promise.all([
-        readStdout(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
-      if (hung) throw new Error("subprocess hung after createTestGame");
-      return result;
-    } finally {
-      clearTimeout(timer);
-    }
+  const runSubprocess = (script: string) => {
+    // Measure time to the child's exit event. OS teardown and parent scheduling
+    // can delay the exit status even after the event loop has drained.
+    const checkExit = `
+const deadlineMs = 5_000;
+const closedAt = performance.now();
+process.stdout.write(${JSON.stringify(CLOSED)});
+const failExit = () => {
+  throw new Error("createTestGame kept the event loop alive after close");
+};
+setTimeout(failExit, deadlineMs).unref();
+// The last callback can block past the deadline without another timer turn.
+process.once("exit", (code) => {
+  if (code === 0 && performance.now() - closedAt >= deadlineMs) failExit();
+});
+`;
+    const proc = Bun.spawn([process.execPath, "-e", script + checkExit], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
   };
 
   const successScript = `

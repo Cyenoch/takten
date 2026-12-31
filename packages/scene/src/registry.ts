@@ -75,7 +75,7 @@ export type ScalarFieldType =
       readonly maxBytes?: number;
     }
   /** Documents store the id of an entity, relative to the document that writes it. */
-  | { readonly kind: "entity"; readonly default: null };
+  | { readonly kind: "entity"; readonly default: null; readonly strictReference?: true };
 
 /** An ECS `fixedArray`, keyed by explicit slot or by item ID in lexical order. */
 export interface ListFieldType {
@@ -112,6 +112,8 @@ export interface FieldCondition {
 }
 
 interface CommonHints {
+  /** An empty entity field is allowed. If a target is named it must resolve. */
+  readonly strictReference?: true;
   readonly description?: string;
   readonly hidden?: boolean;
   /** Defaults to authored. A countOf field always derives its value from the list. */
@@ -464,6 +466,8 @@ function scalarType(
   hints: FieldHints,
   lists: ReadonlyMap<string, ReadonlyMap<string, number>>,
 ): ScalarFieldType {
+  if (hints.strictReference && def.kind !== "eid")
+    throw new Error(`[scene] ${where}: strictReference requires an entity field`);
   if (def.symbols !== undefined) {
     if (
       hints.names !== undefined ||
@@ -511,7 +515,12 @@ function scalarType(
     return namedType(where, def, hints.names, lists, hints.bits === true);
   if (hints.bits) throw new Error(`[scene] ${where}: "bits" needs "names", the list of the bits`);
   if (def.kind === "bool") return { kind: "boolean", default: def.defaultValue === true };
-  if (def.kind === "eid") return { kind: "entity", default: null };
+  if (def.kind === "eid")
+    return {
+      kind: "entity",
+      default: null,
+      ...(hints.strictReference && { strictReference: true }),
+    };
   const stored = Number(def.defaultValue);
   if (hints.asset !== undefined) {
     if (stored !== 0) throw new Error(`[scene] ${where}: an asset field must default to 0 (none)`);

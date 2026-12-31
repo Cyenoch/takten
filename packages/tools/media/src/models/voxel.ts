@@ -163,6 +163,7 @@ export async function compileVoxel(
             .update(grid.writers);
           for (const chart of mesh.charts) {
             hash.update(new Uint16Array([chart.width, chart.height])).update(chart.data);
+            if (chart.finishes) hash.update(chart.finishes);
           }
           hash.update(Uint16Array.from(mesh.patches, (patch) => patch.chart));
           const digest = hash.digest("hex");

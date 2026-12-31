@@ -1,5 +1,4 @@
 import { Debug, type FrameTiming } from "@takten/debug";
-import { Render } from "@takten/render";
 import * as stylex from "@stylexjs/stylex";
 import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
@@ -275,22 +274,25 @@ function ProfilerTab({ run }: { readonly run: PlayRun }) {
 
   const running = playState?.mode === "running";
 
-  // Poll at 4 Hz only while mounted on profiler tab, running, visible, and not aiming at a bar.
+  const debug = run.app.tryGet(Debug);
+  // Repaint only when a new sample has been committed, at most four times a second.
   useEffect(() => {
-    if (!running || hoveringBars) return;
+    if (!debug || !running || hoveringBars) return;
     const doc = rootRef.current?.ownerDocument ?? document;
-    const timer = setInterval(() => {
-      if (!doc.hidden) setTick((n) => n + 1);
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [running, hoveringBars]);
+    let next = 0;
+    return debug.timings.onRecorded(() => {
+      const now = performance.now();
+      if (doc.hidden || now < next) return;
+      next = now + REFRESH_MS;
+      setTick((n) => n + 1);
+    });
+  }, [debug, running, hoveringBars]);
 
   // Clear explicit selection when resuming so live frames follow again.
   useEffect(() => {
     if (running) setSelected(null);
   }, [running]);
 
-  const debug = run.app.tryGet(Debug);
   if (!playState || !debug) {
     return (
       <div ref={rootRef}>
@@ -319,8 +321,7 @@ function ProfilerTab({ run }: { readonly run: PlayRun }) {
 
   const shown = history.frameAt(shownIndex);
   const rows = history.timingsAt(shownIndex);
-  const renderStats = run.app.tryGet(Render)?.stats;
-  const worldStats = debug.stats();
+  const selectedFrame = debug.frame3D(shown.id)!;
 
   const selectIndex = (index: number) => {
     if (index < 0 || index >= history.length) return;
@@ -358,12 +359,15 @@ function ProfilerTab({ run }: { readonly run: PlayRun }) {
             label={t.performance.step}
             value={shown.stale ? `${stepText} · ${t.performance.stale}` : stepText}
           />
-          <Metric label={t.performance.draws} value={String(renderStats?.draws ?? 0)} />
+          {selectedFrame.gpuMs !== undefined && (
+            <Metric label="GPU" value={formatMs(selectedFrame.gpuMs) + " ms"} />
+          )}
+          <Metric label={t.performance.draws} value={String(selectedFrame.draws)} />
           <Metric
             label={t.performance.textureMemory}
-            value={formatBytes(renderStats?.textureBytes ?? 0)}
+            value={formatBytes(selectedFrame.textureBytes)}
           />
-          <Metric label={t.performance.entities} value={String(worldStats.aliveCount)} />
+          <Metric label={t.performance.entities} value={String(selectedFrame.entities)} />
         </div>
         <Button
           look="quiet"

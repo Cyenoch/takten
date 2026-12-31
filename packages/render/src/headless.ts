@@ -3,6 +3,8 @@ import {
   readModelDescriptor3D,
   type ModelDescriptor3D,
   imageSize,
+  environmentFormat,
+  readEnvironmentHeader,
   materialTextureKind,
   readMaterialTexture,
   parseTexturePath,
@@ -55,6 +57,10 @@ const makeSizeLoader = (
               Effect.flatMap((bytes) =>
                 Effect.try({
                   try: () => {
+                    if (environmentFormat(url)) {
+                      const { width, height } = readEnvironmentHeader(url, bytes);
+                      return { width, height };
+                    }
                     const kind = materialTextureKind(url);
                     if (!kind) return imageSize(bytes);
                     const { width, height } = readMaterialTexture(bytes, kind);
@@ -151,6 +157,7 @@ class HeadlessRender extends RenderBase {
     this.canvasTextures.disposeAll();
     this.textures?.release();
     this.shaders?.release();
+    this.disposeFeatures();
   }
 
   timeline: () => boolean = () => true;

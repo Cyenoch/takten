@@ -256,20 +256,51 @@ function tool<const N extends string, T extends S.Decoder<unknown>>(
       ),
   };
 }
-const collision = {
-  ...project,
+const placement = S.Struct({
   file: id.check(S.isPattern(/\.collision\.json$/)),
   destination: optional(S.Struct({ file: id, body: id })),
-  pivot: optional(S.Tuple([S.Finite, S.Finite])),
   remap: optional(S.Record(id, id)),
-};
+});
+export type CollisionInput = typeof placement.Type;
+const collision = S.Struct({
+  ...project,
+  ...placement.fields,
+  file: optional(placement.fields.file),
+  pivot: optional(S.Tuple([S.Finite, S.Finite])),
+  recipes: optional(
+    S.NonEmptyArray(placement).check(S.isMaxLength(16)).annotate({
+      description:
+        "Spatial recipes to review together. Use instead of file, destination, remap and pivot.",
+    }),
+  ),
+});
+const collisionSelection = S.makeFilter<typeof collision.Type>(
+  ({ recipes, file, destination, remap, pivot }) => {
+    if (!recipes) return !!file || { path: ["file"], issue: "Choose a collision file or recipes." };
+    if (file || destination || remap || pivot)
+      return "Use recipes or a single file with its placement inputs.";
+    const files = new Set<string>();
+    for (const [index, item] of recipes.entries()) {
+      if (files.has(item.file))
+        return {
+          path: ["recipes", index, "file"],
+          issue: "Duplicate collision recipe: " + item.file,
+        };
+      files.add(item.file);
+    }
+    return true;
+  },
+);
 const inspectCollision = S.Struct({
-  ...collision,
+  ...collision.fields,
+  focus: optional(
+    placement.fields.file.annotate({ description: "Show rows for this selected recipe." }),
+  ),
   limit: query.limit,
   cursor: query.cursor,
   topic: optional(S.Literals(["parts", "sources", "uses", "geometry"])),
   part: optional(id),
-});
+}).check(collisionSelection);
 const positive = S.Finite.check(S.isGreaterThan(0));
 const unitPair = S.Tuple([S.Finite, S.Finite]);
 const matrix4 = S.Array(S.Finite).check(S.isMinLength(16), S.isMaxLength(16));
@@ -356,18 +387,20 @@ export const modelTools = [
   ),
   tool(
     "collision.inspect",
-    "Inspect collision parts, source selections, affected uses or a page of vertices.",
+    "Inspect parts, sources, uses or geometry for file or recipes. Use focus to page through one recipe in a set.",
     inspectCollision,
   ),
   tool(
     "collision.preview",
-    "Dry run a collision recipe and review a placement at destination.file and destination.body.",
+    "Review file or up to 16 spatial recipes together. Each uses its saved placement or a destination with file and body.",
     inspectCollision,
   ),
   tool(
     "collision.accept",
-    "Apply a reviewed placement in one edit at expectedRevision and expectedCandidateHash.",
-    S.Struct({ ...collision, expectedRevision: id, expectedCandidateHash: id }),
+    "Apply the reviewed file or recipes in one edit at expectedRevision and expectedCandidateHash.",
+    S.Struct({ ...collision.fields, expectedRevision: id, expectedCandidateHash: id }).check(
+      collisionSelection,
+    ),
   ),
   tool(
     "voxel.inspect",

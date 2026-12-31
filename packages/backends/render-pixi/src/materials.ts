@@ -1,7 +1,7 @@
 import { entitySlot, Read, Without, type EntityId } from "@takten/ecs";
 import type { AssetLoader } from "@takten/assets";
 import { Time } from "@takten/core";
-import { mat2d, WHITE } from "@takten/math";
+import { mat2d } from "@takten/math";
 import type { DownloadError, PlatformApi as Platform, PlatformError } from "@takten/platform";
 import {
   isCanvasTextureHandle,
@@ -10,7 +10,6 @@ import {
   readShaderParamsInto,
   shaderParamSize,
   TextureWrap,
-  type MeshData,
   type ShaderDef,
 } from "@takten/render";
 import { NineSlice, Sprite, TilingSprite } from "@takten/sprite";
@@ -25,35 +24,9 @@ import { isBatchedSpriteShader } from "./customUniforms";
 import { flip, Part, spriteReach } from "./drawList";
 import { materialMap, NodeMap } from "./drawn";
 import { globalUboOf } from "./globalUbo";
-import { MeshNode } from "./meshNode";
+import { MeshNode, spriteQuad } from "./meshNode";
 import { Outlines } from "./outlines";
 import { ShadedSprite } from "./shadedSprites";
-
-const QUAD_UVS = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
-const QUAD_INDICES = new Uint32Array([0, 1, 2, 0, 2, 3]);
-
-export function spriteQuad(texture: Texture, anchorX: number, anchorY: number): MeshData {
-  const { orig, trim } = texture;
-  const origW = orig.width;
-  const origH = orig.height;
-  const trimX = trim ? trim.x : 0;
-  const trimY = trim ? trim.y : 0;
-  const quadW = trim ? trim.width : origW;
-  const quadH = trim ? trim.height : origH;
-  const x0 = trimX - anchorX * origW;
-  const y0 = trimY - anchorY * origH;
-  const u0 = trim && origW > 0 ? trimX / origW : 0;
-  const v0 = trim && origH > 0 ? trimY / origH : 0;
-  const u1 = trim && origW > 0 ? (trimX + quadW) / origW : 1;
-  const v1 = trim && origH > 0 ? (trimY + quadH) / origH : 1;
-  return {
-    positions: new Float32Array([x0, y0, x0 + quadW, y0, x0 + quadW, y0 + quadH, x0, y0 + quadH]),
-    uvs: trim ? new Float32Array([u0, v0, u1, v0, u1, v1, u0, v1]) : QUAD_UVS,
-    indices: QUAD_INDICES,
-    colors: undefined,
-    color: WHITE,
-  };
-}
 
 /** `loaded` holds those that are there. */
 export const shaderLoader = (
@@ -174,7 +147,7 @@ export function createMaterialSync(context: PixiSyncContext): PixiSync {
           node.tint = s.tint;
           node.alpha = s.alpha;
           node.blendMode = blend;
-          outlines.sprite(e, node, s, m, reach);
+          outlines.sprite(e, texture, s, m, reach);
           continue;
         }
         const node = meshNodes.get(entitySlot(e));
@@ -220,7 +193,7 @@ export function createMaterialSync(context: PixiSyncContext): PixiSync {
           alpha: s.alpha,
           time,
         });
-        outlines.mesh(e, node.shape, texture, s, m, reach);
+        outlines.sprite(e, texture, s, m, reach);
       }
       nodes.endFrame();
       meshNodes.endFrame();

@@ -28,6 +28,36 @@ const build = (options: Parameters<typeof headlessRender>[0]) =>
     return { assets: app.get(Assets), render: app.get(Render) };
   });
 
+test("shutdown detaches every feature before running its cleanup, even when a cleanup fails", async () => {
+  const disposed: string[] = [];
+  const close = runTest(
+    Effect.gen(function* () {
+      const { render } = yield* build({});
+      const overlay = {
+        id: "overlay",
+        hook: "afterUI" as const,
+        isActive: () => true,
+        record() {},
+        dispose() {
+          disposed.push("overlay");
+        },
+      };
+      render.addFeature({
+        ...overlay,
+        id: "shadow",
+        dispose() {
+          disposed.push("shadow");
+          if (render.removeFeature(overlay.id)) disposed.push("removed twice");
+          throw new Error("shadow cleanup failed");
+        },
+      });
+      render.addFeature(overlay);
+    }),
+  );
+  await expect(close).rejects.toThrow("feature cleanup failed");
+  expect(disposed).toEqual(["shadow", "overlay"]);
+});
+
 const files = (content: Record<string, Uint8Array<ArrayBuffer>>) => ({
   fetchBytes: (path: string) => {
     const bytes = content[path];
@@ -109,9 +139,11 @@ test("without files everything counts as loaded, and only regions have a size", 
 test("with files, sizes come from the images, also where a build packed them into an atlas", async () => {
   await runTest(
     Effect.gen(function* () {
+      const header = new TextEncoder().encode("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n");
+      const sky = new Uint8Array([...header, 128, 64, 32, 131, 32, 64, 128, 131]);
       const { assets, render } = yield* build({
         platform: {
-          ...files({ "hero.png": PNG, "atlas.png": PNG }),
+          ...files({ "hero.png": PNG, "atlas.png": PNG, "studio.hdr": sky }),
           texturePath: (path) =>
             path === "icon.png" ? regionPath("atlas.png", 2, 2, 10, 9) : path,
         },
@@ -119,10 +151,12 @@ test("with files, sizes come from the images, also where a build packed them int
       const hero = assets.texture("hero.png" as AssetPath<"texture">);
       expect(render.size).toEqual({ width: 1280, height: 720, pixelRatio: 1 });
       const icon = assets.texture("icon.png" as AssetPath<"texture">);
+      const panorama = assets.texture("studio.hdr" as AssetPath<"texture">);
       targetTexture(assets, "minimap");
       yield* assets.whenLoaded();
       expect(render.textureSize(hero)).toEqual({ width: 64, height: 32 });
       expect(render.textureSize(icon)).toEqual({ width: 10, height: 9 });
+      expect(render.textureSize(panorama)).toEqual({ width: 2, height: 1 });
     }),
   );
 });
@@ -146,6 +180,30 @@ test("with files, missing images, damaged images and regions outside the image f
   } finally {
     log.mockRestore();
   }
+});
+
+test("expiring interleaved debug shapes preserves the order and data of the survivors", () => {
+  const app = buildTestApp(createApp().use(headlessRender()));
+  const { debug } = app.get(Render);
+  debug.rect(0, 0, 5, 6);
+  debug.circle(1, 2, 3, { seconds: 0.25 });
+  debug.line(3, 4, 5, 6);
+  debug.text(7, 8, "held", { seconds: 0.5 });
+  app.frame(0.2);
+  debug.line(9, 10, 11, 12);
+  debug.circle(13, 14, 2);
+  expect(debug.shapes.map((s) => [s.kind, s.points, s.text, s.radius])).toEqual([
+    ["circle", [1, 2], "", 3],
+    ["text", [7, 8], "held", 0],
+    ["path", [9, 10, 11, 12], "", 0],
+    ["circle", [13, 14], "", 2],
+  ]);
+  app.frame(0.2);
+  debug.rect(20, 30, 2, 3);
+  expect(debug.shapes.map((s) => s.points)).toEqual([
+    [7, 8],
+    [20, 30, 22, 30, 22, 33, 20, 33],
+  ]);
 });
 
 test("debug shapes last one frame or their seconds, and a channel that is off takes none", () => {

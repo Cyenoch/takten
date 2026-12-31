@@ -24,6 +24,7 @@ import { CasterInputs, publishCoverage } from "./casterInputs";
 import { bindFoliageMesh, landscapeSamples, restoreFoliageBounds, ViewPlants } from "./landscape";
 import { CasterFrustum } from "./casters";
 import { ShadowCache, ShadowFace } from "./casterCache";
+import { ShadowLayout } from "./shadowAtlas";
 import { casterFootprint } from "./casterFootprint";
 import { createSurfaceGL } from "./deviceGL";
 import { createSurfaceGPU } from "./deviceGPU";
@@ -79,15 +80,28 @@ test("point shadow counts owners across faces, model parts, instance batches and
   });
   const capture = new SpatialLightingCapture(shot, undefined, 20, 20, {});
   cache.begin();
-  cache.select([{ light, domain: 0, entity: 19 }], draws, camera, 20, 20, false, capture);
+  const layout = new ShadowLayout();
+  layout.begin("high", 4096);
+  const tiles = layout.allocate(512, 6)!;
+  cache.select(
+    [{ light, domain: 0, entity: 19, tiles }],
+    layout,
+    draws,
+    camera,
+    20,
+    20,
+    false,
+    capture,
+  );
   const info = { render: { drawCalls: 0, triangles: 0 } };
-  cache.renderGL({
+  cache.render({
     info,
     capabilities: { reversedDepthBuffer: false },
     getRenderTarget: () => null,
     getActiveCubeFace: () => 0,
     getActiveMipmapLevel: () => 0,
     setRenderTarget() {},
+    clearDepth() {},
     render() {
       info.render.drawCalls++;
     },

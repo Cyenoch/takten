@@ -89,7 +89,11 @@ function makeProject(root: string, config: Partial<Project["config"]> = {}): Pro
   };
 }
 
-function makeAstcPayload(width: number, height: number, extraPadding = 256): Uint8Array {
+function makeAstcPayload(
+  width: number,
+  height: number,
+  extraPadding = Math.ceil(width / 4) * Math.ceil(height / 4) * 16,
+): Uint8Array {
   const raw = new Uint8Array(16 + extraPadding);
   raw[0] = 0x13;
   raw[1] = 0xab;
@@ -313,7 +317,7 @@ describe("real ASTC hashed variants, 2048/2049 threshold, and audio metadata", (
     expect(result.costs[0]).toMatchObject({ origin: "runner.glb", kind: "model", bytes: 2048 });
   });
 
-  test("handles real hashed Web ASTC outputs without false positives, reports inflated GPU bytes, and deduplicates low-tier OversizedTexture", async () => {
+  test("audits compressed Web ASTC blocks and deduplicates low-tier OversizedTexture", async () => {
     const dir = join(temp, "media-real-astc");
     const png2048 = await sharp({
       create: {
@@ -335,7 +339,7 @@ describe("real ASTC hashed variants, 2048/2049 threshold, and audio metadata", (
     })
       .png()
       .toBuffer();
-    const rawAstc2049 = makeAstcPayload(2049, 2048, 4096);
+    const rawAstc2049 = makeAstcPayload(2049, 2048);
     const compressedAstc2049 = deflateSync(rawAstc2049);
 
     await Bun.write(join(dir, "assets/edge.2048aaaa.png"), png2048);
@@ -343,7 +347,7 @@ describe("real ASTC hashed variants, 2048/2049 threshold, and audio metadata", (
     await Bun.write(join(dir, "assets/snow.png.astc.deadbeef.bin"), compressedAstc2049);
     await Bun.write(
       join(dir, "assets/orphan.png.astc.11223344.bin"),
-      deflateSync(makeAstcPayload(64, 64, 64)),
+      deflateSync(makeAstcPayload(64, 64)),
     );
 
     const project = makeProject(dir);
@@ -366,11 +370,13 @@ describe("real ASTC hashed variants, 2048/2049 threshold, and audio metadata", (
     expect(webAstc?.kind).toBe("texture");
     expect(webAstc?.variants).toEqual(["astc", "compressed"]);
     expect(webAstc?.decodedBytes).toBe(rawAstc2049.byteLength);
-    expect(webAstc?.gpuBytes).toBe(rawAstc2049.byteLength);
+    expect(webAstc?.gpuBytes).toBe(rawAstc2049.byteLength - 16);
     expect(webAstc?.bytes).toBe(compressedAstc2049.byteLength);
     expect(webRes.issues.filter((i) => i.code === "OversizedTexture")).toEqual([]);
     expect(
-      webRes.issues.some((i) => i.code === "UnsupportedVariant" && i.file === "orphan.png"),
+      webRes.issues.some(
+        (i) => i.code === "UnsupportedVariant" && i.file === "orphan.png" && i.severity === "error",
+      ),
     ).toBe(true);
 
     // On WeChat: 2048 passes cleanly, 2049 triggers EXACTLY ONE deduplicated OversizedTexture warning.
@@ -385,7 +391,7 @@ describe("real ASTC hashed variants, 2048/2049 threshold, and audio metadata", (
         Math.floor((2048 * 2048 * 4) / 3) +
         2049 * 2048 * 4 +
         Math.floor((2049 * 2048 * 4) / 3) +
-        80, // orphan ASTC texture (16-byte header + 64-byte payload) has no fallback
+        4096, // Blocks only, excluding the container header.
     );
   });
 

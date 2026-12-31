@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { formatExtension } from "./compositor";
 import type { AtlasFrameRect, AtlasOutputFormat, OpaqueBounds } from "./types";
 
-const CACHE_SCHEMA_VERSION = "v2";
+const CACHE_SCHEMA_VERSION = "v3";
 const VALID_FORMATS = new Set<AtlasOutputFormat>(["webp", "png", "jpeg", "avif"]);
 
 export interface CachedGroupPageMeta {

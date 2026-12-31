@@ -5,6 +5,7 @@ import {
   atomicWrite,
   computeGroupCacheKey,
   computeOpaqueBounds,
+  computeTrimBounds,
   createOpaqueBoundsManifest,
   EMPTY_OPAQUE_BOUNDS_MANIFEST,
   formatAtlasFrameId,
@@ -675,7 +676,7 @@ async function buildFrameTrimOverrides(
     const minRatio = Math.max(...component.map((p) => trimByPath.get(p)!.minTransparentRatio));
     const boundsList = await mapConcurrent(component, OPAQUE_BOUNDS_CONCURRENCY, async (path) => {
       const decoded = await sharpImageBackend.decode(fileByPath.get(path)!);
-      return computeOpaqueBounds(decoded, { alphaThreshold, context: path });
+      return computeTrimBounds(decoded, alphaThreshold, path);
     });
 
     const first = boundsList[0]!;

@@ -1,5 +1,5 @@
 import type { Accessor, Node, Primitive, Texture, TextureInfo } from "@gltf-transform/core";
-import { EmissiveStrength, Unlit } from "@gltf-transform/extensions";
+import { EmissiveStrength, Transmission, Unlit } from "@gltf-transform/extensions";
 import { affine3D, type Affine3D } from "@takten/math";
 import { openModel } from "./compile";
 import type { ShadowCaster3D } from "./directionalShadow";
@@ -33,6 +33,8 @@ export type ProbeColor = number | readonly [number, number, number];
 export interface LightProbeSurface3D extends ShadowCaster3D {
   /** The engine material selector for applying instance overrides before capture. */
   readonly slot?: string;
+  /** Original UV0 for a replacement material, before any imported map transforms. */
+  readonly uv?: Float32Array;
   readonly normals?: Float32Array;
   readonly tangents?: Float32Array;
   /** Linear RGBA vertex colors, multiplied by the base material and texture. */
@@ -41,6 +43,8 @@ export interface LightProbeSurface3D extends ShadowCaster3D {
   readonly emissive?: ProbeColor;
   readonly emissiveIntensity?: number;
   readonly metalness?: number;
+  /** Imported physical glass needs an explicit replacement before a scene bake. */
+  readonly transmission?: number;
   readonly texture?: LightProbeTexture3D;
   readonly emissiveMap?: LightProbeTexture3D;
   readonly metalnessMap?: LightProbeTexture3D;
@@ -90,11 +94,12 @@ async function map(
   };
 }
 
-function vertexColors(accessor: Accessor | null): Float32Array | undefined {
+function vertexAttribute(accessor: Accessor | null, stride: 2 | 4): Float32Array | undefined {
   if (!accessor) return;
-  const samples = new Float32Array(accessor.getCount() * 4);
-  const element = [1, 1, 1, 1];
-  for (let i = 0; i < accessor.getCount(); i++) samples.set(accessor.getElement(i, element), i * 4);
+  const samples = new Float32Array(accessor.getCount() * stride);
+  const element = Array<number>(stride).fill(1);
+  for (let i = 0; i < accessor.getCount(); i++)
+    samples.set(accessor.getElement(i, element), i * stride);
   return samples;
 }
 
@@ -120,8 +125,12 @@ async function materialOf(primitive: Primitive, textures: TextureCache) {
   // is a fallback for importers without extension support, including emission.
   if (material.getExtension(Unlit.EXTENSION_NAME)) return { ...base, unlit: true };
   const strength = material.getExtension<EmissiveStrength>(EmissiveStrength.EXTENSION_NAME);
+  const transmission = material
+    .getExtension<Transmission>(Transmission.EXTENSION_NAME)
+    ?.getTransmissionFactor();
   return {
     ...base,
+    ...(transmission && { transmission }),
     emissive: material.getEmissiveFactor(),
     emissiveIntensity: strength?.getEmissiveStrength() ?? 1,
     metalness: material.getMetallicFactor(),
@@ -192,7 +201,8 @@ export async function lightProbeSurfaces(
           indices: indices
             ? Uint32Array.from(indices)
             : Uint32Array.from({ length: points.length / 3 }, (_, i) => i),
-          colors: vertexColors(primitive.getAttribute("COLOR_0")),
+          colors: vertexAttribute(primitive.getAttribute("COLOR_0"), 4),
+          uv: vertexAttribute(primitive.getAttribute("TEXCOORD_0"), 2),
           normals: directions(primitive, "NORMAL", skin, weights),
           tangents: directions(primitive, "TANGENT", skin, weights),
         };

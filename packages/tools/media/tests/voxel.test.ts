@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { NodeIO } from "@gltf-transform/core";
+import { KHRMaterialsEmissiveStrength } from "@gltf-transform/extensions";
 import { sampleMotion, type MotionDocument } from "@takten/animation/motion";
 import { editVoxel, readVoxel, type VoxelProfile } from "@takten/voxel";
 import sharp from "sharp";
@@ -57,6 +58,126 @@ test("two adjacent colored parts share one closed surface and survive the model 
   expect(result.descriptor.scenes).toEqual(["Model"]);
   expect(result.descriptor.materials).toEqual(["Surface"]);
   expect((await compileVoxel(pair())).bytes).toEqual(bytes);
+});
+
+test("voxel GLBs preserve matte bytes and pack same-color finishes in matching atlas texels", async () => {
+  const base = pair();
+  const matte = await compileVoxel(base);
+  const plain = await compileVoxel(
+    readVoxel({
+      ...base,
+      palette: {
+        red: { color: "#ff0000", roughness: 1, metalness: 0, emissive: "#000000" },
+        blue: "#0000ff",
+      },
+      delivery: { mode: "exact", ambientOcclusion: { enabled: false } },
+    }),
+  );
+  expect(plain.bytes).toEqual(matte.bytes);
+  const io = new NodeIO().registerExtensions([KHRMaterialsEmissiveStrength]);
+  const raw = (await io.readBinary(matte.bytes)).getRoot();
+  expect(raw.listTextures()).toHaveLength(1);
+  expect(raw.listMeshes()[0]!.listPrimitives()[0]!.getAttribute("COLOR_0")).toBeNull();
+  const source = readVoxel({
+    ...base,
+    palette: {
+      red: {
+        color: "#ffeebb",
+        roughness: 0.25,
+        metalness: 0.75,
+        emissive: "#ff0000",
+        emissiveIntensity: 4,
+      },
+      blue: { color: "#ffeebb", emissive: "#00ff00" },
+    },
+    delivery: { mode: "exact", ambientOcclusion: { enabled: true } },
+  });
+  const { bytes, cost } = await compileVoxel(source);
+  expect((await compileVoxel(source)).bytes).toEqual(bytes);
+  const root = (await io.readBinary(bytes)).getRoot();
+  const textures = root.listTextures();
+  expect(textures).toHaveLength(3);
+  expect(cost.pngBytes).toBe(textures.reduce((n, t) => n + t.getImage()!.byteLength, 0));
+  expect(cost.textureBytes).toBe(cost.textureWidth * cost.textureHeight * 12);
+  expect(cost.vertexBytes).toBe(cost.vertices * 36);
+  expect(cost).toMatchObject(await measureVoxelGlb(bytes));
+  const { json } = await io.binaryToJSON(bytes);
+  expect(json.samplers).toEqual([{ minFilter: 9728, magFilter: 9728, wrapS: 33071, wrapT: 33071 }]);
+  expect(json.materials![0]!.extensions).toMatchObject({
+    KHR_materials_emissive_strength: { emissiveStrength: 4 },
+  });
+  const p = root.listMeshes()[0]!.listPrimitives()[0]!;
+  const material = p.getMaterial()!;
+  expect(material.getMetallicFactor()).toBe(1);
+  expect(material.getEmissiveFactor()).toEqual([1, 1, 1]);
+  const ao = p.getAttribute("COLOR_0")!;
+  expect(ao.getNormalized()).toBeTrue();
+  expect(ao.getArray()).toBeInstanceOf(Uint8Array);
+  expect(ao.getType()).toBe("VEC4");
+  const roughness = await sharp(material.getMetallicRoughnessTexture()!.getImage()!)
+    .raw()
+    .toBuffer();
+  const emission = await sharp(material.getEmissiveTexture()!.getImage()!).raw().toBuffer();
+  const pairs = new Set<string>();
+  for (let i = 0; i < roughness.length; i += 4) {
+    if (roughness[i + 3])
+      pairs.add(
+        roughness.subarray(i, i + 4).join(",") + "/" + emission.subarray(i, i + 4).join(","),
+      );
+  }
+  // One quarter linear green encodes to 137 in the sRGB emission atlas.
+  expect(pairs).toEqual(new Set(["255,64,191,255/255,0,0,255", "255,255,0,255/0,137,0,255"]));
+  expect((await compileModel("pair.voxel", bytes)).descriptor.imageBytes).toBe(cost.textureBytes);
+  for (const [key, limit] of [
+    ["maxTextureBytes", cost.textureBytes],
+    ["maxGeometryBytes", cost.geometryBytes],
+  ] as const)
+    await expect(
+      compileVoxel({ ...source, delivery: { ...source.delivery, [key]: limit - 1 } }),
+    ).rejects.toThrow(key);
+});
+
+test("only visible voxel finishes add a texture and sub-unit emission needs no strength extension", async () => {
+  const io = new NodeIO();
+  const base = pair();
+  for (const finish of [{ metalness: 0.5 }, { emissive: "#FF8000", emissiveIntensity: 0.5 }]) {
+    const { bytes } = await compileVoxel(
+      readVoxel({
+        ...base,
+        palette: {
+          ...base.palette,
+          red: { color: "#F12345", ...finish },
+          unused: { color: "#445566", roughness: 0, emissive: "#ffaa11", emissiveIntensity: 8 },
+        },
+      }),
+    );
+    const { json } = await io.binaryToJSON(bytes);
+    expect(json.images).toHaveLength(2);
+    const material = json.materials![0]!;
+    expect(!!material.emissiveTexture).toBe("emissive" in finish);
+    expect(!!material.pbrMetallicRoughness?.metallicRoughnessTexture).toBe("metalness" in finish);
+    expect(material.extensions?.KHR_materials_emissive_strength).toBeUndefined();
+  }
+});
+
+test("vertex occlusion is delivered on crevices and on every rig partition", async () => {
+  const profile = { mode: "exact", ambientOcclusion: { enabled: true } } as const;
+  const io = new NodeIO();
+  const { bytes } = await compileVoxel(notch(profile));
+  const root = (await io.readBinary(bytes)).getRoot();
+  const colors = root.listMeshes()[0]!.listPrimitives()[0]!.getAttribute("COLOR_0")!.getArray()!;
+  expect(colors.some((v) => v < 255)).toBeTrue();
+  for (const kind of ["parts", "skeleton"] as const) {
+    const rig = await compileVoxel(pair(profile), motion(kind));
+    const model = (await io.readBinary(rig.bytes)).getRoot();
+    for (const mesh of model.listMeshes()) {
+      const primitive = mesh.listPrimitives()[0]!;
+      expect(primitive.getAttribute("COLOR_0")!.getCount()).toEqual(
+        primitive.getAttribute("POSITION")!.getCount(),
+      );
+    }
+    expect(rig.cost.vertexBytes).toEqual(rig.cost.vertices * (kind === "parts" ? 36 : 44));
+  }
 });
 
 function motion(

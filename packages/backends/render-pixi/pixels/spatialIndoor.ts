@@ -1,6 +1,7 @@
 import type { PublishedAssets } from "@takten/build/runtime";
 import { Camera2D, Camera3D, LocalCamera } from "@takten/camera";
 import {
+  Cutaway3D,
   Environment3D,
   Fog3D,
   Interior3D,
@@ -11,6 +12,7 @@ import {
   Surface3D,
   VisibilityRange3D,
 } from "@takten/graphics3d";
+import { RenderTarget2D, targetTexture } from "@takten/render";
 import { addTransform3D } from "@takten/transform";
 import { Effect } from "effect";
 
@@ -18,6 +20,8 @@ import { check, close, shots } from "./report";
 import { makeApp } from "./scene";
 
 export async function spatialIndoor() {
+  await texturedRoom();
+  await hemisphere();
   await bakedSun();
   await firstInterior();
   await openings();
@@ -27,17 +31,209 @@ export async function spatialIndoor() {
   await views();
 }
 
+async function hemisphere() {
+  const s = await makeApp(128, 64, {
+    graphics3D: "presentation",
+    presentationEntities: 12,
+    aa: "off",
+  });
+  const world = s.app.presentation;
+  try {
+    const eye = world.spawn();
+    const target = targetTexture(s.assets, "daylight");
+    addTransform3D(world, eye, { z: 3 });
+    world.add(eye, Camera3D, { projection: "orthographic", height: 2, order: -1 });
+    world.add(eye, RenderTarget2D, { texture: target, width: 128, height: 64, clearAlpha: 0 });
+    world.add(eye, Fog3D, { color: 0x00ff00, start: 4, density: 1 });
+    const light = world.spawn();
+    addTransform3D(world, light, { qx: Math.SQRT1_2, qw: Math.SQRT1_2 });
+    world.add(light, Light3D, {
+      kind: "hemisphere",
+      color: 0xff0000,
+      groundColor: 0x0000ff,
+      intensity: 2,
+    });
+    for (const x of [-1, 1]) {
+      const card = world.spawn();
+      addTransform3D(world, card, { x, qy: x > 0 ? 1 : 0, qw: x > 0 ? 0 : 1 });
+      world.add(card, Primitive3D, { kind: "plane" });
+      world.add(card, Surface3D, { side: "double" });
+    }
+    s.world.setField(s.camera, Camera2D, "clearColor", 0x008000);
+    s.sprite("target:daylight", 64, 32, 64, 64);
+    await Effect.runPromise(s.assets.whenLoaded());
+    const read = async () => {
+      s.frame();
+      const image = await s.pixels();
+      return [image.at(32, 32), image.at(64, 32), image.at(96, 32)];
+    };
+    const above = await read();
+    addTransform3D(world, light, { qx: -Math.SQRT1_2 });
+    const below = await read();
+    check(
+      "rotating the hemisphere swaps sky and ground while empty fogged pixels preserve clear alpha",
+      above[0]![0]! > 150 &&
+        above[0]![2]! < 5 &&
+        below[0]![2]! > 150 &&
+        below[0]![0]! < 5 &&
+        close(above, [above[0]!, [0, 128, 0], above[0]!]) &&
+        close(below, [below[0]!, [0, 128, 0], below[0]!]),
+      { above, below },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
+async function texturedRoom() {
+  const s = await makeApp(192, 96, {
+    graphics3D: "presentation",
+    presentationEntities: 32,
+    aa: "off",
+  });
+  const { app, assets, render } = s;
+  const world = app.presentation;
+  const { spatial } = render;
+  if (spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+  try {
+    s.world.remove(s.camera, Camera2D);
+    const cameras = [false, true].map((inside) => {
+      const eye = world.spawn();
+      addTransform3D(world, eye, { z: inside ? 1.5 : 5 });
+      world.add(eye, Camera3D, {
+        projection: "orthographic",
+        height: 3,
+        viewportWidth: 0.5,
+        viewportX: inside ? 0.5 : 0,
+      });
+      return eye;
+    });
+    const zone = world.spawn();
+    addTransform3D(world, zone, { scaleX: 4, scaleY: 4, scaleZ: 4 });
+    const texture = assets.texture("frame");
+    const normalMap = assets.texture("level");
+    const emissiveMap = assets.texture("white");
+    const wall = (x: number, y: number, z: number) => {
+      const id = world.spawn();
+      addTransform3D(world, id, {
+        x,
+        y,
+        z,
+        scaleX: x ? 0.2 : 4.1,
+        scaleY: y ? 0.2 : 4.1,
+        scaleZ: z ? 0.2 : 4.1,
+      });
+      world.add(id, Primitive3D);
+      world.add(id, Surface3D, { texture, normalMap, emissiveMap, emissive: 0xff0000 });
+      return id;
+    };
+    const front = wall(0, 0, 2);
+    const roof = wall(0, 2, 0);
+    world.add(zone, Interior3D, {
+      left: wall(-2, 0, 0),
+      right: wall(2, 0, 0),
+      bottom: wall(0, -2, 0),
+      top: roof,
+      back: wall(0, 0, -2),
+      front,
+    });
+    const door = world.spawn();
+    world.add(door, Opening3D, { from: zone, face: "back", width: 0.25 });
+    const prop = world.spawn();
+    addTransform3D(world, prop);
+    world.add(prop, Primitive3D);
+    world.add(prop, Surface3D, { kind: "basic", color: 0x00ff00 });
+    world.add(prop, VisibilityRange3D, { zone });
+    const lamp = world.spawn();
+    addTransform3D(world, lamp);
+    world.add(lamp, Light3D, { kind: "point", range: 1 });
+    world.add(lamp, VisibilityRange3D, { zone });
+    await Effect.runPromise(assets.whenLoaded());
+    const sample = async (name: string, hidden: number, expected: typeof prop) => {
+      render.requestFrameDiagnostic(undefined, {});
+      s.frame();
+      const work = render.consumeFrameDiagnostic()!.spatial!.views;
+      const image = await s.pixels();
+      const owners = [];
+      for (const id of cameras) {
+        const view = render.displayedViews.find((v) => v.camera === id);
+        if (view?.kind !== "3d") throw new Error("missing interior view");
+        const pick = await spatial.pick(view, view.viewport.x + 48, 48);
+        owners.push(pick.kind === "hit" ? pick.entity : pick.kind);
+      }
+      const exterior = work.find((v) => v.camera === cameras[0]);
+      const interior = work.find((v) => v.camera === cameras[1]);
+      const light = (view: typeof exterior) =>
+        view?.lighting?.lights.find((row) => row.entity === lamp)?.decision;
+      const colors = [image.at(48, 48), image.at(144, 48)];
+      check(
+        name,
+        exterior?.selection?.hiddenInteriors === hidden &&
+          interior?.selection?.hiddenInteriors === 0 &&
+          light(exterior) === (hidden ? "interior" : "admitted") &&
+          light(interior) === "admitted" &&
+          owners[0] === expected &&
+          owners[1] === prop &&
+          colors[0]![expected === prop ? 1 : 0]! > 200 &&
+          colors[1]![1]! > 200,
+        {
+          colors,
+          owners,
+          hidden: work.map((v) => v.selection?.hiddenInteriors),
+          lights: work.map(light),
+        },
+      );
+      return image.all();
+    };
+    const sealed = await sample(
+      "textured walls omit only the exterior view's concealed prop",
+      1,
+      front,
+    );
+    world.setField(cameras[0]!, Camera3D, "order", 1);
+    world.setField(door, Opening3D, "face", "front");
+    const admitted = await sample("turning the opening towards the view admits the room", 0, front);
+    const difference = sealed.findIndex((v, i) => v !== admitted[i]);
+    check(
+      "the sealed picture matches the same views with the room admitted at every pixel",
+      difference === -1,
+      { difference },
+    );
+    world.remove(door, Opening3D);
+    addTransform3D(world, cameras[0]!, { y: 5, z: 0, qx: -Math.SQRT1_2, qw: Math.SQRT1_2 });
+    await sample("an overhead view rejects the occupied room and picks its roof", 1, roof);
+    addTransform3D(world, cameras[0]!, { y: 0, z: 5, qx: 0, qw: 1 });
+    world.add(door, Opening3D, { from: zone, face: "back", width: 0.25 });
+    world.setField(front, Surface3D, "alphaMode", "mask");
+    await sample("a masked wall exposes the displayed and picked prop", 0, prop);
+    world.setField(front, Surface3D, "alphaMode", "opaque");
+    world.add(front, Cutaway3D, { group: 1, mode: "clip", feather: 0 });
+    spatial.setCutaway(
+      { world: "presentation", entity: cameras[0]!, seat: 0 },
+      { at: { x: 0, y: 0, z: 0 }, groups: 1, radiusPixels: 12, fadeSeconds: 0 },
+    );
+    await sample("a cutaway admits the room outside the declared doorway", 0, prop);
+  } finally {
+    s.dispose();
+  }
+}
+
 async function bakedSun() {
   const published = (await (await fetch("/published.json")).json()) as PublishedAssets;
-  const s = await makeApp(256, 128, { graphics3D: true, published });
-  const { world, render } = s;
+  const s = await makeApp(256, 128, {
+    graphics3D: "presentation",
+    presentationEntities: 12,
+    published,
+  });
+  const { render } = s;
+  const world = s.app.presentation;
   try {
-    world.remove(s.camera, Camera2D);
+    s.world.remove(s.camera, Camera2D);
     const overhead = { qx: -Math.SQRT1_2, qw: Math.SQRT1_2 };
     const camera = world.spawn();
     addTransform3D(world, camera, { ...overhead, y: 10 });
     world.add(camera, Camera3D, { projection: "orthographic", height: 4 });
-    world.add(camera, Environment3D);
+    world.add(camera, Environment3D, { toneMapping: "linear" });
     const image = s.assets.texture("roof.layers.png");
     await Effect.runPromise(s.assets.whenLoaded([image]));
     for (const color of [0x00ff00, 0xff0000]) {
@@ -61,7 +257,7 @@ async function bakedSun() {
     }
     render.setQuality("high");
     const sample = async (name: string, distance: number) => {
-      s.app.get(LocalCamera).setRange3D(camera, {
+      s.app.get(LocalCamera).presentation.setRange3D(camera, {
         far: 100,
         horizonStart: 80,
         horizonEnd: 100,
@@ -91,6 +287,18 @@ async function bakedSun() {
         mid[0]![0]! < lit[0]! - 20,
       { far, mid, near },
     );
+    const roof = world.spawn();
+    addTransform3D(world, roof, { x: -2, y: 1, scaleX: 2, scaleY: 0.2, scaleZ: 2 });
+    world.add(roof, Primitive3D, { kind: "box", castShadow: true });
+    world.add(roof, VisibilityRange3D, { shadowOnly: true });
+    const liveRoof = await sample("live", 16);
+    const overlap = await sample("overlap", 12);
+    check(
+      "a roof in both shadow maps stays fully shaded at the midpoint of the fade",
+      close(liveRoof, [shaded, lit]) && close(overlap, [shaded, lit]),
+      { liveRoof, overlap, shaded },
+    );
+    world.destroyImmediate(roof);
     render.setQuality("low");
     const low = await sample("low", 16);
     world.set(camera, Environment3D, { shadows: false });
@@ -443,7 +651,7 @@ async function views() {
       });
       world.add(camera, Sky3D, { image, intensity: index ? 1 : 0.5 });
       world.add(camera, Fog3D, { mode: "combined", density: 0.0036, start: 34, falloff: 0.019 });
-      world.add(camera, Environment3D, { image });
+      world.add(camera, Environment3D, { image, toneMapping: "linear" });
       const room = world.spawn();
       rooms.push(room);
       addTransform3D(world, room, { x: center, scaleX: 5, scaleY: 2, scaleZ: 2 });

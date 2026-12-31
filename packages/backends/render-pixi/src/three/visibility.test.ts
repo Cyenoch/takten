@@ -53,7 +53,6 @@ test("a collapsing room cannot hide a receiver until its displayed box recovers"
   mesh.scale.setScalar(2);
   mesh.position.z = -4;
   mesh.updateMatrixWorld();
-  const walls = new Map([[wall, mesh]]);
   world.add(zone, Interior3D, {
     left: wall,
     right: wall,
@@ -77,7 +76,9 @@ test("a collapsing room cannot hide a receiver until its displayed box recovers"
     addTransform3D(world, parent, { scaleX });
     addTransform3D(world, zone, { z: -4, qz, qw: Math.sqrt(1 - qz * qz) });
     sky.beginView("high");
-    const hidden = walk(1, view, camera, frustum, sky, walls, () => false);
+    const report = { unsealedInteriors: 0, portalOverflows: 0 };
+    const hidden = walk(1, view, camera, frustum, sky, () => mesh.matrixWorld, report);
+    expect(report.unsealedInteriors).toBe(Number(!valid));
     sky.pack(camera);
     expect(hidden(zone, receiver)).toBe(valid);
     expect(sky.table[0]).toBe(Number(valid));
@@ -103,6 +104,7 @@ test("hard distance and error thresholds override residence while coarsening req
   const camera = new PerspectiveCamera();
   const policy = {
     chunk: NULL_ENTITY,
+    occluder: false,
     zone: NULL_ENTITY,
     base: 2,
     minimumDistance: 5,
@@ -115,6 +117,8 @@ test("hard distance and error thresholds override residence while coarsening req
     near: 0,
     far: 0,
     shadowFar: 0,
+    shadowFade: 0,
+    shadowTolerance: 0,
   };
   let previous: DetailHistory | undefined;
   const advance = (distance: number, height: number) => {

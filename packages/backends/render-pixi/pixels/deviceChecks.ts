@@ -264,6 +264,7 @@ async function lost(graphics3D = false) {
 }
 
 export const DEVICE_SUITES: Record<string, () => Promise<unknown>> = {
+  "spatial-astc": async () => (await import("./spatialAstc")).spatialAstc(),
   "spatial-device": async () => (await import("./spatialDeviceChecks")).spatialDeviceChecks(),
   "spatial-device-recovery": () => lost(true),
   "webgpu-refused": refused,

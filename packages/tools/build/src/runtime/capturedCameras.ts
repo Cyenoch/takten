@@ -1,6 +1,12 @@
 import type { App } from "@takten/core";
 import { mat2d, rectContains, type Rect } from "@takten/math";
-import { showsLayer, viewAt, type RenderApi, type View } from "@takten/render";
+import {
+  showsLayer,
+  viewAt,
+  type RenderApi,
+  type FrameDiagnosticHandle,
+  type View,
+} from "@takten/render";
 import { sceneEntity } from "@takten/scene/runtime";
 import { Transform2D } from "@takten/transform";
 
@@ -27,6 +33,23 @@ export function capturedCameras(render: RenderApi, game: App["world"]) {
     ...(view.kind === "2d" && { matrix: { ...view.matrix } }),
     layerMask: view.layerMask,
   }));
+}
+
+/** Read one observer's submitted frame before a later frame can replace the displayed cameras. */
+export function collectDisplayedFrame(app: App, render: RenderApi, capture: FrameDiagnosticHandle) {
+  const diagnostic = capture.consume();
+  if (!diagnostic)
+    throw new Error(
+      `[render] active Render service (${render.backend}) did not produce a frame diagnostic at step ${app.stepIndex}`,
+    );
+  return {
+    step: app.stepIndex,
+    cameras: capturedCameras(render, app.world),
+    backend: render.diagnosticBackend,
+    deviceGeneration: render.deviceGeneration,
+    pending: render.pending,
+    diagnostic,
+  };
 }
 
 export interface DisplayedFrame {

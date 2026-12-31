@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import process from "node:process";
 import { Worker } from "node:worker_threads";
 import { VisualEffects, type configuredVfxSources } from "@takten/animation/vfx";
+import type { configuredSoundPools } from "@takten/audio";
 import type { AnyAppBuilder, AnyPlugin, Capabilities } from "@takten/core";
 import type { PredictionProfile, configuredPrediction } from "@takten/net";
 import type { configuredParticles } from "@takten/particles";
@@ -33,6 +34,8 @@ export interface Failure {
 
 /** What the module in `configuredGame.ts` notes, where `stack` is that of the call. */
 export interface Seen {
+  readonly soundPools?: readonly (readonly [string, readonly string[]])[];
+  readonly spatialPrograms?: readonly (readonly [string, string])[];
   readonly prediction?: PredictionProfile & { readonly remotePlayers: number };
   readonly geometry3D?: Capabilities["geometry3D"];
   readonly transform3D?: true;
@@ -53,6 +56,9 @@ export interface Seen {
   };
   /** Absent when the game omitted the plugin, false when the chosen client cannot draw it. */
   readonly graphics3D?: boolean;
+  readonly spatialPicking?: true;
+  readonly spatialWebGPU?: true;
+  readonly spatialLdr?: true;
   readonly fxaa?: true;
   readonly smaa?: true;
   readonly entry?: {
@@ -69,6 +75,7 @@ export interface Seen {
     readonly stack: string;
     readonly backend: string;
     readonly ssr?: boolean;
+    readonly ssil?: boolean;
   }[];
   readonly defineShader: readonly {
     readonly stack: string;
@@ -259,6 +266,7 @@ async function configure(): Promise<void> {
       readonly configuredPrediction: typeof configuredPrediction;
       readonly game: GameModule;
       readonly configuredParticles: typeof configuredParticles;
+      readonly configuredSoundPools: typeof configuredSoundPools;
       readonly configuredVfxSources: typeof configuredVfxSources;
       readonly start: GameStart;
       readonly seen: Seen;
@@ -370,6 +378,10 @@ async function configure(): Promise<void> {
     const geometry3D = builder.serviceCapabilities(Physics3D)?.geometry3D;
     if (geometry3D) seen = { ...seen, geometry3D };
     if (builder.has("animation")) seen = { ...seen, animation: true };
+    const pools = code.configuredSoundPools(builder);
+    const particles = code.configuredParticles(builder);
+    if (pools) seen = { ...seen, soundPools: pools };
+    if (particles?.spatial) seen = { ...seen, spatialPrograms: particles.spatial.programs };
     if (builder.has("visualEffects")) {
       const extra = builder.serviceCapabilities(VisualEffects)?.extra;
       const spatial = !!(extra?.["spatial"] && builder.options.presentationEntities);
@@ -380,7 +392,6 @@ async function configure(): Promise<void> {
           ? builder.has(`render-${backend}.particles`)
           : backend && backend !== "headless";
       // The options live in the configured bundle's own plugin registry.
-      const particles = code.configuredParticles(builder);
       const sources = code.configuredVfxSources(builder);
       seen = {
         ...seen,
@@ -413,6 +424,9 @@ async function configure(): Promise<void> {
       seen = {
         ...seen,
         graphics3D: capabilities?.["graphics3D"] === true,
+        ...(capabilities?.["spatialPicking"] && { spatialPicking: true }),
+        ...(capabilities?.["spatialWebGPU"] && { spatialWebGPU: true }),
+        ...(capabilities?.["spatialLdr"] && { spatialLdr: true }),
         ...(capabilities?.["fxaa"] && { fxaa: true }),
         ...(capabilities?.["smaa"] && { smaa: true }),
       };

@@ -1,10 +1,11 @@
 import type { EntityId } from "@takten/ecs";
 import { createDataAssets, DataReader, type DataFiles } from "@takten/assets";
-import type { AnyAppBuilder, App, Plugin } from "@takten/core";
+import type { AnyAppBuilder, App, Plugin, FrameInfo } from "@takten/core";
 import { Render } from "@takten/render";
 
 import { DEFAULT_BUDGETS, ParticleBudget, type ParticleBudgets } from "./budget";
-import { ParticleEmitter, SimParticles } from "./components";
+import type { SpatialParticleApi, SpatialParticleFactory } from "./spatial";
+import { ParticleEmitter3D, ParticleEmitter, SimParticles } from "./components";
 import {
   effectNameOf,
   readEffect,
@@ -27,7 +28,7 @@ import type { CompiledParticleProgram } from "./program/compile";
 
 export { Particles };
 
-export interface ParticlesApi {
+export interface ParticlesApi extends SpatialParticleApi {
   /** True while the renderer has a qualified spatial compute device. */
   readonly computeAvailable: boolean;
   /** Check a composed layer without allocating device buffers or starting playback. */
@@ -50,6 +51,10 @@ export interface ParticlesApi {
   prepareControl(effect: number): (copies: readonly BurstOptions[]) => ControlledBurst;
   /** Apply pending samples and update costs between timeline boundaries. Ordinary playback waits for the frame. */
   flushControls(): void;
+  /** Share VFX window boundaries with ordinary spatial effects before each admission pass. */
+  readonly beginSpatialFrame?: (
+    frame: FrameInfo,
+  ) => (real: number, scaled: number, last: boolean) => void;
   /**
    * For editors: shows another version of an effect file, such as one with unsaved changes. Emitters that play it
    * go on as if they had always played this one. Rejects, and changes nothing, if the effect is not valid.
@@ -80,6 +85,7 @@ export type ParticleEffectsInput =
   Readonly<Record<string, ParticleEffectDef>> | readonly DefinedParticleEffect[];
 
 export interface ParticlesPluginOptions {
+  readonly spatial?: SpatialParticleFactory;
   /** Loads `.particle.json` effect files. Without it only TypeScript recipes (`defineEffect` / `inline`) work. */
   readonly platform?: DataFiles;
   /** Register recipes synchronously at startup. Request their textures and children on first use. */
@@ -107,7 +113,7 @@ export function configuredParticles(builder: AnyAppBuilder): ParticlesPluginOpti
 export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
   return {
     name: "particles",
-    requires: ["transform", "assets"],
+    requires: options.spatial ? ["transform", "assets", "transform3D"] : ["transform", "assets"],
     build(b) {
       configurations.set(b, options);
       const views: ParticleView[] = [];
@@ -116,13 +122,28 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
       let clear: ParticlesApi["clear"] = () => {};
       let play: ParticlesApi["play"] = () => true;
       let shots: ReturnType<typeof createShots>;
+      let spatial: ReturnType<SpatialParticleFactory> | undefined;
+      function spatialApi() {
+        if (!spatial)
+          throw new Error(
+            "[particles] configure particlesPlugin({ spatial: spatialParticles(recipes) }) first",
+          );
+        return spatial;
+      }
       let flushControls: ParticlesApi["flushControls"];
+      let coordinated: FrameInfo | undefined;
+      let pendingStepDt = 0;
       // Without the check on `inline`, which effects in files may give curve files to. Set before systems are made.
       let loaded: ParticleEffects | undefined;
 
       b.component(ParticleEmitter, SimParticles).event(PlayEffect);
+      if (options.spatial) {
+        if (b.has("transform3D.simulation")) b.component(ParticleEmitter3D);
+        else b.presentationComponent(ParticleEmitter3D);
+      }
       // The simulation uses the effects only, which never change once they are there, except in an editor.
       provideParticles(b, (app, assets) => {
+        spatial = options.spatial?.(app, () => shots.programScene(), options.budget);
         // Without a renderer nothing loads images, and nothing needs them. It may start after the first effects.
         const isDrawn = app.plugins.includes("render");
         /** Which call of `replaceEffect` each file is from. */
@@ -270,6 +291,9 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
               return check ? check(program) : "particle compute device unavailable";
             },
             programScene: () => shots.programScene(),
+            prepareEffect3D: (...args) => spatialApi().prepareEffect3D(...args),
+            effect3D: (name) => spatialApi().effect3D(name),
+            burst3D: (...args) => spatialApi().burst3D(...args),
             bindProgram: (output) => shots.bindProgram(output),
             compute: (program, options) => shots.compute(program, options),
             effects,
@@ -278,6 +302,14 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
             control: (effect, copies) => shots.prepareControl(effect)(copies),
             prepareControl: (effect) => shots.prepareControl(effect),
             flushControls: () => flushControls(),
+            beginSpatialFrame:
+              spatial &&
+              ((frame) => {
+                coordinated = frame;
+                return spatial!.beginFrame(
+                  pendingStepDt ? { ...frame, dt: pendingStepDt, realDt: pendingStepDt } : frame,
+                );
+              }),
             play: (emitter, seconds) => play(emitter, seconds),
             clear: (emitter) => clear(emitter),
             onClear(listener) {
@@ -302,6 +334,7 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
         const budget = new ParticleBudget(
           { ...DEFAULT_BUDGETS, ...options.budget },
           () => render?.quality ?? "high",
+          render?.effectUsage,
         );
         app.registerBudget("particles", "particles", "count", budget.particleCapacity, () => ({
           used: budget.usedParticles,
@@ -318,6 +351,7 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           for (const listener of listeners) listener(entity);
         });
         shots = createShots(app, shared);
+
         const simViews = createSimViews(app, effects);
         // Controls can change between rendered frames. Count live owners, including hidden children.
         const begin = () =>
@@ -330,12 +364,13 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           begin();
           shots.flushControls();
         };
-        let pendingStepDt = 0;
         play = emitters.play;
         clear = (emitter) => {
           emitters.clear(emitter);
           if (emitter !== undefined) return;
+          spatial?.clear();
           shots.clear();
+          begin();
           if (render) render.effectUsage.trailPoints = 0;
           views.length = 0;
           for (const listener of clearListeners) listener();
@@ -357,7 +392,18 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           pendingStepDt = 0;
           begin();
           views.length = 0;
+          if (spatial && coordinated !== rawFrame) {
+            const sample = spatial.beginFrame(frame);
+            if (app.executionPhase === "playing") {
+              app.time.forEachFramePart((real, scaled, last) => {
+                sample(real, scaled, last);
+                if (!last) shots.flushControls();
+              });
+            } else sample(frame.realDt, frame.dt, true);
+          }
+          coordinated = undefined;
           shots.update(frame, views);
+          spatial?.finish();
           emitters.update(frame, views);
           simViews(frame, views);
           if (render) render.effectUsage.trailPoints = budget.trailPoints;

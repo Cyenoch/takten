@@ -3,6 +3,7 @@ import {
   evaluateVoxel,
   readVoxel,
   selectVoxel,
+  voxelColor,
   voxelBounds,
   voxelStamp,
   voxelStampMapping,
@@ -108,7 +109,7 @@ export function Motif({
           return (
             <FieldRow key={id}>
               <div {...stylex.props(styles.line)}>
-                <span {...stylex.props(styles.swatch(motif.palette[id]!))} />
+                <span {...stylex.props(styles.swatch(voxelColor(motif.palette[id]!)))} />
                 <FieldLabel>{id}</FieldLabel>
               </div>
               <Select

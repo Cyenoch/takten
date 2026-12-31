@@ -3,22 +3,27 @@ import {
   type Camera,
   type InterleavedBufferAttribute,
   InstancedMesh,
+  Matrix4,
   type Material,
   Mesh,
   type MeshStandardMaterial,
   type Object3D,
   SkinnedMesh,
+  Sphere,
   type Texture,
 } from "three";
 import { cutSample } from "./cutaway";
 import { contactSamples, landscapeSamples, touchesField } from "./landscape";
 import type { Drawable } from "./instances";
 import { textureStorage } from "./modelTextures";
+import { crowds } from "./crowd";
+import { geometryBatches } from "./geometryBatch";
 import { usesShadowProgram, type ProgramBinding } from "./programs";
 
 // Pixi images can be decoded into the same GPU attachment more than once.
 // Three's upload version alone cannot distinguish these successful conversions.
 const imageRevisions = new WeakMap<Texture, number>();
+const instance = new Matrix4();
 let nextImageRevision = 0;
 
 export function publishCoverage(texture: Texture, dynamic: boolean) {
@@ -75,7 +80,7 @@ class Coverage {
     } else if ("isVideoTexture" in owner || "isExternalTexture" in owner) this.animated = true;
   }
 
-  private surface(source: Material, instances: boolean, mesh: Mesh) {
+  private surface(source: Material, instances: boolean, mesh: Mesh, variant = source) {
     const material = source as MeshStandardMaterial;
     this.write(source.visible);
     this.write(source.side);
@@ -95,8 +100,8 @@ class Coverage {
       this.write(material.displacementScale);
       this.write(material.displacementBias);
     }
-    const cut = cutSample.get(source);
-    const landscape = landscapeSamples.get(source);
+    const cut = cutSample.get(variant);
+    const landscape = landscapeSamples.get(variant);
     const plant = landscape?.foliage;
     if (plant) {
       const { motion, mask, wind, field, eye, origin } = plant;
@@ -122,7 +127,7 @@ class Coverage {
         this.write(origin.y);
       }
     }
-    this.write(landscape?.detail?.x);
+    this.write(landscape?.caster?.x ?? landscape?.detail?.x);
     if (cut?.edge.w) {
       this.numbers(cut.projection.elements);
       for (const vector of [cut.circle, cut.raster, cut.edge]) {
@@ -172,7 +177,14 @@ class Coverage {
     }
   }
 
-  update(mesh: Mesh, draw: Drawable, camera: Camera, width: number, height: number) {
+  update(
+    mesh: Mesh,
+    draw: Drawable,
+    camera: Camera,
+    width: number,
+    height: number,
+    variant?: Material,
+  ) {
     this.cursor = 0;
     this.animated = false;
     const { geometry, material } = mesh;
@@ -181,13 +193,21 @@ class Coverage {
     this.write(draw.root.userData.entity);
     this.write(mesh.frustumCulled);
     this.write(geometry);
-    this.write(geometry.drawRange.start);
-    this.write(geometry.drawRange.count);
-    this.buffer(geometry.index);
+    const packed = geometryBatches.get(mesh);
+    // A different view can compact a different subset without changing a single caster.
+    if (packed) {
+      this.write(packed.revision);
+      this.numbers(mesh.userData.entities);
+    } else {
+      this.write(geometry.drawRange.start);
+      this.write(geometry.drawRange.count);
+      this.buffer(geometry.index);
+    }
     for (const name in geometry.attributes)
       if (name !== "color") this.buffer(geometry.attributes[name]);
     this.numbers(mesh.matrixWorld.elements);
     if (mesh instanceof InstancedMesh) {
+      this.write(crowds.get(mesh)?.revision);
       this.write(mesh.count);
       this.buffer(mesh.instanceMatrix);
       this.image(mesh.morphTexture);
@@ -212,13 +232,17 @@ class Coverage {
         this.write(group.materialIndex);
       }
       for (const slot of material) this.surface(slot, instances, mesh);
-    } else this.surface(material, instances, mesh);
+    } else this.surface(material, instances, mesh, variant);
     // An opaque program without discard can animate its color without changing depth.
     const binding = draw.surface;
     const managed =
       binding && "program" in binding && (draw.root === mesh || draw.targets?.includes(mesh));
     const procedural =
-      managed && usesShadowProgram(binding.program.shader.spatial, binding.material.alphaTest > 0);
+      managed &&
+      usesShadowProgram(
+        binding.program.shader.spatial,
+        binding.material.alphaHash || binding.material.alphaTest > 0,
+      );
     if (procedural) this.program(binding, camera, width, height);
     const color = geometry.attributes.color;
     if (color) {
@@ -229,7 +253,8 @@ class Coverage {
         color.itemSize === 4 &&
         (!managed ||
           Array.isArray(material) ||
-          (binding.program.vertexColors && binding.material.alphaTest > 0));
+          (binding.program.vertexColors &&
+            (binding.material.alphaHash || binding.material.alphaTest > 0)));
       if (vertexTint || vertexAlpha) this.buffer(color);
     }
     const dirty = this.changed || this.animated || this.cursor !== this.values.length;
@@ -243,6 +268,8 @@ class Coverage {
 
 export interface Caster {
   readonly mesh: Mesh;
+  /** Revisions belong to the original occurrences even when a batch splits or merges. */
+  rows?: { revision: number; bounds: Sphere }[];
   root: Object3D;
   revision: number;
   stationary: boolean;
@@ -258,20 +285,66 @@ export class CasterInputs {
   private width = 0;
   private height = 0;
 
-  private readonly visit = (mesh: Object3D) => {
-    if (!(mesh instanceof Mesh) || !mesh.castShadow || !(mesh.layers.mask & 3)) return;
-    const { material } = mesh;
-    if (Array.isArray(material) ? !material.some((m) => m.visible) : !material.visible) return;
-    const draw = this.draw!;
+  private record(mesh: Mesh, draw: Drawable) {
     let caster = this.records.get(mesh);
     if (!caster) {
       caster = { mesh, root: draw.root, revision: 0, stationary: false, coverage: new Coverage() };
       this.records.set(mesh, caster);
     }
-    if (caster.coverage.update(mesh, draw, this.camera!, this.width, this.height))
-      caster.revision = ++this.revision;
     caster.root = draw.root;
+    return caster;
+  }
+
+  private sample(mesh: Mesh, draw: Drawable, variant?: Material) {
+    const caster = this.record(mesh, draw);
+    if (caster.coverage.update(mesh, draw, this.camera!, this.width, this.height, variant))
+      caster.revision = ++this.revision;
     caster.stationary = caster.coverage.stationary;
+    return caster;
+  }
+
+  private readonly visit = (mesh: Object3D) => {
+    if (!(mesh instanceof Mesh) || !mesh.castShadow || !(mesh.layers.mask & 3)) return;
+    const { material } = mesh;
+    if (Array.isArray(material) ? !material.some((m) => m.visible) : !material.visible) return;
+    const draw = this.draw!;
+    if (
+      !draw.staticCaster ||
+      !draw.members ||
+      (!(mesh instanceof InstancedMesh) && !geometryBatches.has(mesh)) ||
+      Array.isArray(material)
+    ) {
+      this.members.push(this.sample(mesh, draw));
+      return;
+    }
+    const caster = this.record(mesh, draw);
+    // The batch already versions its instance transforms, coverage and membership.
+    // Revisit the original occurrences only when one of those inputs changes.
+    if (caster.coverage.update(mesh, draw, this.camera!, this.width, this.height)) {
+      const rows = (caster.rows ??= []);
+      rows.length = draw.members.length;
+      caster.stationary = caster.coverage.stationary;
+      if (mesh instanceof InstancedMesh && !mesh.geometry.boundingSphere)
+        mesh.geometry.computeBoundingSphere();
+      for (let i = 0; i < draw.members.length; i++) {
+        const member = draw.members[i]!;
+        const part = this.sample(member.mesh, member.draw, material);
+        const row = (rows[i] ??= { revision: 0, bounds: new Sphere() });
+        row.revision = part.revision;
+        if (mesh instanceof InstancedMesh) {
+          mesh.getMatrixAt(i, instance);
+          row.bounds
+            .copy(mesh.geometry.boundingSphere!)
+            .applyMatrix4(instance)
+            .applyMatrix4(mesh.matrixWorld);
+        } else {
+          const source = member.mesh.geometry;
+          if (!source.boundingSphere) source.computeBoundingSphere();
+          row.bounds.copy(source.boundingSphere!).applyMatrix4(member.mesh.matrixWorld);
+        }
+        caster.stationary &&= part.stationary;
+      }
+    }
     this.members.push(caster);
   };
 

@@ -1,38 +1,48 @@
 import { camera3D } from "@takten/camera";
 import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
-import type { Heightfield3D } from "@takten/math";
 import { Render, registerSpatialPointSampler3D, type SurfaceProgram } from "@takten/render";
 import { transform3D } from "@takten/transform";
 
 import {
   Cutaway3D,
   Decal3D,
+  Ink3D,
+  Silhouette3D,
+  WeatherSurface3D,
   Outline3D,
   SurfaceOverride3D,
   Terrain3D,
+  TerrainSurface3D,
   VisibilityRange3D,
   Interior3D,
   Opening3D,
   Fog3D,
   Sky3D,
+  ReflectionProbe3D,
   Billboard3D,
   Environment3D,
   Light3D,
   Model3D,
   ModelAnimation3D,
   Primitive3D,
+  PlanarReflection3D,
+  Water3D,
+  WaterDisturber3D,
   Surface3D,
 } from "./components";
 import { ModelClock3D, presentationClocks, simulationClocks } from "./playback";
 import { graphics3DPointSampler } from "./pose";
 import { LightProbeVolume3D, registerLightProbes } from "./probes";
 import { Foliage3D, FoliageBender3D } from "./foliage";
-import { registerTerrainMaterial3D, TerrainSurface3D } from "./terrainSurface";
+import { registerTerrainMaterial3D } from "./terrainSurface";
+import type { TerrainField } from "./terrain";
+import { registerVertexAnimations } from "./vertexAnimation";
 
 export * from "./components";
 export * from "./foliage";
+export * from "./visibility";
 export * from "./landscapeShaders";
-export { TerrainSurface3D, prepareTerrainMaterial3D } from "./terrainSurface";
+export { prepareTerrainMaterial3D } from "./terrainSurface";
 export {
   compareDecals3D,
   linearColorChannels3D,
@@ -50,32 +60,48 @@ export {
   LightProbeView3D,
   lightProbeLimits,
   probeReference,
+  probeWorld3D,
   type LightProbePlacement3D,
   beginLightProbeLoad,
   replaceLightProbeSource,
   tryLightProbeSource,
 } from "./probes";
 export * from "./probesData";
+export {
+  encodeVertexAnimation3D,
+  readVertexAnimation3D,
+  tryVertexAnimation3D,
+  type VertexAnimation3D,
+  type VertexAnimationClip3D,
+  type VertexAnimationPart3D,
+} from "./vertexAnimation";
 export { IndoorSky3D } from "./indoor";
 export { volumeInverse } from "./volumeFrustum";
 export * from "./surface";
 export { decalPose3D } from "./decalPose";
-export { readTerrain, terrainPlacements, terrainShape } from "./terrain";
+export {
+  readTerrain,
+  terrainDensity,
+  terrainPlacements,
+  terrainShape,
+  type TerrainField,
+} from "./terrain";
 export { SpatialMaterials } from "./spatialMaterials";
 export * from "./particles";
 export * from "./particleBudget";
 export * from "./weather";
 export * from "./weatherSurface";
 export * from "./shore";
+export { waterWaves3D } from "./waves";
 export * from "./precipitation";
 export * from "./weatherTracks";
 export { CutawayFoci } from "./cutaway";
 export { OutlineSelection3D, type OutlineStyle3D } from "./outlines";
 export { modelClipTime, sampleModelAnimation3D, type ModelSample3D } from "./playback";
 
-const fields = new WeakMap<App, Map<string, Heightfield3D>>();
+const fields = new WeakMap<App, Map<string, TerrainField>>();
 /** Look up an optional survey before a scene has supplied its terrain. */
-export function tryTerrainSource(app: App, name: string): Heightfield3D | undefined {
+export function tryTerrainSource(app: App, name: string): TerrainField | undefined {
   return fields.get(app)?.get(name);
 }
 
@@ -89,7 +115,7 @@ export function terrainSource(app: App, name: string) {
 export function replaceTerrainSource(
   app: App,
   name: string,
-  field: Heightfield3D | undefined,
+  field: TerrainField | undefined,
 ): void {
   const sources = fields.get(app);
   if (!sources) throw new Error("[graphics3D] register graphics3D before replacing " + name);
@@ -103,13 +129,16 @@ export function graphics3D({
   terrain,
   terrainMaterial,
   probes,
+  vertexAnimations,
 }: {
   storage?: "simulation" | "presentation";
-  terrain?: Readonly<Record<string, Heightfield3D>>;
+  terrain?: Readonly<Record<string, TerrainField>>;
   /** Managed opaque surface shared by TerrainSurface3D placements. */
   terrainMaterial?: SurfaceProgram;
   /** Named baked volumes in local metres. Components supply the displayed placement. */
   probes?: Readonly<Record<string, Uint8Array>>;
+  /** Baked clips keyed by logical model path. Ranged placements opt in with minimumDistance. */
+  vertexAnimations?: Readonly<Record<string, Uint8Array>>;
 } = {}): Plugin {
   return {
     name: "graphics3D",
@@ -121,9 +150,15 @@ export function graphics3D({
       b.use(transform3D({ storage })).use(camera3D({ storage }));
       const components = [
         Primitive3D,
+        PlanarReflection3D,
+        Water3D,
+        WaterDisturber3D,
         Billboard3D,
         Model3D,
         Outline3D,
+        Silhouette3D,
+        Ink3D,
+        WeatherSurface3D,
         Surface3D,
         Cutaway3D,
         Decal3D,
@@ -150,11 +185,13 @@ export function graphics3D({
         LightProbeVolume3D,
         Fog3D,
         Sky3D,
+        ReflectionProbe3D,
       );
       b.startup((app) => {
         fields.set(app, new Map(Object.entries(terrain ?? {})));
         if (terrainMaterial) registerTerrainMaterial3D(app, terrainMaterial);
         registerLightProbes(app, probes);
+        registerVertexAnimations(app, vertexAnimations);
         registerSpatialPointSampler3D(app.world, graphics3DPointSampler);
         if (app.hasPresentation) {
           registerSpatialPointSampler3D(app.presentation, graphics3DPointSampler);

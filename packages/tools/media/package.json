@@ -42,6 +42,10 @@
       "types": "./src/maps/plugin.ts",
       "default": "./src/maps/plugin.ts"
     },
+    "./luts": {
+      "types": "./src/luts.ts",
+      "default": "./src/luts.ts"
+    },
     "./textures": {
       "types": "./src/textures/plugin.ts",
       "default": "./src/textures/plugin.ts"

@@ -1,14 +1,17 @@
 import {
   summarizeRenderDiagnostic,
-  type GpuTimingUnavailableReason,
   type RenderPassRecord,
   type RenderStats,
   type SpatialLightingCost,
+  type SpatialGpuStage,
+  type SpatialOcclusionDiagnostic,
+  type GpuTimingSample,
   type PhysicalResourceLedger,
 } from "@takten/render";
 import { Texture, type TextureSource, type WebGLRenderer, type WebGPURenderer } from "pixi.js";
 
 import type { PassTimestampRange } from "./diagnostics";
+import { glTimer, type GlTimerExtension } from "./gpuCaps";
 import { textureUploadOwners } from "./textures";
 
 export { summarizeRenderDiagnostic };
@@ -46,11 +49,8 @@ function pixelBytes(
   return pixels * channels * (type === gl.FLOAT ? 4 : type === gl.HALF_FLOAT ? 2 : 1);
 }
 
-export interface TimestampReadResult {
-  readonly gpuMs?: number;
+export interface TimestampReadResult extends Omit<GpuTimingSample, "frame" | "deviceGeneration"> {
   readonly disjoint?: boolean;
-  readonly unavailable?: GpuTimingUnavailableReason;
-  readonly passGpuMs?: ReadonlyMap<number, number>;
   readonly shadowGpuMs?: ReadonlyMap<Readonly<SpatialLightingCost>, number>;
 }
 
@@ -111,6 +111,13 @@ export abstract class FrameCounter {
     return false;
   }
 
+  computeDescriptor?(): GPUComputePassDescriptor;
+  recordOcclusion?(source: GPUBuffer, report: SpatialOcclusionDiagnostic): void;
+  get hasOcclusionResults(): boolean {
+    return false;
+  }
+  beginTimedPass?(): number;
+  endTimedPass?(): number;
   currentTimestampSlot?(): number;
   beginTimestamps?(): void;
   finishTimestamps?(): void;
@@ -193,13 +200,79 @@ export abstract class FrameCounter {
   }
 }
 
-interface ExtDisjointTimerQueryWebGL2 {
-  readonly TIME_ELAPSED_EXT: number;
-  readonly GPU_DISJOINT_EXT: number;
+export const TIMESTAMP_FRAMES = 3;
+
+export function timestampResults(
+  slotCount: number,
+  durationMs: (slots: number[]) => number,
+  passes: RenderPassRecord[],
+  ranges: readonly PassTimestampRange[],
+): TimestampReadResult {
+  const frameSlots: number[] = [];
+  const byPass = new Map<number | SpatialLightingCost, number[]>();
+  const stages = new Map<number, Map<SpatialGpuStage, number[]>>();
+  for (const range of ranges) {
+    const key = "shadow" in range ? range.shadow : range.passIndex;
+    if (typeof key === "number" && !passes[key]) continue;
+    let slots: number[];
+    if ("stage" in range && range.stage) {
+      let view = stages.get(range.passIndex);
+      if (!view) stages.set(range.passIndex, (view = new Map()));
+      slots = view.get(range.stage) ?? [];
+      view.set(range.stage, slots);
+    } else {
+      slots = byPass.get(key) ?? [];
+      byPass.set(key, slots);
+    }
+    for (let slot = range.startSlot; slot < range.endSlot && slot < slotCount; slot++) {
+      slots.push(slot);
+      if (typeof key === "number" && !("stage" in range)) frameSlots.push(slot);
+    }
+  }
+  const passGpuMs = new Map<number, number>();
+  const shadowGpuMs = new Map<SpatialLightingCost, number>();
+  for (const [key, slots] of byPass) {
+    const ms = durationMs(slots);
+    if (typeof key === "number") passGpuMs.set(key, ms);
+    else shadowGpuMs.set(key, ms);
+  }
+  const stageGpuMs = new Map<number, Partial<Record<SpatialGpuStage, number>>>();
+  for (const [index, stage] of stages) {
+    const timings: Partial<Record<SpatialGpuStage, number>> = {};
+    // A single Three color submission can encode shadow, reflection and transparent
+    // passes of its own. Only charge its remaining native intervals to opaque work.
+    const opaque = stage.get("opaque");
+    if (opaque) {
+      const nested = new Set<number>();
+      for (const [name, slots] of stage) {
+        if (name !== "opaque") for (const slot of slots) nested.add(slot);
+      }
+      stage.set(
+        "opaque",
+        opaque.filter((slot) => !nested.has(slot)),
+      );
+    }
+    for (const [name, slots] of stage) {
+      if (slots.length) timings[name] = durationMs(slots);
+    }
+    stageGpuMs.set(index, timings);
+  }
+  return {
+    gpuMs: durationMs(frameSlots),
+    passGpuMs,
+    ...(shadowGpuMs.size && { shadowGpuMs }),
+    ...(stageGpuMs.size && { stageGpuMs }),
+  };
 }
 
-const MAX_PENDING_GL_QUERIES = 600;
 const MAX_GL_ASYNC_POLLS = 60;
+
+// The WEBGL_multi_draw extension bypasses the four core context draw methods.
+const multiDrawCounters = new WeakMap<WebGLRenderingContext, GlFrameCounter>();
+
+export function recordMultiDraw(context: WebGLRenderingContext, count: number) {
+  multiDrawCounters.get(context)?.multiDraw(count);
+}
 
 export class GlFrameCounter extends FrameCounter {
   private readonly gl: WebGL2RenderingContext;
@@ -208,14 +281,17 @@ export class GlFrameCounter extends FrameCounter {
   /** `undefined` until something is drawn. */
   private drawnInto: WebGLFramebuffer | null | undefined;
   private timerExtChecked = false;
-  private timerExt: ExtDisjointTimerQueryWebGL2 | null = null;
+  private timerExt: GlTimerExtension | null = null;
   private activeQuery: WebGLQuery | null = null;
-  private endedQuery: WebGLQuery | null = null;
+  private queries: WebGLQuery[] = [];
+  private skipped?: "busy_skipped" | "incomplete";
   private stopped = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingQueries: {
     readonly frameSeq: number;
-    readonly query: WebGLQuery;
+    readonly queries: WebGLQuery[];
+    readonly passes: RenderPassRecord[];
+    readonly ranges: readonly PassTimestampRange[];
     readonly onComplete: (result: TimestampReadResult) => void;
     polls: number;
   }[] = [];
@@ -224,6 +300,7 @@ export class GlFrameCounter extends FrameCounter {
     super(renderer);
     const { gl } = renderer;
     this.gl = gl;
+    multiDrawCounters.set(gl, this);
     this.before(gl, "drawArrays", (mode, _first, count) => this.drew(mode, count));
     this.before(gl, "drawElements", (mode, count) => this.drew(mode, count));
     this.before(gl, "drawArraysInstanced", (mode, _first, count, n) => this.drew(mode, count, n));
@@ -295,20 +372,13 @@ export class GlFrameCounter extends FrameCounter {
   }
 
   override get hasPendingTimestamps(): boolean {
-    return this.activeQuery !== null || this.endedQuery !== null || this.pendingQueries.length > 0;
+    return this.activeQuery !== null || this.queries.length > 0 || this.pendingQueries.length > 0;
   }
 
-  private resolveTimerExt(): ExtDisjointTimerQueryWebGL2 | null {
+  private resolveTimerExt(): GlTimerExtension | null {
     if (!this.timerExtChecked) {
       this.timerExtChecked = true;
-      try {
-        this.timerExt =
-          (this.gl.getExtension(
-            "EXT_disjoint_timer_query_webgl2",
-          ) as ExtDisjointTimerQueryWebGL2 | null) ?? null;
-      } catch {
-        this.timerExt = null;
-      }
+      this.timerExt = glTimer(this.gl);
       if (this.timerExt) {
         this.timerCanvas = this.renderer.canvas ?? this.gl.canvas;
         this.timerCanvas.addEventListener?.("webglcontextlost", this.onLoss);
@@ -318,51 +388,69 @@ export class GlFrameCounter extends FrameCounter {
   }
 
   override beginTimestamps(): void {
+    this.skipped = undefined;
+    if (this.pendingQueries.length >= TIMESTAMP_FRAMES) {
+      this.skipped = "busy_skipped";
+      return;
+    }
+    // Reading the sticky flag is safe only when no older frame still needs it.
     const ext = this.resolveTimerExt();
-    if (!ext || typeof this.gl.createQuery !== "function") return;
-    const query = this.gl.createQuery();
-    if (!query) return;
-    this.gl.beginQuery(ext.TIME_ELAPSED_EXT, query);
-    this.activeQuery = query;
+    if (ext && !this.pendingQueries.length) this.gl.getParameter(ext.GPU_DISJOINT_EXT);
+    this.beginTimedPass();
+  }
+
+  override beginTimedPass(): number {
+    const ext = this.resolveTimerExt();
+    if (!this.skipped && !this.activeQuery && ext) {
+      const query = this.gl.createQuery();
+      if (query) {
+        this.gl.beginQuery(ext.TIME_ELAPSED_EXT, query);
+        this.activeQuery = query;
+      } else this.skipped = "incomplete";
+    }
+    return this.queries.length;
+  }
+
+  override endTimedPass(): number {
+    if (this.activeQuery && this.timerExt) {
+      this.gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
+      this.queries.push(this.activeQuery);
+      this.activeQuery = null;
+    }
+    return this.queries.length;
+  }
+
+  // TIME_ELAPSED queries cannot nest. Split the enclosing pass at each stage boundary.
+  override currentTimestampSlot(): number {
+    if (!this.activeQuery) return this.queries.length;
+    this.endTimedPass();
+    return this.beginTimedPass();
   }
 
   override finishTimestamps(): void {
-    if (!this.activeQuery || !this.timerExt) return;
-    this.gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
-    this.endedQuery = this.activeQuery;
-    this.activeQuery = null;
+    this.endTimedPass();
   }
 
   override disarmTimestamps(): void {
-    this.finishTimestamps();
-    if (this.endedQuery) {
-      this.gl.deleteQuery(this.endedQuery);
-      this.endedQuery = null;
-    }
+    this.endTimedPass();
+    for (const query of this.queries) this.gl.deleteQuery(query);
+    this.queries.length = 0;
   }
 
   override readTimestamps(
-    _passes: RenderPassRecord[],
-    _ranges: readonly PassTimestampRange[],
+    passes: RenderPassRecord[],
+    ranges: readonly PassTimestampRange[],
     onComplete?: (result: TimestampReadResult) => void,
     frameSeq = -1,
   ): void {
-    const query = this.endedQuery;
-    this.endedQuery = null;
-    if (!query) {
-      onComplete?.({ unavailable: "unsupported" });
+    if (!onComplete || this.skipped || !this.queries.length) {
+      this.disarmTimestamps();
+      onComplete?.({ unavailable: this.skipped ?? "unsupported" });
       return;
     }
-    if (!onComplete) {
-      this.gl.deleteQuery(query);
-      return;
-    }
-    while (this.pendingQueries.length >= MAX_PENDING_GL_QUERIES) {
-      const oldest = this.pendingQueries.shift()!;
-      this.gl.deleteQuery(oldest.query);
-      oldest.onComplete({ unavailable: "expired" });
-    }
-    this.pendingQueries.push({ frameSeq, query, onComplete, polls: 0 });
+    const queries = this.queries;
+    this.queries = [];
+    this.pendingQueries.push({ frameSeq, queries, passes, ranges, onComplete, polls: 0 });
     this.pollPendingQueries();
     if (this.pendingQueries.length > 0) this.scheduleAsyncPoll();
   }
@@ -376,7 +464,7 @@ export class GlFrameCounter extends FrameCounter {
       const entry = this.pendingQueries[i]!;
       if (entry.frameSeq !== frameSeq) continue;
       this.pendingQueries.splice(i, 1);
-      this.gl.deleteQuery(entry.query);
+      for (const query of entry.queries) this.gl.deleteQuery(query);
     }
     if (this.pendingQueries.length === 0) this.clearAsyncPoll();
   }
@@ -387,7 +475,7 @@ export class GlFrameCounter extends FrameCounter {
     const pending = this.pendingQueries.splice(0, this.pendingQueries.length);
     for (let i = 0; i < pending.length; i++) {
       const entry = pending[i]!;
-      this.gl.deleteQuery(entry.query);
+      for (const query of entry.queries) this.gl.deleteQuery(query);
       entry.onComplete({ unavailable: reason });
     }
   }
@@ -396,7 +484,8 @@ export class GlFrameCounter extends FrameCounter {
   // when deleting even an old query from the same canvas is an INVALID_OPERATION.
   private readonly onLoss = () => {
     this.clearAsyncPoll();
-    this.activeQuery = this.endedQuery = null;
+    this.activeQuery = null;
+    this.queries.length = 0;
     this.timerExt = null;
     const pending = this.pendingQueries.splice(0);
     for (const entry of pending) entry.onComplete({ unavailable: "loss" });
@@ -426,34 +515,62 @@ export class GlFrameCounter extends FrameCounter {
       this.clearAsyncPoll();
       return;
     }
+    // Reading the flag clears it. Every outstanding query shares this disjoint interval.
+    if (this.gl.getParameter(ext.GPU_DISJOINT_EXT)) {
+      const pending = this.pendingQueries.splice(0);
+      for (const { queries, onComplete } of pending) {
+        for (const query of queries) this.gl.deleteQuery(query);
+        onComplete({ disjoint: true });
+      }
+      this.clearAsyncPoll();
+      return;
+    }
     for (let i = 0; i < this.pendingQueries.length;) {
       const entry = this.pendingQueries[i]!;
-      const available = this.gl.getQueryParameter(entry.query, this.gl.QUERY_RESULT_AVAILABLE);
-      if (!available) {
-        if (fromTimer && ++entry.polls >= MAX_GL_ASYNC_POLLS) {
-          this.pendingQueries.splice(i, 1);
-          this.gl.deleteQuery(entry.query);
-          entry.onComplete({ unavailable: "expired" });
-          continue;
-        }
+      const { queries, passes, ranges } = entry;
+      const available = queries.every((query) =>
+        this.gl.getQueryParameter(query, this.gl.QUERY_RESULT_AVAILABLE),
+      );
+      if (!available && (!fromTimer || ++entry.polls < MAX_GL_ASYNC_POLLS)) {
         i++;
         continue;
       }
-      const disjoint = Boolean(this.gl.getParameter(ext.GPU_DISJOINT_EXT));
-      const elapsedNs = Number(this.gl.getQueryParameter(entry.query, this.gl.QUERY_RESULT));
-      this.gl.deleteQuery(entry.query);
       this.pendingQueries.splice(i, 1);
-      if (disjoint) entry.onComplete({ disjoint: true });
-      else entry.onComplete({ gpuMs: elapsedNs / 1_000_000 });
+      let result: TimestampReadResult = { unavailable: "expired" };
+      if (available) {
+        // WebGL reports disjoint elapsed times in nanoseconds. Nested ranges can share a query.
+        const elapsed = queries.map((query) =>
+          Number(this.gl.getQueryParameter(query, this.gl.QUERY_RESULT)),
+        );
+        result = ranges.length
+          ? timestampResults(
+              elapsed.length,
+              (slots) => {
+                let ns = 0;
+                for (const slot of new Set(slots)) ns += elapsed[slot]!;
+                return ns / 1_000_000;
+              },
+              passes,
+              ranges,
+            )
+          : { gpuMs: elapsed.reduce((total, ns) => total + ns, 0) / 1_000_000 };
+      }
+      for (const query of queries) this.gl.deleteQuery(query);
+      entry.onComplete(result);
     }
     if (this.pendingQueries.length === 0) this.clearAsyncPoll();
   }
 
   override stop(): void {
     this.stopped = true;
+    multiDrawCounters.delete(this.gl);
     this.timerCanvas?.removeEventListener?.("webglcontextlost", this.onLoss);
     this.cancelAllTimestamps("interrupted");
     super.stop();
+  }
+
+  multiDraw(count: number) {
+    this.drew(this.gl.TRIANGLES, count);
   }
 
   private drew(mode: number, vertices: number, instances = 1): void {

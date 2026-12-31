@@ -240,7 +240,7 @@ async function post() {
   s.frame();
   const halfLight = (await s.pixels()).at(300, 225);
   const linear = gpuCaps(s.pixi.renderer()!, "web").halfFloatTargets;
-  const expected = Math.round(255 * 0.5 ** (linear ? 1 / 2.2 : 1));
+  const expected = linear ? 188 : 128;
   check("colour: one stop down halves the light", Math.abs(halfLight[0]! - expected) <= 1, {
     halfLight,
     expected,
@@ -1444,23 +1444,20 @@ const hable = (x: number) => {
   return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
 };
 
-/** The curves of postShaders.ts, for one channel in 0 to 1. */
+/** Reference curves for a neutral patch in linear light. */
 const CURVES: Record<number, (c: number) => number> = {
   [Tonemap.None]: (c) => c,
-  [Tonemap.Reinhard]: (c) => {
-    const l = c ** 2.2;
-    return ((l * (1 + l / 16)) / (1 + l)) ** (1 / 2.2);
-  },
+  [Tonemap.Reinhard]: (c) => (c * (1 + c / 16)) / (1 + c),
   [Tonemap.Aces]: (c) => {
-    const l = c ** 2.2 * 0.6;
+    const l = c * 0.6;
     const t = (l * (2.51 * l + 0.03)) / (l * (2.43 * l + 0.59) + 0.14);
-    return Math.min(1, Math.max(0, t)) ** (1 / 2.2);
+    return Math.min(1, Math.max(0, t));
   },
-  [Tonemap.Filmic]: (c) => (hable(2 * c ** 2.2) / hable(2 * 4)) ** (1 / 2.2),
+  [Tonemap.Filmic]: (c) => hable(2 * c) / hable(2 * 4),
   [Tonemap.AgX]: (c) => {
-    const x = (Math.log2(c ** 2.2) + 12.47393) / 16.5;
+    const x = (Math.log2(c) + 12.47393) / 16.5;
     const powers = [-0.00232, 0.1191, 0.4298, -6.868, 31.96, -40.14, 15.5];
-    return powers.reduce((sum, k, i) => sum + k * x ** i, 0);
+    return powers.reduce((sum, k, i) => sum + k * x ** i, 0) ** 2.2;
   },
 };
 
@@ -1499,11 +1496,11 @@ async function tonemaps() {
       s.frame();
       const p = await s.pixels();
       const got = [p.at(100, 150), p.at(300, 150)];
-      // CURVES accepts encoded colors. On a linear HDR target the renderer
-      // doubles the decoded light, equivalent to a 2^(1/2.2) encoded gain.
-      const gain = tier === "high" && hdr ? 2 ** (1 / 2.2) : 2;
+      const linear = tier === "high" && hdr;
       const want = [0x40, 0xff].map((v) => {
-        const c = Math.round(Math.min(1, curve((v / 255) * gain)) * 255);
+        const input = (v / 255) * (linear ? 1 : 2);
+        const mapped = curve(((input + 0.055) / 1.055) ** 2.4 * (linear ? 2 : 1));
+        const c = Math.round(Math.min(1, 1.055 * mapped ** (1 / 2.4) - 0.055) * 255);
         return [c, c, c];
       });
       check(`${tier} tonemap ${tonemap}: brightness above 1 follows its curve`, close(got, want), {

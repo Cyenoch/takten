@@ -1,6 +1,10 @@
 import { ExternalSource, Texture, type WebGLRenderer as PixiRenderer } from "pixi.js";
+import { FluidVolumes } from "../fields/volumeView";
+import { volumeGL } from "../fields/volumeGL";
 import {
   ClampToEdgeWrapping,
+  FloatType,
+  HalfFloatType,
   LessEqualDepth,
   RedFormat,
   UnsignedByteType,
@@ -18,7 +22,6 @@ import {
   type IUniform,
   NoBlending,
   PCFShadowMap,
-  PMREMGenerator,
   ShaderMaterial,
   MeshStandardMaterial,
   WebGLRenderer,
@@ -31,16 +34,61 @@ import { WebGLContextLost, type RendererOptions } from "../device";
 import { gpuCaps, webGLReversedDepth } from "../gpuCaps";
 import { spatialDepthGLSL, spatialDepthTexture } from "./depth";
 import { edgeShadowGL } from "./edgeShadow";
+import { InkUniforms } from "./ink";
+import { inkGL } from "./inkGL";
+import { environmentFilterGL } from "./environmentGL";
+import { environmentPassGL, supportsAerialVolumeGL } from "./environmentPassGL";
 import { outlineGL } from "./outlinesGL";
 import { surfaceSettings, surfaceUV, type DeviceProgram } from "./programs";
-import { captureBeforeTransparency, spatialDevice, type SpatialDevice } from "./device";
+import { spatialDevice, toneMappings, type SpatialDevice } from "./device";
+import { splitGL } from "./transparencyGL";
+import { OpaquePyramid } from "./pyramid";
+import { opaqueFilterGL } from "./pyramidGL";
+import { framebufferSnapshot } from "./blend";
 import { surfaceGL } from "./visibilityGL";
+import { ScatteringPass } from "./scattering";
+import { scatterFilterGL } from "./scatteringGL";
 import { shadowPrograms } from "./casterPass";
+import { interpolateMaskAlphaGL } from "./maskGL";
 import { surfaceProgramsGL } from "./localLightsGL";
 import { reflectionsGL } from "./reflectionsGL";
+import { depthReducerGL } from "./hizGL";
+import { SoftwareOcclusion } from "./occlusionGL";
+import { planeGL } from "./waterGL";
+import { ripplesGL } from "./ripplesGL";
+import { indirectGL } from "./indirectGL";
 import { opticsGL } from "./opticsGL";
+import { DEBAND_GL } from "../postShaders";
 
 declare const ENGINE_SPATIAL_SSR: boolean | undefined;
+declare const ENGINE_SPATIAL_SSIL: boolean | undefined;
+declare const ENGINE_RENDER_DEBUG: boolean | undefined;
+
+/** Blit from the active draw attachment, including unresolved multisampled renderbuffers. */
+function snapshotBlit(renderer: WebGLRenderer, target: WebGLRenderTarget, mask: number) {
+  const gl = renderer.getContext() as WebGL2RenderingContext;
+  const { state } = renderer;
+  const { width, height } = target;
+  renderer.setRenderTarget(target);
+  const destination = state.getBoundFramebuffer(gl.DRAW_FRAMEBUFFER);
+  if (!destination) {
+    if (gl.isContextLost())
+      throw new WebGLContextLost("WebGL2 context lost during spatial capture");
+    throw new Error("[render-pixi] missing WebGL2 snapshot framebuffer");
+  }
+  return () => {
+    const source = state.getBoundFramebuffer(gl.DRAW_FRAMEBUFFER);
+    const read = state.getBoundFramebuffer(gl.READ_FRAMEBUFFER);
+    state.bindFramebuffer(gl.READ_FRAMEBUFFER, source);
+    state.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination);
+    try {
+      gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, mask, gl.NEAREST);
+    } finally {
+      state.bindFramebuffer(gl.DRAW_FRAMEBUFFER, source);
+      state.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+    }
+  };
+}
 
 function attachment(gl: WebGL2RenderingContext): WebGLTexture {
   const texture: WebGLTexture | null = gl.getFramebufferAttachmentParameter(
@@ -192,16 +240,24 @@ export function openSpatialGL(
     if (!current) throw new Error("[render-pixi] WebGL2 context lost");
     return current;
   }
+  const ink = new InkUniforms();
   const uniforms = {
     source: { value: null as ThreeTexture | null },
     decode: { value: false },
+    deband: { value: true },
     dataMap: { value: false },
     associate: { value: false },
-    filmic: { value: false },
+    tkToneMapping: { value: toneMappings.linear as number },
     linearOut: { value: false },
+    tkCube: { value: null as ThreeTexture | null },
+    tkStrength: { value: 0 },
     toneMappingExposure: { value: 1 },
     tkEdges: { value: null as ThreeTexture | null },
     tkEdgeDepth: { value: null as ThreeTexture | null },
+    tkInkSurface: { value: null as ThreeTexture | null },
+    tkInkColor: { value: ink.color },
+    tkInkThresholds: { value: ink.thresholds },
+    tkInkInverse: { value: ink.inverse },
     tkSeeds: { value: null as ThreeTexture | null },
     tkSelectedDepth: { value: null as ThreeTexture | null },
     tkSceneDepth: { value: null as ThreeTexture | null },
@@ -224,15 +280,24 @@ void main() {
 varying vec2 vUV;
 uniform sampler2D source;
 uniform bool decode;
+uniform bool deband;
+${DEBAND_GL}
 uniform bool dataMap;
 uniform bool associate;
-uniform bool filmic;
+uniform int tkToneMapping;
 uniform bool linearOut;
-#if defined(TK_EDGE_SHADOW) || defined(TK_SELECTION)
+#ifdef TK_COLOR_GRADE
+uniform highp sampler3D tkCube;
+uniform float tkStrength;
+#endif
+#if defined(TK_EDGE_SHADOW) || defined(TK_SELECTION) || defined(TK_INK)
 ${spatialDepthGLSL}
 #endif
 #ifdef TK_EDGE_SHADOW
 ${edgeShadowGL}
+#endif
+#ifdef TK_INK
+${inkGL}
 #endif
 #ifdef TK_SELECTION
 ${outlineGL}
@@ -242,6 +307,9 @@ void main() {
 #ifdef TK_EDGE_SHADOW
   c.rgb *= tkShadowFactor(vUV);
 #endif
+#ifdef TK_INK
+  c.rgb = mix(c.rgb, tkInkColor.rgb * c.a, tkInkFactor(vUV) * tkInkColor.a);
+#endif
   c = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0);
   if (decode) {
     gl_FragColor = dataMap ? c : sRGBTransferEOTF(c);
@@ -249,17 +317,27 @@ void main() {
     return;
   }
   float a = clamp(c.a, 0.0, 1.0);
-  c.rgb = filmic ? ACESFilmicToneMapping(c.rgb)
-                 : linearOut ? max(c.rgb, 0.0) * toneMappingExposure : LinearToneMapping(c.rgb);
+  if (tkToneMapping == ${toneMappings.neutral}) c.rgb = NeutralToneMapping(c.rgb);
+  else if (tkToneMapping == ${toneMappings.agx}) c.rgb = AgXToneMapping(c.rgb);
+  else if (tkToneMapping == ${toneMappings.aces}) c.rgb = ACESFilmicToneMapping(c.rgb);
+  else c.rgb = linearOut ? max(c.rgb, 0.0) * toneMappingExposure : LinearToneMapping(c.rgb);
+#ifdef TK_COLOR_GRADE
+  float size = float(textureSize(tkCube, 0).x);
+  vec3 uvw = (clamp(c.rgb, 0.0, 1.0) * (size - 1.0) + 0.5) / size;
+  c.rgb = mix(c.rgb, texture(tkCube, uvw).rgb, tkStrength);
+#endif
 #ifdef TK_SELECTION
   vec4 mapped = tkOutline(vUV, vec4(c.rgb * a, a));
   a = mapped.a;
   c.rgb = a > 0.0 ? mapped.rgb / a : vec3(0.0);
 #endif
   gl_FragColor = vec4((linearOut ? c.rgb : sRGBTransferOETF(c).rgb) * a, a);
+  if (deband && !linearOut) gl_FragColor = tkDeband(gl_FragColor, gl_FragCoord.xy, 1.0 / 255.0);
 }`,
   });
   const quad = new FullScreenQuad(material);
+  const split = splitGL(renderer);
+  let reducer: ReturnType<typeof opaqueFilterGL> | undefined;
   const outputMaterials = new Map<number, ShaderMaterial>([[0, material]]);
   const lossListeners = new Set<() => void>();
   // r188's in-place restore leaves old GL disposal listeners on live geometries.
@@ -268,16 +346,44 @@ void main() {
     event.preventDefault();
     for (const release of lossListeners) release();
     device.restore();
+    reducer?.dispose();
+    reducer = undefined;
+    split.dispose();
     current?.dispose();
     current = undefined;
   }
+  const sampleCounts = new Map<number, Int32Array>();
+  function counts(format: number) {
+    let list = sampleCounts.get(format);
+    if (!list) {
+      const supported = context.getInternalformatParameter(
+        context.RENDERBUFFER,
+        format,
+        context.SAMPLES,
+      ) as Int32Array | null;
+      if (!supported) throw new WebGLContextLost("WebGL2 sample counts unavailable");
+      sampleCounts.set(format, (list = supported));
+    }
+    return list;
+  }
   function restored() {
+    sampleCounts.clear();
     current = open();
   }
   const device = spatialDevice<WebGLRenderTarget, WebGLCubeRenderTarget>({
     // On mini-game hosts the context can recover before the restore notification arrives.
     get available() {
       return current !== undefined && !context.isContextLost();
+    },
+    get crowd() {
+      const { maxTextureSize, maxVertexTextures, maxAttributes } = renderer().capabilities;
+      if (!maxVertexTextures) return;
+      // Unfiltered RGBA32F fetch is core WebGL2. A restricted host can expose
+      // only the half-float format used by Three's texture uploader.
+      if (context.RGBA32F) return { maxTextureSize, maxAttributes, type: FloatType } as const;
+      if (context.RGBA16F && context.HALF_FLOAT)
+        return { maxTextureSize, maxAttributes, type: HalfFloatType } as const;
+      return undefined;
     },
     get renderer() {
       return renderer();
@@ -288,10 +394,16 @@ void main() {
       return () => lossListeners.delete(release);
     },
     Target: WebGLRenderTarget,
+    volumes: new FluidVolumes(volumeGL),
     createSurface: () => surfaceGL(renderer()),
+    createPlane: planeGL,
+    createRipples: () => ripplesGL(renderer()),
+    createScattering: () => new ScatteringPass(scatterFilterGL(renderer())),
     createProgram: createSurfaceGL,
     createOptics: () => opticsGL(renderer()),
-    createFilter: () => new PMREMGenerator(renderer()),
+    createFilter: (halfFloat) => environmentFilterGL(renderer(), halfFloat),
+    createEnvironmentPass: () => environmentPassGL(renderer()),
+    supportsAerialVolume: () => supportsAerialVolumeGL(context),
     caps() {
       const maxTextureArrayLayers = context.getParameter(context.MAX_ARRAY_TEXTURE_LAYERS);
       if (maxTextureArrayLayers === null && context.isContextLost())
@@ -305,6 +417,18 @@ void main() {
       };
     },
     samples: antialias ? 4 : 0,
+    supportedSamples(requested, hdr, stencil) {
+      const color = counts(hdr ? context.RGBA16F : context.RGBA8);
+      const depth = counts(
+        stencil
+          ? context.DEPTH24_STENCIL8
+          : renderer().capabilities.reversedDepthBuffer
+            ? context.DEPTH_COMPONENT32F
+            : context.DEPTH_COMPONENT24,
+      );
+      if (requested >= 4 && color.includes(4) && depth.includes(4)) return 4;
+      return color.includes(2) && depth.includes(2) ? 2 : 0;
+    },
     beginFrame() {},
     enter() {
       const current = renderer();
@@ -332,55 +456,88 @@ void main() {
       pixi.resetState();
     },
     bind: (target) => renderer().setRenderTarget(target),
+    renderSplit: split.render,
+    createDepthReducer: () => depthReducerGL(renderer()),
+    createSoftwareOcclusion: () => new SoftwareOcclusion(),
     ...((typeof ENGINE_SPATIAL_SSR === "undefined" || ENGINE_SPATIAL_SSR) && {
       createReflections: () => reflectionsGL(renderer()),
     }),
-    createSnapshot(linear, color, depth, mipmaps) {
+    ...((typeof ENGINE_SPATIAL_SSIL === "undefined" ||
+      ENGINE_SPATIAL_SSIL ||
+      ENGINE_RENDER_DEBUG) && {
+      createIndirect: () => indirectGL(renderer()),
+    }),
+    createDestination(linear) {
+      const current = renderer();
+      if (!linear.samples) return framebufferSnapshot(current, linear);
+      const target = new WebGLRenderTarget(linear.width, linear.height, {
+        type: linear.texture.type,
+        depthBuffer: false,
+      });
+      try {
+        const copy = snapshotBlit(current, target, context.COLOR_BUFFER_BIT);
+        return { texture: target.texture, copy, dispose: () => target.dispose() };
+      } catch (error) {
+        target.dispose();
+        throw error;
+      }
+    },
+    createSnapshot(linear, color, depth, filter) {
       const { width, height } = linear;
       // WebGLRenderer r188 requires a color attachment even for depth-only targets.
       // Keep that attachment R8 and omit it from the blit.
       const target = new WebGLRenderTarget(width, height, {
         ...(color ? { type: linear.texture.type } : { type: UnsignedByteType, format: RedFormat }),
-        ...(mipmaps && { minFilter: LinearMipmapLinearFilter }),
+        ...(filter === "hardware" && { minFilter: LinearMipmapLinearFilter }),
         depthBuffer: depth,
+        stencilBuffer: depth && linear.stencilBuffer,
         depthTexture: depth
-          ? spatialDepthTexture(width, height, renderer().capabilities.reversedDepthBuffer)
+          ? spatialDepthTexture(
+              width,
+              height,
+              renderer().capabilities.reversedDepthBuffer,
+              linear.stencilBuffer,
+            )
           : null,
       });
       const current = renderer();
       const { state } = current;
       const gl = context;
+      const pyramid =
+        filter === "filtered" ? new OpaquePyramid(WebGLRenderTarget, target.texture) : undefined;
       try {
-        current.setRenderTarget(target);
-        const destination = state.getBoundFramebuffer(gl.DRAW_FRAMEBUFFER);
-        if (!destination) {
-          if (gl.isContextLost())
-            throw new WebGLContextLost("WebGL2 context lost during opaque capture");
-          throw new Error("[render-pixi] missing WebGL2 opaque framebuffer");
-        }
+        const mask = (color ? gl.COLOR_BUFFER_BIT : 0) | (depth ? gl.DEPTH_BUFFER_BIT : 0);
+        const copy = snapshotBlit(current, target, mask);
         // r188 builds empty mips during target setup. Enable them only after
         // allocation so the first blit below produces the first color pyramid.
-        target.texture.generateMipmaps = mipmaps;
-        const pyramid = mipmaps ? attachment(gl) : undefined;
-        const mask = (color ? gl.COLOR_BUFFER_BIT : 0) | (depth ? gl.DEPTH_BUFFER_BIT : 0);
-        return captureBeforeTransparency(current, linear, target, color, () => {
-          const source = state.getBoundFramebuffer(gl.DRAW_FRAMEBUFFER);
-          const read = state.getBoundFramebuffer(gl.READ_FRAMEBUFFER);
-          state.bindFramebuffer(gl.READ_FRAMEBUFFER, source);
-          state.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination);
-          try {
-            gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, mask, gl.NEAREST);
-          } finally {
-            state.bindFramebuffer(gl.DRAW_FRAMEBUFFER, source);
-            state.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
-          }
-          if (pyramid) {
-            state.bindTexture(gl.TEXTURE_2D, pyramid);
-            gl.generateMipmap(gl.TEXTURE_2D);
-            state.unbindTexture();
-          }
-        });
+        target.texture.generateMipmaps = filter === "hardware";
+        const hardware = target.texture.generateMipmaps ? attachment(gl) : undefined;
+        return {
+          target,
+          color,
+          filter,
+          pyramid,
+          split: !!pyramid,
+          copy(separate) {
+            // The split opaque submission has already resolved its color attachment.
+            const resolved = separate && !!linear.samples && !depth;
+            try {
+              if (resolved) current.copyTextureToTexture(linear.texture, target.texture);
+              else copy();
+              if (pyramid) pyramid.build((reducer ??= opaqueFilterGL(current)));
+              else if (hardware && !resolved) {
+                state.bindTexture(gl.TEXTURE_2D, hardware);
+                gl.generateMipmap(gl.TEXTURE_2D);
+                state.unbindTexture();
+              }
+              return !resolved && linear.samples ? 1 : 0;
+            } finally {
+              if (separate) current.setRenderTarget(linear);
+            }
+          },
+        };
       } catch (error) {
+        pyramid?.scratch.dispose();
         target.dispose();
         throw error;
       }
@@ -421,8 +578,7 @@ void main() {
         width,
         height,
       });
-      const texture = new Texture({ source });
-      return { texture, update() {}, dispose: () => texture.destroy(true) };
+      return new Texture({ source });
     },
     borrow(texture) {
       // getGlSource initializes a missing image and returns a resolved texture even
@@ -443,14 +599,20 @@ void main() {
       uniforms.associate.value = role === "premultiplied";
       quad.render(renderer());
     },
-    encode(source, options, edges, selection) {
-      const key = Number(!!edges) + 2 * Number(!!selection);
+    encode(source, options, edges, selection, lines) {
+      const key =
+        Number(!!edges) +
+        2 * Number(!!selection) +
+        4 * Number(!!options.grade) +
+        8 * Number(!!lines);
       let output = outputMaterials.get(key);
       if (!output) {
         output = new ShaderMaterial({
           uniforms,
           defines: {
+            ...(options.grade && { TK_COLOR_GRADE: 1 }),
             ...(edges && { TK_EDGE_SHADOW: 1 }),
+            ...(lines && { TK_INK: 1 }),
             ...(selection && { TK_SELECTION: 1 }),
           },
           vertexShader: material.vertexShader,
@@ -462,22 +624,29 @@ void main() {
         });
         outputMaterials.set(key, output);
       }
+      uniforms.tkCube.value = options.grade?.texture ?? null;
+      uniforms.tkStrength.value = options.grade?.intensity ?? 0;
       uniforms.tkEdges.value = edges?.textures[1] ?? null;
-      uniforms.tkEdgeDepth.value = edges?.depthTexture ?? null;
+      uniforms.tkEdgeDepth.value = (edges ?? lines?.surface)?.depthTexture ?? null;
+      uniforms.tkInkSurface.value = lines?.surface.texture ?? null;
+      if (lines) ink.update(lines);
       uniforms.tkSeeds.value = selection?.seeds ?? null;
       uniforms.tkSelectedDepth.value = selection?.selectedDepth ?? null;
       uniforms.tkSceneDepth.value = selection?.sceneDepth ?? null;
       uniforms.tkPalette.value = selection?.palette ?? null;
       quad.material = output;
       uniforms.source.value = source;
+      uniforms.deband.value = options.deband !== false;
       uniforms.decode.value = false;
-      uniforms.filmic.value = options.filmic;
+      uniforms.tkToneMapping.value = toneMappings[options.toneMapping];
       uniforms.linearOut.value = Boolean(options.linearOutput);
       uniforms.toneMappingExposure.value = options.exposure;
       quad.render(renderer());
     },
     dispose() {
       restoreQueries();
+      reducer?.dispose();
+      split.dispose();
       canvas.removeEventListener("webglcontextlost", lost);
       canvas.removeEventListener("webglcontextrestored", restored);
       quad.dispose();
@@ -514,6 +683,7 @@ export function createSurfaceGL(
     tkInverseProjection: { value: null },
   };
   if (shader.spatial.detail) uniforms.tkDetail = { value: null };
+  if (shader.spatial.colorLod) uniforms.tkColorMaxLod = { value: 0 };
   if (shader.spatial.layers) uniforms.tkLayers = { value: null };
   const horizon = shader.spatial.horizon ? new Vector2() : undefined;
   if (horizon) uniforms.tkHorizonRange = { value: horizon };
@@ -561,20 +731,37 @@ void main() {
           fragmentShader:
             fragment +
             `
+#ifdef USE_ALPHAHASH
+varying vec3 vPosition;
+#include <alphahash_pars_fragment>
+#endif
 uniform float tkCutoff;
 uniform bool tkOpaque;
+uniform vec4 tkBaseTint;
 void main() {
   vec4 sampleColor = tkSurface();
   sampleColor.a = clamp(sampleColor.a, 0.0, 1.0);
-  ${shader.spatial.tint ? "sampleColor.a *= tkTint.a;" : "sampleColor *= tkTint;"}
+  // Constant opacity can drift below the cutoff if routed through a varying.
+  #if defined(USE_COLOR_ALPHA) && defined(USE_ALPHATEST)
+    float tkOpacity = tkMaskAlpha(tkTint.a);
+  #elif defined(USE_COLOR_ALPHA)
+    float tkOpacity = tkTint.a;
+  #else
+    float tkOpacity = tkBaseTint.a;
+  #endif
+  ${shader.spatial.tint ? "" : "sampleColor.rgb *= tkTint.rgb;"}
+  sampleColor.a *= tkOpacity;
   if (sampleColor.a < tkCutoff) discard;
+  #ifdef USE_ALPHAHASH
+    if(sampleColor.a < getAlphaHashThreshold(vPosition)) discard;
+  #endif
   if (tkOpaque) {
     sampleColor.a = 1.0;
   } else {
     #ifdef PREMULTIPLIED_ALPHA
       sampleColor.rgb *= sampleColor.a;
     #else
-      sampleColor.rgb *= tkTint.a;
+      sampleColor.rgb *= tkOpacity;
     #endif
   }
   gl_FragColor = sampleColor;
@@ -591,16 +778,15 @@ void main() {
       if (vertexColors) Object.assign(this, { defaultAttributeValues: { color: [1, 1, 1] } });
       Object.assign(stage.uniforms, uniforms);
       stage.vertexShader =
-        `uniform vec4 tkBaseTint;
-        uniform mat3 tkUvTransform;
-        varying vec2 tkUv; varying vec4 tkTint;
+        `uniform mat3 tkUvTransform;
+        varying vec2 tkUv;
         varying vec3 localPosition,tkNormal,tkView;
       ` +
         stage.vertexShader.replace(
           "#include <project_vertex>",
           `#include <project_vertex>
         tkUv=(tkUvTransform*vec3(${coord},1.0)).xy;
-        tkTint=tkBaseTint; localPosition=transformed;
+        localPosition=transformed;
         tkNormal=transformedNormal; tkView=mvPosition.xyz;`,
         );
       const channels = shader.channels ?? [];
@@ -635,7 +821,7 @@ void main() {
         : "";
       stage.fragmentShader =
         fragment +
-        "\nuniform float tkEmissionScale;\n" +
+        "\nuniform vec4 tkBaseTint;\nuniform float tkEmissionScale;\n" +
         stage.fragmentShader
           .replace(
             "#include <color_fragment>",
@@ -645,7 +831,7 @@ void main() {
             // Lighting operates on unassociated albedo, including metallic highlights.
             tkBase.rgb=tkBase.a>0.0?tkBase.rgb/tkBase.a:vec3(0.0);
           #endif
-          diffuseColor*=vec4(max(tkBase.rgb,vec3(0.0)),clamp(tkBase.a,0.0,1.0))*tkTint;`,
+          diffuseColor*=vec4(max(tkBase.rgb,vec3(0.0)),clamp(tkBase.a,0.0,1.0))*tkBaseTint;`,
           )
           .replace(
             "#include <premultiplied_alpha_fragment>",
@@ -658,8 +844,9 @@ void main() {
             `#include <emissivemap_fragment>
           ${factors} ${emission} ${normal}`,
           );
+      interpolateMaskAlphaGL(stage, "vColor");
     };
-  }
+  } else material.onBeforeCompile = (stage) => interpolateMaskAlphaGL(stage, "tkTint");
   shadowPrograms.set(material, { compile: material.onBeforeCompile, spatial: shader.spatial });
   return {
     shader,
@@ -683,6 +870,8 @@ void main() {
       size.set(width, height);
       uniforms.tkInverseProjection!.value = camera.projectionMatrixInverse;
       uniforms.tkColor!.value = capture?.texture;
+      if (uniforms.tkColorMaxLod)
+        uniforms.tkColorMaxLod.value = Math.max(0, capture!.texture.mipmaps.length - 1);
       uniforms.tkDepth!.value = capture?.depthTexture;
     },
   };

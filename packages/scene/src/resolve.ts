@@ -637,14 +637,21 @@ class Resolver implements Memo {
           this.checkComponents(file, { ...node, source, components: map });
         const components: Record<string, JsonObject> = {};
         for (const [name, fields] of Object.entries(map)) {
-          const isRelation = Boolean(this.registry.get(name)?.relation);
+          const type = this.registry.get(name);
+          const isRelation = Boolean(type?.relation);
           components[name] = mapComponentReferences(this.registry, name, fields, (id, field) => {
             const target = find(id);
             const isSelf = isRelation && target === node.id;
             if (target !== undefined && !isSelf) return target;
             const problem = isSelf ? "which is the same entity" : "which does not exist";
             const message = `${name}.${field} of "${node.id}" refers to "${id}", ${problem}`;
-            const code = isRelation ? "missing-relation" : "dangling-reference";
+            const entry = type?.fields.get(field);
+            const item = entry?.kind === "list" ? entry.item : entry;
+            const code = isRelation
+              ? "missing-relation"
+              : item?.kind === "entity" && item.strictReference
+                ? "invalid-field"
+                : "dangling-reference";
             this.report(file, [...source, name, field], code, message);
             return null;
           });

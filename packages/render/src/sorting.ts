@@ -110,18 +110,19 @@ export class DrawOrder {
     for (let i = 0; i < count; i++) if (lastRank[i] === 0) order[n++] = i;
   }
 
+  private runEnd(from: Uint32Array, start: number) {
+    let end = start + 1;
+    while (end < this.count && !this.before(from[end] as number, from[end - 1] as number)) end++;
+    return Math.min(end, this.count);
+  }
+
   private mergeRuns(): void {
     const { count } = this;
-    const runEnd = (from: Uint32Array, start: number) => {
-      let end = start + 1;
-      while (end < count && !this.before(from[end] as number, from[end - 1] as number)) end++;
-      return Math.min(end, count);
-    };
-    while (count > 0 && runEnd(this.order, 0) < count) {
+    while (count > 0 && this.runEnd(this.order, 0) < count) {
       const { order: from, spare: to } = this;
       for (let start = 0; start < count;) {
-        const middle = runEnd(from, start);
-        const end = middle < count ? runEnd(from, middle) : count;
+        const middle = this.runEnd(from, start);
+        const end = middle < count ? this.runEnd(from, middle) : count;
         let a = start;
         let b = middle;
         for (let i = start; i < end; i++) {

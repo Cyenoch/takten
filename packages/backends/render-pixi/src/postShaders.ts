@@ -82,7 +82,7 @@ vec3 filmic(vec3 c) {
   c *= 2.0;
   return (c * (0.22 * c + 0.03) + 0.002) / (c * (0.22 * c + 0.3) + 0.06) - 1.0 / 30.0;
 }
-// AgX by Troy Sobotka, in the approximation by Benjamin Wrensch. The result is not linear.
+// AgX by Troy Sobotka, approximated by Benjamin Wrensch. Its 2.2 look precedes sRGB transfer.
 vec3 agx(vec3 c) {
   c = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
            0.0784335999999992, 0.878468636469772, 0.0784336,
@@ -107,7 +107,18 @@ vec3 tkTone(vec3 rgb, float curve) {
   return c;
 }`;
 
-const SPATIAL_SRGB = `
+/** Dither encoded premultiplied RGB once. Keep exact black, white and coverage. */
+export const DEBAND_GL = `vec4 tkDeband(vec4 c, vec2 p, float amount) {
+  if (amount == 0.0) return c;
+  vec2 seed = vec2(0.06711, 0.00584);
+  float delta = fract(52.982 * fract(dot(p, seed))) - fract(52.982 * fract(dot(p.yx + vec2(37.0, 17.0), seed)));
+  vec3 filtered = clamp(c.rgb + delta * (c.a * amount), 0.0, c.a);
+  filtered = mix(filtered, vec3(0.0), lessThanEqual(c.rgb, vec3(0.0)));
+  // A floating-point sRGB transfer can map white to just below one.
+  return vec4(mix(filtered, vec3(c.a), greaterThanEqual(c.rgb, vec3(c.a * 0.999999))), c.a);
+}`;
+
+const SRGB = `
 vec3 tkDecode(vec3 c) {
   return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
 }
@@ -142,19 +153,13 @@ vec3 color(vec3 c, vec2 uv) {
       ? ""
       : linear
         ? "c = tkTone(c, uGrade.w);"
-        : "if (uGrade.w > 0.0) c = pow(tkTone(pow(max(c, 0.0), vec3(2.2)), uGrade.w), vec3(1.0 / 2.2));"
+        : "if (uGrade.w > 0.0) c = tkEncode(tkTone(tkDecode(max(c, 0.0)), uGrade.w));"
   }
-  const float pivot = ${spatial ? "0.21404114" : linear ? "0.21763764" : "0.5"};
+  const float pivot = ${linear ? "0.21404114" : "0.5"};
   c = (c - pivot) * uGrade.y + pivot;
   c = max(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uGrade.z), 0.0);
   if (uLutInfo.x > 0.0) {
-    ${
-      spatial
-        ? "vec3 graded = tkDecode(lut(tkEncode(c)));"
-        : linear
-          ? "vec3 graded = pow(lut(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2))), vec3(2.2));"
-          : "vec3 graded = lut(c);"
-    }
+    vec3 graded = ${linear ? "tkDecode(lut(tkEncode(c)))" : "lut(c)"};
     c = mix(c, graded, uLutInfo.y);
   }
   return c;
@@ -190,6 +195,7 @@ export function stageFragment(
   const encodeOutput =
     colorSpace === "hdr-out" || colorSpace === "hdr-io" || colorSpace === "spatial-out";
   const uboFields: string[] = ["vec2 uSize;", "float uTime;", "float uDither;"];
+  if (colorSpace === "spatial-out") uboFields.push("vec2 uViewPixels;");
   if (reader === "shader" && custom) {
     uboFields.push(
       `vec4 ${paramUniformName(custom)}[${paramVectorCount(custom)}];`,
@@ -222,17 +228,20 @@ vec4 read(vec2 uv) { return effect(uv); }`
     ? `vec4 source(vec2 uv) {
   vec4 s = texture(uTexture, uv);
   float a = max(s.a, 1e-4);
-  return vec4(pow(max(s.rgb / a, 0.0), vec3(2.2)) * s.a, s.a);
+  return vec4(tkDecode(max(s.rgb / a, 0.0)) * s.a, s.a);
 }`
     : "vec4 source(vec2 uv) { return texture(uTexture, uv); }";
   const calls = colors.map((kind) => `  rgb = ${kind}(rgb, vUv);`).join("\n");
+  // Preserve exact white alongside alpha when an AA pass samples the half-float output.
   const encodeLine =
     colorSpace === "spatial-out"
-      ? "  rgb = tkEncode(rgb);\n"
+      ? "  rgb = mix(tkEncode(rgb), vec3(1.0), greaterThanEqual(rgb, vec3(1.0)));\n"
       : encodeOutput
-        ? "  rgb = pow(max(rgb, 0.0), vec3(1.0 / 2.2));\n"
+        ? "  rgb = tkEncode(rgb);\n"
         : "";
-  const ditherBlock = `  if (uDither > 0.0) {
+  const ditherBlock = spatial
+    ? ""
+    : `  if (uDither > 0.0) {
     float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     rgb = clamp(rgb + (noise - 0.5) * uDither, 0.0, 1.0);
   }`;
@@ -242,6 +251,12 @@ vec4 read(vec2 uv) { return effect(uv); }`
       : "";
   const initParams =
     reader === "shader" && custom && hasArrayUniforms(custom) ? "  _taktenInitParams();\n" : "";
+  const output =
+    colorSpace === "spatial-out"
+      ? "tkDeband(vec4(rgb * c.a, c.a), floor(vUv * uViewPixels) + 0.5, uDither)"
+      : calls || encodeOutput
+        ? "vec4(rgb * c.a, c.a)"
+        : "uDither > 0.0 ? vec4(rgb * c.a, c.a) : c";
   const colorCode = colors
     .map((kind) => (kind === "color" ? colorShader(linear, spatial) : VIGNETTE_CODE))
     .join("\n");
@@ -255,7 +270,8 @@ layout(std140) uniform passValues {
   ${uboFields.join("\n  ")}
 };
 out vec4 finalColor;
-${spatial ? SPATIAL_SRGB : ""}
+${decodeInput || encodeOutput || colors.includes("color") ? SRGB : ""}
+${colorSpace === "spatial-out" ? DEBAND_GL : ""}
 ${sourceFn}
 ${read}
 ${colorCode}
@@ -263,34 +279,52 @@ void main() {
 ${initGlobals}${initParams}  vec4 c = read(vUv);
   vec3 rgb = c.rgb / max(c.a, 1e-4);
 ${calls ? `${calls}\n` : ""}${encodeLine}${ditherBlock}
-  finalColor = ${calls || encodeOutput ? "vec4(rgb * c.a, c.a)" : "uDither > 0.0 ? vec4(rgb * c.a, c.a) : c"};
+  finalColor = ${output};
 }`;
 }
 
 /** Keeps what is brighter than the threshold, with a soft start. */
-export const BLOOM_PREFILTER_BODY = `vec3 bright(vec2 uv) {
+export const BLOOM_PREFILTER_BODY = `${SRGB}
+vec3 bright(vec2 uv) {
   vec4 s = texture(uTexture, uv);
   vec3 c;
   if (uInputMode > 1.5) {
-    c = min(s.rgb, 64.0);
+    c = clamp(s.rgb, 0.0, 64.0);
   } else if (uInputMode > 0.5) {
     float a = max(s.a, 1e-4);
-    c = min(pow(max(s.rgb / a, 0.0), vec3(2.2)) * s.a, 64.0);
+    c = min(tkDecode(max(s.rgb / a, 0.0)) * s.a, 64.0);
   } else {
-    c = min(s.rgb, 8.0);
+    c = clamp(s.rgb, 0.0, 8.0);
   }
   float level = max(c.r, max(c.g, c.b));
   // Full colour above the threshold: subtracting it would leave next to nothing of a picture that ends at white.
   return c * smoothstep(uThreshold.x - uThreshold.y, uThreshold.x + uThreshold.y + 1e-4, level);
 }
+vec4 karis(vec3 sum) {
+  vec3 mean = sum * 0.25;
+  return vec4(mean, 1.0) / (1.0 + dot(mean, vec3(0.2126, 0.7152, 0.0722)));
+}
 void main() {
-  // Four bilinear taps read every pixel, so small bright dots do not flicker when they move.
-  vec4 o = vec4(uTexel, -uTexel) * 0.5;
-  finalColor = vec4((bright(vUv + o.xy) + bright(vUv + o.zy) + bright(vUv + o.xw) + bright(vUv + o.zw)) * 0.25, 1.0);
+  // Split the center weight equally between the normalized Karis estimate
+  // and the bilinear footprint. The latter preserves energy across subpixel motion.
+  vec2 x = vec2(uTexel.x, 0.0);
+  vec2 y = vec2(0.0, uTexel.y);
+  vec3 center = bright(vUv);
+  vec3 left = bright(vUv - x), right = bright(vUv + x);
+  vec3 top = bright(vUv - y), bottom = bright(vUv + y);
+  vec4 total = karis(center + left + top + bright(vUv - x - y))
+             + karis(center + right + top + bright(vUv + x - y))
+             + karis(center + left + bottom + bright(vUv - x + y))
+             + karis(center + right + bottom + bright(vUv + x + y));
+  vec4 d = vec4(uTexel, -uTexel) * 0.5;
+  vec3 inner = bright(vUv + d.xy) + bright(vUv + d.zy) + bright(vUv + d.xw) + bright(vUv + d.zw);
+  total += 4.0 * karis(inner);
+  finalColor = vec4(mix(total.rgb / total.a, inner * 0.25, 0.5), 1.0);
 }`;
 
 export const BLOOM_PREFILTER = `#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 vUv;
 uniform sampler2D uTexture;
 layout(std140) uniform passValues {
@@ -302,15 +336,21 @@ out vec4 finalColor;
 ${BLOOM_PREFILTER_BODY}`;
 
 export const BLOOM_DOWN_BODY = `void main() {
-  vec2 o = uTexel * 0.5;
-  vec4 c = texture(uTexture, vUv) * 4.0;
-  c += texture(uTexture, vUv + vec2(-o.x, -o.y)) + texture(uTexture, vUv + vec2(o.x, -o.y));
-  c += texture(uTexture, vUv + vec2(-o.x, o.y)) + texture(uTexture, vUv + vec2(o.x, o.y));
-  finalColor = c / 8.0;
+  vec2 x = vec2(2.0 * uTexel.x, 0.0);
+  vec2 y = vec2(0.0, 2.0 * uTexel.y);
+  vec4 d = vec4(uTexel, -uTexel);
+  vec4 inner = texture(uTexture, vUv + d.xy) + texture(uTexture, vUv + d.zy)
+             + texture(uTexture, vUv + d.xw) + texture(uTexture, vUv + d.zw);
+  vec4 edges = texture(uTexture, vUv - x) + texture(uTexture, vUv + x)
+             + texture(uTexture, vUv - y) + texture(uTexture, vUv + y);
+  vec4 corners = texture(uTexture, vUv - x - y) + texture(uTexture, vUv + x - y)
+               + texture(uTexture, vUv - x + y) + texture(uTexture, vUv + x + y);
+  finalColor = (texture(uTexture, vUv) + inner) * 0.125 + edges * 0.0625 + corners * 0.03125;
 }`;
 
 export const BLOOM_DOWN = `#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 vUv;
 uniform sampler2D uTexture;
 layout(std140) uniform passValues {

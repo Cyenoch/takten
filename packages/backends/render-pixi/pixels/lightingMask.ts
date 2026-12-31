@@ -19,7 +19,7 @@ export async function lightingMask() {
     const eye = world.spawn();
     addTransform3D(world, eye, { z: 2 });
     world.add(eye, Camera3D, { projection: "orthographic", height: 1.6, far: 8 });
-    world.add(eye, Environment3D, { localLights: "clustered" });
+    world.add(eye, Environment3D, { localLights: "clustered", toneMapping: "linear" });
     const wall = world.spawn();
     addTransform3D(world, wall, { scaleX: 3, scaleY: 2 });
     world.add(wall, Primitive3D, { kind: "plane", receiveShadow: true });

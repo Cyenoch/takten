@@ -32,6 +32,7 @@ export {
   type CompiledPrefab,
   type CompiledPrefabs,
   type CompiledScene,
+  type FieldData,
   type LoadOptions,
   type NameList,
   type NamedValue,

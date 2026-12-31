@@ -36,12 +36,29 @@ export interface ResourceCounts {
 
 export interface BatchStats {
   readonly key: string;
+  /** Present only when the entire group comes from a single captured model path. */
+  readonly model?: string;
   readonly capacity: number;
   readonly instances: number;
   readonly draws: number;
   readonly reallocations: number;
   readonly uploadedBytes: number;
   readonly fallback?: string;
+  /** Measured geometry of this physical run. Shared emitters appear together. */
+  readonly triangles?: number;
+  readonly particleSources?: readonly string[];
+}
+
+/** A complete batch is the smallest unit that can retire one material binding. */
+export interface SpatialOcclusionDiagnostic {
+  readonly mode: "software" | "two-phase";
+  readonly testedBatches: number;
+  /** GPU counts arrive with the requested frame's asynchronous diagnostic sample. */
+  readonly occludedBatches?: number;
+  readonly occludedMembers?: number;
+  /** Batches that emitted geometry in each WebGPU pass. */
+  readonly phase1?: number;
+  readonly phase2?: number;
 }
 
 export interface ViewCost {
@@ -58,6 +75,11 @@ export interface ViewCost {
   readonly hdr: boolean;
   readonly physicalWidth: number;
   readonly physicalHeight: number;
+  readonly resolution?: {
+    readonly mode: "fixed" | "adaptive";
+    readonly scale: number;
+    readonly timing?: "cpu-render";
+  };
   readonly samples: number;
   readonly passes: number;
   readonly draws: number;
@@ -115,6 +137,7 @@ export interface GpuTimingSample {
   readonly gpuMs?: number;
   readonly unavailable?: GpuTimingUnavailableReason;
   readonly passGpuMs?: ReadonlyMap<number, number>;
+  readonly stageGpuMs?: ReadonlyMap<number, NonNullable<RenderPassRecord["gpuTimings"]>>;
 }
 
 export function emptyResourceCounts(): ResourceCounts {
@@ -613,6 +636,7 @@ export class GpuTimingCorrelator {
       readonly disjoint?: boolean;
       readonly unavailable?: GpuTimingUnavailableReason;
       readonly passGpuMs?: ReadonlyMap<number, number>;
+      readonly stageGpuMs?: ReadonlyMap<number, NonNullable<RenderPassRecord["gpuTimings"]>>;
       readonly shadowGpuMs?: ReadonlyMap<Readonly<SpatialLightingCost>, number>;
     },
   ): boolean {
@@ -633,7 +657,13 @@ export class GpuTimingCorrelator {
             Object.assign(lighting.cost, { shadowGpuMs });
         }
       }
-      this.finish({ frame, deviceGeneration, gpuMs, ...(passGpuMs && { passGpuMs }) });
+      this.finish({
+        frame,
+        deviceGeneration,
+        gpuMs,
+        ...(passGpuMs && { passGpuMs }),
+        ...(result.stageGpuMs && { stageGpuMs: result.stageGpuMs }),
+      });
     }
     return true;
   }
@@ -651,7 +681,10 @@ export class GpuTimingCorrelator {
         Object.assign(report, { gpuMs: sample.gpuMs });
         sample.passGpuMs?.forEach((gpuMs, index) => {
           const pass = report.passes[index];
-          if (pass) Object.assign(pass, { gpuMs });
+          if (pass) {
+            const gpuTimings = sample.stageGpuMs?.get(index);
+            Object.assign(pass, { gpuMs, ...(gpuTimings && { gpuTimings }) });
+          }
         });
       }
     }
@@ -684,7 +717,23 @@ export class GpuTimingCorrelator {
   }
 }
 
+export type SpatialGpuStage =
+  | "shadowAtlas"
+  | "depthNormalPrepass"
+  | "opaque"
+  | "gtaoSsil"
+  | "subsurface"
+  | "hizSsr"
+  | "planarReflection"
+  | "waterRipples"
+  | "transparent"
+  | "transparentWboit"
+  | "particles"
+  | "postProcess";
+
 export interface RenderPassRecord {
+  /** Milliseconds per stage. Combined passes include work without an independent timestamp. */
+  readonly gpuTimings?: Readonly<Partial<Record<SpatialGpuStage, number>>>;
   readonly id: string;
   readonly targetName: string;
   readonly targetFormat: string;
@@ -764,7 +813,8 @@ export interface ParticleOutputDiagnostic {
   readonly kind: string;
   readonly requested: number;
   readonly admitted: number;
-  readonly reason?: "limit" | "lights" | "triangles" | "trailPoints" | "drawables" | "endpoints";
+  readonly reason?:
+    "limit" | "lights" | "triangles" | "trailPoints" | "instances" | "batches" | "endpoints";
 }
 
 export type SpatialMaterialPath = "unlit" | "lit" | "physical" | "managedLit" | "managedUnlit";
@@ -779,7 +829,14 @@ export type SpatialDecalDiagnostic = {
 );
 
 /** Decisions for submitted color surfaces. Projection is evaluated per covered fragment. */
+export interface SpatialParticleDraw {
+  readonly emitters: readonly string[];
+  readonly instances: number;
+  readonly triangles: number;
+}
 export interface SpatialSurfaceDiagnostic {
+  /** One entry per physical color submission, including merged sources only once. */
+  readonly particleDraws?: readonly SpatialParticleDraw[];
   readonly materials: readonly SpatialMaterialPath[];
   readonly decals: readonly SpatialDecalDiagnostic[];
   readonly particles: number;
@@ -787,6 +844,7 @@ export interface SpatialSurfaceDiagnostic {
 
 /** Record each distinct decision once, even across repeated instances and material slots. */
 export class SpatialSurfaceCapture {
+  readonly particleDraws: SpatialParticleDraw[] = [];
   private readonly materials = new Set<SpatialMaterialPath>();
   private readonly decals = new Map<string, SpatialDecalDiagnostic>();
   particles = 0;
@@ -804,6 +862,7 @@ export class SpatialSurfaceCapture {
     return {
       materials: [...this.materials],
       decals: [...this.decals.values()],
+      ...(this.particleDraws.length && { particleDraws: this.particleDraws }),
       particles: this.particles,
     };
   }
@@ -816,6 +875,16 @@ export class FrameSubmissions {
   readonly particles = new Set<object>();
 
   constructor(readonly world: World) {}
+}
+
+/** Current byte categories are disjoint. Peaks and releases span the loader lifetime. */
+interface ModelStorageDiagnostic {
+  readonly limit: number;
+  readonly peak: number;
+  readonly reserved: number;
+  readonly resident: number;
+  readonly retiring: number;
+  readonly released: number;
 }
 
 export interface RenderFrameDiagnostic {
@@ -859,6 +928,37 @@ export interface RenderFrameDiagnostic {
   };
   /** Spatial draws for this frame and resident scene resources counted once across cameras. */
   readonly spatial?: {
+    readonly caps?: import("./quality").GpuCaps;
+    /** Shared across worlds, refreshed views and private preparation scenes. */
+    readonly modelResidency?: {
+      readonly maxLoads: number;
+      readonly peakLoads: number;
+      readonly activeLoads: number;
+      readonly queuedLoads: number;
+      readonly queued: Readonly<Record<import("@takten/assets").AssetDemand["priority"], number>>;
+      readonly cancelledLoads: number;
+      readonly failedLoads: number;
+      readonly refusals: number;
+      readonly source: ModelStorageDiagnostic;
+      readonly staging: Pick<ModelStorageDiagnostic, "limit" | "peak" | "reserved">;
+      readonly estimatedDevice: ModelStorageDiagnostic;
+      /** Model admission per transfer slice, distinct from all device writes in stats.uploadBytes. */
+      readonly upload: {
+        readonly limit: number;
+        readonly bytes: number;
+        readonly peak: number;
+        readonly slices: number;
+        readonly deferred: number;
+        readonly refused: number;
+      };
+    };
+    /** These breakdowns are included in the geometry, texture and target totals. */
+    readonly batchBytes?: number;
+    readonly directionalShadowBytes?: number;
+    readonly localShadowBytes?: number;
+    readonly shadowAtlasBytes?: number;
+    readonly cachedShadowBytes?: number;
+    readonly probeBytes?: number;
     readonly dormantActors?: number;
     readonly dormantBytes?: number;
     readonly scratchBytes?: number;
@@ -893,9 +993,42 @@ export interface RenderFrameDiagnostic {
       /** Work submitted at this refresh. Held outputs have no new camera work. */
       readonly quality?: SpatialQualityDiagnostic;
       readonly surfaces?: SpatialSurfaceDiagnostic;
+      /** Per-output visibility after live admission and before shared run attribution. */
+      readonly particleRuns?: readonly {
+        readonly emitter: string;
+        readonly kind: string;
+        readonly layer: number;
+        readonly admitted: number;
+        readonly culled: number;
+        readonly dropped: number;
+        readonly reason?: "batches";
+      }[];
+      /** Peak planned fragment texture bindings of submitted material variants. */
+      readonly peakSamplers?: number;
+      readonly targetBytes?: Readonly<{
+        /** Accumulation and revealage, including MSAA color storage. Depth belongs to the view. */
+        wboit: number;
+        /** The shared snapshot for ordered destination readers. */
+        destination: number;
+        /** Unfiltered color and depth at full resolution. */
+        opaque: number;
+        /** Filtered color mip levels and their half-resolution scratch image. */
+        pyramid: number;
+        hiz: number;
+        ssr: number;
+        /** Non-recursive HDR mirror slots, including depth and optional blur mips. */
+        planar: number;
+        /** Both RG16F wave histories for every active water body. */
+        ripples: number;
+        ssil: number;
+        subsurface: number;
+        surface: number;
+        optics: number;
+      }>;
       readonly instances: number;
       readonly draws: number;
       readonly indirectDraws?: number;
+      readonly occlusion?: SpatialOcclusionDiagnostic;
       /** Unavailable when a draw's arguments are resident on the GPU. */
       readonly triangles?: number;
       /** Completed opaque spatial inputs shared by all consumers of this view. */
@@ -903,10 +1036,22 @@ export interface RenderFrameDiagnostic {
         readonly testedChunks: number;
         readonly rejectedChunks: number;
         readonly hiddenInteriors: number;
+        /** Zones left open because their opaque boundary could not be proved. */
+        readonly unsealedInteriors: number;
+        /** Worlds that admitted all zones after exhausting the opening traversal budget. */
+        readonly portalOverflows: number;
         /** Bounded local lights outside this camera's frustum. */
         readonly culledLights: number;
         /** Visible local lights beyond the quality limit. */
         readonly omittedLights: number;
+        /** Independently selected caster meshes, measured on the active light maps. */
+        readonly shadowLevels: readonly {
+          readonly entity: number;
+          readonly requested: number;
+          readonly displayed: number;
+          readonly excessTexels: number;
+          readonly fallback?: string;
+        }[];
         readonly levels: readonly {
           readonly entity: number;
           readonly requested: number;
@@ -917,6 +1062,8 @@ export interface RenderFrameDiagnostic {
       };
       readonly batches?: readonly BatchStats[];
       readonly captures?: number;
+      /** Resident opaque inputs shared by soft depth and other readers of this view. */
+      readonly captureBytes?: number;
       /** Shader sources omitted because the tier exhausted its shared scene captures. */
       readonly skippedSceneInputs?: readonly string[];
       readonly estimatedParticleCoveragePx?: number;
@@ -941,6 +1088,36 @@ export interface BatchBreakSummaryEntry {
   readonly count: number;
 }
 
+type CapturedSpatialView = NonNullable<RenderFrameDiagnostic["spatial"]>["views"][number];
+
+export interface SpatialGroupRanking extends Pick<
+  CapturedSpatialView,
+  "world" | "camera" | "seat" | "target" | "refreshed"
+> {
+  readonly byDraws: readonly BatchStats[];
+  readonly byUploadedBytes: readonly BatchStats[];
+}
+
+/** Rank physical submission rows at inspection time, without assigning pass time to members. */
+export function rankSpatialGroups(
+  view: Pick<CapturedSpatialView, "world" | "camera" | "seat" | "target" | "refreshed" | "batches">,
+): SpatialGroupRanking {
+  const { world, camera, seat, target, refreshed } = view;
+  const submitted = refreshed ? (view.batches?.filter((row) => row.draws > 0) ?? []) : [];
+  const byKey = (a: BatchStats, b: BatchStats) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  return {
+    world,
+    camera,
+    seat,
+    target,
+    refreshed,
+    byDraws: submitted.sort((a, b) => b.draws - a.draws || byKey(a, b)),
+    byUploadedBytes: submitted
+      .filter((row) => row.uploadedBytes > 0)
+      .sort((a, b) => b.uploadedBytes - a.uploadedBytes || byKey(a, b)),
+  };
+}
+
 export interface RenderDiagnosticSummary {
   readonly backend: RenderFrameDiagnostic["backend"];
   readonly tier: QualityTier;
@@ -954,6 +1131,7 @@ export interface RenderDiagnosticSummary {
     readonly cpu: "measured" | "partial" | "unavailable";
     readonly gpu: "measured" | "partial" | "unavailable";
   };
+  readonly spatialGroups?: readonly SpatialGroupRanking[];
   readonly topBatchBreaks: readonly BatchBreakSummaryEntry[];
   readonly over16FloatFallbacks: readonly string[];
   readonly totalTargetBytes: number;
@@ -1079,6 +1257,7 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
     totalCpuMs,
     totalGpuMs: measuredGpuMs ?? (provenance(gpuSamples) === "unavailable" ? undefined : gpuSum),
     timing: { scope: "shared-passes", cpu: provenance(cpuSamples), gpu: provenance(gpuSamples) },
+    ...(diag.spatial && { spatialGroups: diag.spatial.views.map(rankSpatialGroups) }),
     topBatchBreaks,
     over16FloatFallbacks: [...over16FloatFallbacks],
     totalTargetBytes,

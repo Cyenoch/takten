@@ -5,7 +5,6 @@ import { LightProbeView3D } from "@takten/graphics3d";
 import { affine3D } from "@takten/math";
 import { SpatialLightingCapture, view3D, settleSpatialLighting, emptyStats } from "@takten/render";
 import {
-  DepthTexture,
   DirectionalLight,
   InstancedMesh,
   Matrix4,
@@ -16,13 +15,14 @@ import {
   PlaneGeometry,
   Scene,
   SpotLight,
-  WebGLRenderTarget,
 } from "three";
 import { MeshBasicNodeMaterial, MeshStandardNodeMaterial } from "three/webgpu";
 import { vec3 } from "three/tsl";
 
 import { receiverReference, inspectLightingPixel } from "./lightingPixel";
 import { setLightingView } from "./lightingView";
+import { shadowSample } from "./shadowAtlas";
+import { ShadowDepth } from "./shadowDepth";
 
 test("lighting controls exclude overlays and shadow maps belonging to other views", async () => {
   const { world } = buildTestApp(createApp({ maxEntities: 2 }));
@@ -37,7 +37,8 @@ test("lighting controls exclude overlays and shadow maps belonging to other view
   const lamp = new SpotLight();
   lamp.castShadow = true;
   // A shared lamp can retain the map from the previous camera, even on a frame with no receiver.
-  lamp.shadow.map = new WebGLRenderTarget(16, 16, { depthTexture: new DepthTexture(16, 16) });
+  const atlas = new ShadowDepth(16, true, false, "spatial.shadow.atlas");
+  shadowSample(lamp).atlas = atlas;
   scene.add(lamp);
   setLightingView(scene, { camera, mode: "auto", quality: "high", probes: new LightProbeView3D() });
   for (const [helpers, domain] of [
@@ -146,6 +147,7 @@ test("lighting controls exclude overlays and shadow maps belonging to other view
     expect(lamp.intensity).toBe(1);
     expect(lamp.shadow.intensity).toBe(1);
   }
+  atlas.dispose();
   lamp.dispose();
 });
 

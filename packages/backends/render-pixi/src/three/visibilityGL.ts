@@ -14,6 +14,7 @@ import { VisibilityUniforms, type SurfaceBackend } from "./surface";
 import type { ViewInputs } from "./viewMaterials";
 import { spatialDepthGLSL } from "./depth";
 import { outlineFloodGL } from "./outlinesGL";
+import { bindWeatherBlocksGL } from "./weatherGL";
 
 const encode = `
 vec2 tkOct(vec3 n) {
@@ -22,14 +23,41 @@ vec2 tkOct(vec3 n) {
   return n.xy*0.5+0.5;
 }`;
 
-function geometry(source: Material, caster: boolean, edge?: boolean, seed?: Vector4) {
+export const decodeVisibilityNormalGL = `
+#ifndef TK_VISIBILITY_NORMAL
+#define TK_VISIBILITY_NORMAL
+vec3 tkDecodeVisibilityNormal(vec2 packedNormal) {
+  vec2 f = packedNormal*2.0-1.0;
+  vec3 n = vec3(f,1.0-abs(f.x)-abs(f.y));
+  n.xy -= mix(vec2(-1),vec2(1),step(vec2(0),n.xy))*max(-n.z,0.0);
+  return normalize(n);
+}
+#endif
+`;
+
+export function geometryGL(
+  source: Material,
+  caster: boolean,
+  edge?: boolean,
+  seed?: Vector4 | "instances" | "occluder",
+  albedo = false,
+) {
   const material = source.clone();
+  material.stencilWrite = false;
   const key =
-    source.customProgramCacheKey() + "/surface/" + caster + "/" + (seed ? "outline" : edge);
+    source.customProgramCacheKey() +
+    "/surface/" +
+    caster +
+    "/" +
+    (typeof seed === "string" ? seed : seed ? "outline" : edge) +
+    "/" +
+    albedo;
   material.customProgramCacheKey = () => key;
   material.onBeforeRender = source.onBeforeRender;
   // The geometry pass cuts off before direct lighting and needs no light block.
   material.defines = { ...material.defines, TK_SURFACE_PASS: 1 };
+  if (seed) material.defines.TK_COVERAGE_ONLY = 1;
+  else bindWeatherBlocksGL(source, material);
   if (material instanceof ShaderMaterial && source instanceof ShaderMaterial)
     material.uniforms = seed ? { ...source.uniforms } : source.uniforms;
   material.onBeforeCompile = function (shader, renderer) {
@@ -59,6 +87,25 @@ function geometry(source: Material, caster: boolean, edge?: boolean, seed?: Vect
         fragment = "varying vec3 tkP;\n" + fragment;
       }
     }
+    if (source.transparent && seed)
+      fragment += `\nif (${custom ? "gl_FragColor" : "diffuseColor"}.a <= 0.0) discard;\n`;
+    if (seed === "instances") {
+      shader.vertexShader =
+        "attribute vec3 tkPickId; varying vec3 vTkPickId;\n" +
+        shader.vertexShader.replace("#include <project_vertex>", "$&\n vTkPickId = tkPickId;");
+      shader.fragmentShader =
+        "precision highp float;\nvarying vec3 vTkPickId;\n" +
+        fragment +
+        "\ngl_FragColor=vec4(vTkPickId,1.0);\n}";
+      return;
+    }
+    if (seed === "occluder") {
+      shader.fragmentShader =
+        "precision highp float;\nlayout(location=1) out highp vec4 tkProfile;\n" +
+        fragment +
+        "\ngl_FragColor=tkProfile=vec4(0.0);\n}";
+      return;
+    }
     if (seed) {
       shader.uniforms.tkSeed = { value: seed };
       shader.fragmentShader =
@@ -73,12 +120,14 @@ function geometry(source: Material, caster: boolean, edge?: boolean, seed?: Vect
     shader.fragmentShader =
       "precision highp float;\n" +
       (edge === undefined ? "" : "layout(location=1) out highp float tkSilhouette;\n") +
+      (albedo ? `layout(location=${edge === undefined ? 1 : 2}) out highp vec4 tkDiffuse;\n` : "") +
       encode +
       "\n" +
       fragment +
       `
       gl_FragColor=vec4(tkOct(${normal}),${roughness},(${flag}+${metal})/255.0);
       ${edge === undefined ? "" : edge ? "tkSilhouette=1.0;" : "tkSilhouette=0.0;"}
+      ${albedo ? (lit ? "tkDiffuse=vec4(diffuseColor.rgb*(1.0-metalnessFactor),1.0);" : "tkDiffuse=vec4(0.0);") : ""}
     }`;
   };
   return material;
@@ -93,9 +142,43 @@ const ambient = ShaderChunk.aomap_fragment
     `#else
     float ambientOcclusion = 1.0;
   #endif
-  ambientOcclusion *= texelFetch(tkVisibility,ivec2(gl_FragCoord.xy),0).g;
+  ambientOcclusion *= tkMask.g;
   #if defined( STANDARD )`,
   );
+
+// Integrate the overlap of the unoccluded and reflection cones (Oat & Sander).
+// Match EnvironmentNode: test the roughness-adjusted ray, then steer the lookup.
+const environment =
+  `
+#define TK_BENT_NORMAL
+${decodeVisibilityNormalGL}
+vec4 tkMask;
+vec3 tkBent;
+float tkCone(vec3 reflected,float rough) {
+  if (tkMask.g >= 1.0) return 1.0;
+  float aperture=sqrt(1.0-tkMask.g);
+  float lobe=exp2(-3.321928*rough*rough);
+  float a=acos(aperture), b=acos(lobe);
+  float distance=acos(clamp(dot(tkBent,reflected),-1.0,1.0));
+  float overlap=1.0-smoothstep(abs(a-b),max(abs(a-b)+1e-5,a+b),distance);
+  return overlap*(1.0-max(aperture,lobe))/max(1.0-lobe,1e-5);
+}
+` +
+  ShaderChunk.envmap_physical_pars_fragment
+    .replace(
+      "transformNormalByInverseViewMatrix( normal, viewMatrix )",
+      "transformNormalByInverseViewMatrix( normalize(mix(tkBent,normal,0.25)), viewMatrix )",
+    )
+    .replace(
+      "reflectVec = normalize( mix( reflectVec, normal, pow4( roughness ) ) );",
+      `$&
+      float tkOverlap=tkCone(reflectVec,roughness);
+      reflectVec=normalize(mix(reflectVec,tkBent,0.5*roughness*(1.0-tkMask.g)));`,
+    )
+    .replace(
+      "return envMapColor.rgb * envMapIntensity;",
+      "return envMapColor.rgb * envMapIntensity * tkOverlap;",
+    );
 
 export function installVisibilityGL(material: Material, inputs: ViewInputs) {
   const compile = material.onBeforeCompile;
@@ -104,14 +187,25 @@ export function installVisibilityGL(material: Material, inputs: ViewInputs) {
   material.customProgramCacheKey = () => key;
   material.onBeforeCompile = function (shader, renderer) {
     compile.call(this, shader, renderer);
+    if (shader.defines?.TK_SURFACE_PASS) return;
     shader.uniforms.tkVisibility = {
       get value() {
         return inputs.lighting!.visibility;
       },
     };
     let fragment =
-      "precision highp float;\nuniform highp sampler2D tkVisibility;\n" + shader.fragmentShader;
-    if (aoStrength) fragment = fragment.replace("#include <aomap_fragment>", ambient);
+      "precision highp float;\nprecision highp int;\nuniform highp sampler2D tkVisibility;\n" +
+      shader.fragmentShader;
+    if (aoStrength)
+      fragment = fragment
+        .replace("#include <envmap_physical_pars_fragment>", environment)
+        .replace(
+          "#include <lights_fragment_maps>",
+          `tkMask=texelFetch(tkVisibility,ivec2(gl_FragCoord.xy),0);
+           tkBent=tkMask.g>=1.0 ? geometryNormal : tkDecodeVisibilityNormal(tkMask.ba);
+           #include <lights_fragment_maps>`,
+        )
+        .replace("#include <aomap_fragment>", ambient);
     if (contact) {
       const matrices = shader.uniforms.directionalShadowMatrix!;
       shader.uniforms.tkPrimary = {
@@ -135,7 +229,10 @@ export function installVisibilityGL(material: Material, inputs: ViewInputs) {
   };
 }
 
-const shared = `precision highp float;
+export const visibilityGLSL = `precision highp float;
+precision highp int;
+${encode}
+${decodeVisibilityNormalGL}
 ${spatialDepthGLSL}
 uniform highp sampler2D tkDepth, tkSurface, tkOcclusion;
 uniform mat4 tkProjection, tkInverse;
@@ -147,10 +244,7 @@ vec3 viewPoint(ivec2 p,float depth) {
   return v.xyz/v.w;
 }
 vec3 normalAt(ivec2 p) {
-  vec2 f = texelFetch(tkSurface,p,0).rg*2.0-1.0;
-  vec3 n = vec3(f,1.0-abs(f.x)-abs(f.y));
-  n.xy -= mix(vec2(-1),vec2(1),step(vec2(0),n.xy))*max(-n.z,0.0);
-  return normalize(n);
+  return tkDecodeVisibilityNormal(texelFetch(tkSurface,p,0).rg);
 }
 float noise(ivec2 p) {
   return fract(52.982*fract(dot(vec2(p),vec2(0.06711,0.00584))));
@@ -206,12 +300,13 @@ void main() {
   vec3 n=normalAt(p);
   float radius=tkAo.x;
   float projected=0.5*float(size.y)*tkProjection[1][1]/(perspective ? -point.z : 1.0);
-  if (radius*projected<1.0) {gl_FragColor=vec4(1.0); return;}
+  if (radius*projected<1.0) {gl_FragColor=vec4(n*0.5+0.5,1.0); return;}
   float azimuth=noise(p);
   float offset=noise(p.yx+ivec2(31,7));
   vec3 origin=point+eye*max(0.0005,-point.z*0.0002);
   float total=0.0;
   float openArc=0.0;
+  vec3 bend=vec3(0.0);
   for (int i=0;i<int(tkAo.z);++i) {
     float angle=3.14159265*(float(i)+azimuth)/tkAo.z;
     vec2 dir=vec2(cos(angle),sin(angle));
@@ -232,6 +327,9 @@ void main() {
         if (emptyDepth(z)) continue;
         vec3 ray=viewPoint(q,z)-origin;
         float r2=dot(ray,ray);
+        // Subpixel direction rounding and RG8 octahedral normals can put a coplanar
+        // tap just above the analytic horizon. Do not bend an open plane toward it.
+        if (dot(n,ray)<=0.018*sqrt(r2)) continue;
         float fade=min(1.0,r2/(radius*radius));
         float sampleCos=dot(eye,ray)*inversesqrt(max(r2,1e-12));
         horizon[side]+=max(0.0,sampleCos-horizon[side])*(1.0-fade);
@@ -241,9 +339,13 @@ void main() {
     vec2 arc=cs.x-cos(2.0*h-gamma)+2.0*h*cs.y;
     total+=weight*0.25*(arc.x+arc.y);
     openArc+=weight*(cs.x+gamma*cs.y);
+    // Rotate the normal by the shift of the visible arc's midpoint from the open arc.
+    float shift=0.5*(h.x+h.y)-gamma;
+    bend+=weight*sin(shift)*(tangent*cs.x-eye*cs.y);
   }
   float visibility=openArc>1e-5 ? clamp(total/openArc,0.0,1.0) : 1.0;
-  gl_FragColor=vec4(visibility);
+  vec3 bent=normalize(n+bend*(2.0/tkAo.z));
+  gl_FragColor=vec4(bent*0.5+0.5,visibility);
 }`;
 
 // Filter at half resolution horizontally, then reconstruct the two
@@ -258,14 +360,15 @@ vec3 planeTangent(ivec2 p,ivec2 axis,float d,vec3 center) {
   float slope=0.5*(sign(a)+sign(b))*min(abs(a),abs(b));
   return viewPoint(p+axis,d+slope)-center;
 }
-float filterAO(ivec2 p,float d,vec3 center) {
+vec4 filterAO(ivec2 p,float d,vec3 center) {
   vec3 tangentX=planeTangent(p,ivec2(1,0),d,center);
   vec3 tangentY=planeTangent(p,ivec2(0,1),d,center);
   vec3 normal=normalize(cross(tangentX,tangentY));
   ivec2 size=textureSize(tkOcclusion,0);
   vec2 source=vec2(p)*0.5;
   float tolerance=max(0.002,tkAo.x*0.035);
-  vec2 result=vec2(0.0);
+  vec4 result=vec4(0.0);
+  float weights=0.0;
   #ifdef TK_HORIZONTAL
   for (int i=-2;i<=2;i++) {
     ivec2 q=ivec2(source)+ivec2(i,0);
@@ -281,9 +384,10 @@ float filterAO(ivec2 p,float d,vec3 center) {
     if (emptyDepth(z)) continue;
     float distanceToPlane=abs(dot(normal,viewPoint(q*2,z)-center));
     weight*=1.0-smoothstep(tolerance,2.0*tolerance,distanceToPlane);
-    result+=vec2(texelFetch(tkOcclusion,q,0).r,1.0)*weight;
+    result+=texelFetch(tkOcclusion,q,0)*weight;
+    weights+=weight;
   }
-  return result.y>0.00001 ? result.x/result.y : 1.0;
+  return weights>0.00001 ? result/weights : vec4(normalAt(p)*0.5+0.5,1.0);
 }`;
 
 const horizontal = `
@@ -293,7 +397,7 @@ void main() {
   ivec2 p=ivec2(gl_FragCoord.xy)*2;
   float d=texelFetch(tkDepth,p,0).r;
   if (emptyDepth(d)) {gl_FragColor=vec4(1.0); return;}
-  gl_FragColor=vec4(filterAO(p,d,viewPoint(p,d)));
+  gl_FragColor=filterAO(p,d,viewPoint(p,d));
 }`;
 
 const combine = `
@@ -306,14 +410,16 @@ void main() {
   float visibility=contactShadow(p,v,n);
   float ao=1.0;
   #ifdef TK_GTAO
-    ao=mix(1.0,filterAO(p,d,v),tkAo.y);
+    vec4 data=filterAO(p,d,v);
+    ao=mix(1.0,data.a,tkAo.y);
+    if (ao<1.0) n=mix(n,data.rgb*2.0-1.0,tkAo.y);
   #endif
-  gl_FragColor=vec4(visibility,ao,0.0,1.0);
+  gl_FragColor=vec4(visibility,ao,tkOct(n));
 }`;
 
 export function surfaceGL(renderer: WebGLRenderer): SurfaceBackend<WebGLRenderTarget> {
   return {
-    material: geometry,
+    material: geometryGL,
     flood: () => outlineFloodGL(renderer),
     visibility(surface) {
       const inputs = new VisibilityUniforms();
@@ -330,7 +436,7 @@ export function surfaceGL(renderer: WebGLRenderer): SurfaceBackend<WebGLRenderTa
         const material = new ShaderMaterial({
           name: "SpatialVisibility",
           vertexShader: "void main(){gl_Position=vec4(position.xy,0.0,1.0);}",
-          fragmentShader: shared + shader,
+          fragmentShader: visibilityGLSL + shader,
           uniforms: {
             tkDepth: depth,
             tkSurface: normals,

@@ -23,23 +23,31 @@ export class ParticleBudget3D {
   private readonly sources = new Set<ParticleRows3D>();
   private readonly layers: ParticleOutputDiagnostic[] = [];
   private limits: (typeof effectLimits)[keyof typeof effectLimits] = effectLimits.low;
-  private drawables = 0;
+  private batches = 0;
+  private instances = 0;
+  private readonly admitted = new Map<ParticleRows3D, number>();
+  get availableBatches() {
+    return this.batches;
+  }
   private triangles = 0;
   private points = 0;
   private lights = 0;
   private trailPoints = 0;
   private measure = false;
 
-  begin(app: App, measure: boolean) {
-    const { quality, effectUsage } = app.get(Render);
+  begin(app: App, measure: boolean, scratch?: readonly ParticleBinding3D[]) {
+    const { quality, effectUsage: live } = app.get(Render);
+    const effectUsage = scratch ? { triangles: 0, batches: 0, instances: 0, trailPoints: 0 } : live;
     const limits = (this.limits = effectLimits[quality]);
     this.triangles = Math.max(0, limits.triangles - effectUsage.triangles);
-    this.drawables = Math.max(0, limits.drawables - effectUsage.drawables);
+    this.batches = Math.max(0, limits.batches - effectUsage.batches);
+    this.instances = Math.max(0, limits.instances - effectUsage.instances);
+    this.admitted.clear();
     this.points = Math.max(0, limits.trailPoints - effectUsage.trailPoints);
     this.lights = this.trailPoints = this.layers.length = 0;
     this.sources.clear();
     this.measure = measure;
-    return Array.from(particleBindings3D(app)).sort((a, b) => rank(a) - rank(b));
+    return Array.from(scratch ?? particleBindings3D(app)).sort((a, b) => rank(a) - rank(b));
   }
 
   light(binding: Light) {
@@ -51,44 +59,57 @@ export class ParticleBudget3D {
   }
 
   /** The renderer supplies its real batching cost and reports absent beam endpoints. */
-  geometry(binding: Solid, batched: boolean, cost: number, draw: (count: number) => number) {
-    const requested = binding.particles.count;
-    const room = batched && this.drawables ? requested : this.drawables;
-    const cap =
-      !batched && binding.kind !== "beam" && binding.drawableShare !== undefined
-        ? Math.max(1, Math.floor(this.limits.drawables * binding.drawableShare))
-        : requested;
-    const count = Math.min(cap, requested, room, Math.floor(this.triangles / cost));
+  geometry(
+    binding: Solid,
+    batched: boolean,
+    cost: number,
+    draw: (count: number) => number,
+    sorted = false,
+  ) {
+    const rows = binding.particles;
+    const used = this.admitted.get(rows) ?? 0;
+    const copies = rows.reservedInstances ? Infinity : used + this.instances;
+    const triangles = Math.floor(this.triangles / cost);
+    const room = batched && this.batches ? rows.count : this.batches;
+    const count = Math.min(room, rows.count, copies, triangles);
     const admitted = count ? draw(count) : 0;
     this.record(
       binding,
       admitted,
       admitted < count
         ? "endpoints"
-        : count === cap
-          ? "limit"
-          : count < room
+        : count === copies
+          ? "instances"
+          : count === triangles
             ? "triangles"
-            : "drawables",
+            : "batches",
     );
+    if (!rows.reservedInstances && admitted > used) {
+      this.admitted.set(rows, admitted);
+      this.instances -= admitted - used;
+    }
     this.triangles -= cost * admitted;
-    this.drawables -= batched ? Number(admitted > 0) : admitted;
+    // A transparent run can merge across emitters, or split at a glass surface.
+    if (!sorted) this.batches -= batched ? Number(admitted > 0) : admitted;
   }
 
   /** Return the newest suffix that fits. Broken runs can submit fewer triangles. */
   trail(binding: Trail, requested: number) {
     const maxPoints = Math.floor(this.triangles / 2) + 1;
-    const count = this.drawables ? Math.min(requested, this.points, maxPoints) : 0;
+    const cap = binding.kind === "ribbon" ? (binding.maxPoints ?? requested) : requested;
+    const count = this.batches ? Math.min(cap, requested, this.points, maxPoints) : 0;
     this.record(
       binding,
       count < 2 ? 0 : count,
       requested < 2
         ? "endpoints"
-        : !this.drawables
-          ? "drawables"
-          : this.points <= maxPoints
-            ? "trailPoints"
-            : "triangles",
+        : !this.batches
+          ? "batches"
+          : count === cap
+            ? "limit"
+            : this.points <= maxPoints
+              ? "trailPoints"
+              : "triangles",
     );
     if (count < 2) return 0;
     this.points -= count;
@@ -97,7 +118,7 @@ export class ParticleBudget3D {
   }
 
   submitTrail(triangles: number) {
-    if (triangles) this.drawables--;
+    if (triangles) this.batches--;
     this.triangles -= triangles;
   }
 

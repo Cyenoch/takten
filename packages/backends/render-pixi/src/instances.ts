@@ -180,6 +180,47 @@ export function destroyQuads(quads: QuadInstances): void {
   quads.geometry.destroy(true);
 }
 
+const wordViews = new WeakMap<Float32Array | Uint32Array, Int32Array>();
+
+/** Send one span of changed words. The caller reuses its scratch array for subsequent views. */
+export function uploadGeometry(
+  buffer: Buffer,
+  data: Float32Array | Uint32Array,
+  activeWords: number,
+  viewWords = activeWords,
+): void {
+  const previous = buffer.data;
+  if (previous.length !== viewWords) {
+    // Pixi derives bounds and index counts from the views. Reuse storage when a view shrinks.
+    const storage =
+      previous.buffer.byteLength >= viewWords * 4
+        ? previous.buffer
+        : new ArrayBuffer(data.byteLength);
+    const next =
+      data instanceof Float32Array
+        ? new Float32Array(storage, 0, viewWords)
+        : new Uint32Array(storage, 0, viewWords);
+    next.set(data.subarray(0, activeWords));
+    buffer.data = next;
+    return;
+  }
+
+  // Compare raw words: packed colours can represent NaNs and signed zero as floats.
+  let words = wordViews.get(data);
+  if (!words) {
+    words = new Int32Array(data.buffer, data.byteOffset, data.length);
+    wordViews.set(data, words);
+  }
+  const submitted = buffer.dataInt32;
+  let first = 0;
+  while (first < activeWords && submitted[first] === words[first]) first++;
+  if (first === activeWords) return;
+  let end = activeWords;
+  while (submitted[end - 1] === words[end - 1]) end--;
+  submitted.set(words.subarray(first, end), first);
+  buffer.update((end - first) * 4, first * 4);
+}
+
 /** Quads with their own data each, drawn by one call. Its buffer grows and is reused every frame. */
 export class InstancedQuads {
   readonly mesh: Mesh<Geometry, Shader>;
@@ -193,7 +234,9 @@ export class InstancedQuads {
   }
 
   set(data: Float32Array, count: number, blend: BLEND_MODES): void {
-    this.quads.buffer.data = data;
+    // Instance count controls the draw, so retain the whole pool as the active count changes.
+    const { buffer, words } = this.quads;
+    uploadGeometry(buffer, data, count * words, Math.max(buffer.data.length, data.length));
     this.quads.geometry.instanceCount = count;
     this.mesh.blendMode = blend;
   }

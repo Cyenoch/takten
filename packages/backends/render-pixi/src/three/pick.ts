@@ -2,6 +2,7 @@ import type { App } from "@takten/core";
 import { entitySlot, type EntityId, type World } from "@takten/ecs";
 import {
   Render,
+  SpatialMaterialBuffer,
   worldOfCamera,
   type SpatialPick,
   type View,
@@ -10,7 +11,9 @@ import {
 } from "@takten/render";
 import {
   Bone,
+  BufferGeometry,
   Frustum,
+  InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
   Mesh,
@@ -19,12 +22,12 @@ import {
   Scene,
   Skeleton,
   SkinnedMesh,
+  Vector2,
   Vector3,
   Vector4,
   WebGLRenderer,
   WebGLRenderTarget,
   type Material,
-  type BufferGeometry,
   type OrthographicCamera,
   type PerspectiveCamera,
   type Texture,
@@ -35,6 +38,12 @@ import { installCut, cutSample, type CoverageSample } from "./cutaway";
 import type { SpatialDevice } from "./device";
 import { cloneSpatialCamera, spatialDepthTexture } from "./depth";
 import { installMaskGL } from "./maskGL";
+import { surfaceBindings, type ProgramBinding } from "./programs";
+import { installCoverage } from "./viewMaterials";
+import { geometryGL } from "./visibilityGL";
+import { boneTexture, crowds, skinAttributes, type CrowdBinding } from "./crowd";
+import { installCrowdGL } from "./crowdGL";
+import { geometryBatches } from "./geometryBatch";
 import { retainTerrain } from "./terrain";
 import {
   bendTexture,
@@ -66,8 +75,22 @@ type Coverage = Pick<
   | "depthWrite"
   | "transparent"
   | "alphaTest"
+  | "alphaHash"
+  | "forceSinglePass"
+  | "polygonOffset"
+  | "polygonOffsetFactor"
+  | "polygonOffsetUnits"
   | "visible"
 > & {
+  program?: Pick<
+    ProgramBinding,
+    "values" | "sampling" | "map" | "detail" | "layers" | "imported"
+  > & {
+    shader: ProgramBinding["program"]["shader"];
+    vertexColors: boolean;
+    tint: Vector4;
+    horizon?: Vector2;
+  };
   map?: Texture | null;
   alphaMap?: Texture | null;
   cut?: CoverageSample;
@@ -75,14 +98,15 @@ type Coverage = Pick<
   detail?: number;
 };
 
-export function idMaterial(original: Coverage, id: number) {
-  const material = new MeshLambertMaterial({
-    color: 0,
-    map: original.map ?? null,
-    alphaMap: original.alphaMap ?? null,
+const transparentCutoff = 1e-7;
+
+function coverageState(original: Coverage) {
+  return {
     side: original.side,
-    vertexColors: original.vertexColors,
-    opacity: original.opacity,
+    forceSinglePass: original.forceSinglePass,
+    polygonOffset: original.polygonOffset,
+    polygonOffsetFactor: original.polygonOffsetFactor,
+    polygonOffsetUnits: original.polygonOffsetUnits,
     depthTest: original.depthTest,
     depthFunc: original.depthFunc,
     depthWrite: original.depthWrite,
@@ -90,9 +114,21 @@ export function idMaterial(original: Coverage, id: number) {
     blending: NoBlending,
     toneMapped: false,
     fog: false,
-    alphaTest: original.alphaTest || (original.transparent ? 1e-7 : 0),
+    alphaHash: original.alphaHash,
+    alphaTest: original.alphaTest || (original.transparent ? transparentCutoff : 0),
+    visible: original.visible,
+  } as const;
+}
+
+export function idMaterial(original: Coverage, id: number) {
+  const material = new MeshLambertMaterial({
+    color: 0,
+    map: original.map ?? null,
+    alphaMap: original.alphaMap ?? null,
+    vertexColors: original.vertexColors,
+    opacity: original.opacity,
+    ...coverageState(original),
   });
-  material.visible = original.visible;
   material.emissive.setRGB((id >> 16) / 255, ((id >> 8) & 255) / 255, (id & 255) / 255);
   return material;
 }
@@ -104,7 +140,14 @@ interface Draw {
   renderOrder: number;
   material: Coverage | Coverage[];
   matrix: Matrix4;
-  instances?: { offset: number; count: number; coverage?: number };
+  instances?: {
+    offset: number;
+    count: number;
+    coverage?: number;
+    palette?:
+      | { offset: number; rows: number; vertex: import("./vertexAnimation").VertexImage }
+      | { offset: number; width: number; half: boolean; rows: number; vertex?: undefined };
+  };
   morph?: number[];
   skin?: {
     joints: Matrix4[];
@@ -116,6 +159,14 @@ interface Draw {
 
 // Only numeric data survives a picture. Leave resource ownership with the picture itself.
 class PickStorage {
+  readonly programs: {
+    shader: ProgramBinding["program"]["shader"];
+    values: SpatialMaterialBuffer;
+  }[] = [];
+  readonly tints: Vector4[] = [];
+  readonly horizons: Vector2[] = [];
+  readonly frustum = new Frustum();
+  readonly projection = new Matrix4();
   readonly matrices: Matrix4[] = [];
   readonly joints: Matrix4[][] = [];
   readonly masks: CoverageSample[] = [];
@@ -133,13 +184,22 @@ function copyNumbers<T extends number>(source: T[], target: T[]) {
 
 /** Keep sampled data only. The one-pixel scene and all ID resources are demand driven. */
 function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = new PickStorage()) {
+  let allocations = 0;
   let matrices = 0,
     skeletons = 0,
     masks = 0,
     batches = 0,
+    programs = 0,
+    horizons = 0,
     morphs = 0,
     used = 0;
-  const matrix = (source: Matrix4) => (storage.matrices[matrices++] ??= new Matrix4()).copy(source);
+  const matrix = (source: Matrix4) => {
+    if (matrices === storage.matrices.length) {
+      storage.matrices.push(new Matrix4());
+      allocations++;
+    }
+    return storage.matrices[matrices++]!.copy(source);
+  };
   function copyInstances(source: TypedArray, length: number) {
     const start = used;
     used += length;
@@ -147,11 +207,14 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
       const expanded = new Float32Array(Math.max(used, storage.instances.length * 2));
       expanded.set(storage.instances);
       storage.instances = expanded;
+      allocations++;
     }
-    storage.instances.set(source.length === length ? source : source.subarray(0, length), start);
+    if (source.length === length) storage.instances.set(source, start);
+    else for (let i = 0; i < length; i++) storage.instances[start + i] = source[i]!;
     return start;
   }
   const draws: Draw[] = [];
+  let fullRaster = false;
   const sources = new Set<Source>();
   const releases: (() => void)[] = [];
   const materials = new Map<Material, Coverage>();
@@ -171,15 +234,55 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
       depthWrite,
       transparent,
       alphaTest,
+      alphaHash,
+      forceSinglePass,
+      polygonOffset,
+      polygonOffsetFactor,
+      polygonOffsetUnits,
       visible,
     } = material;
-    const masked = transparent || alphaTest > 0 || !!material.userData.instanceCoverage;
+    fullRaster ||= alphaHash;
+    const masked =
+      transparent || alphaHash || alphaTest > 0 || !!material.userData.instanceCoverage;
     const landscape = landscapeSamples.get(material);
     const plant = landscape?.foliage;
     const map = masked || plant ? (material.map ?? null) : null;
     const alphaMap = masked ? (material.alphaMap ?? null) : null;
     if (map) textures.add(map);
     if (alphaMap) textures.add(alphaMap);
+    const binding = surfaceBindings.get(material);
+    let program: Coverage["program"];
+    if (binding && visible) {
+      const { shader, vertexColors, tint, horizon } = binding.program;
+      if (
+        !shader.spatial.color &&
+        !shader.spatial.depth &&
+        (masked || shader.spatial.discards !== false)
+      ) {
+        fullRaster ||= shader.spatial.viewDependent !== false;
+        if (binding.map) textures.add(binding.map);
+        if (binding.detail) textures.add(binding.detail);
+        if (binding.layers) textures.add(binding.layers);
+        let snapshot = storage.programs[programs];
+        if (snapshot?.shader !== shader) {
+          snapshot = { shader, values: new SpatialMaterialBuffer(shader) };
+          storage.programs[programs] = snapshot;
+          allocations++;
+        }
+        program = {
+          shader,
+          vertexColors,
+          tint: (storage.tints[programs++] ??= new Vector4()).copy(tint),
+          horizon: horizon && (storage.horizons[horizons++] ??= new Vector2()).copy(horizon),
+          values: snapshot.values.copy(binding.values),
+          map: binding.map,
+          detail: binding.detail,
+          layers: binding.layers,
+          sampling: binding.sampling,
+          imported: binding.imported,
+        };
+      }
+    }
     const source = cutSample.get(material);
     let cut: CoverageSample | undefined;
     if (source) {
@@ -198,7 +301,10 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
     if (plant) {
       if (!fieldCopied) {
         const bytes = plant.field.image.data as Uint8Array;
-        if (storage.bend?.length !== bytes.length) storage.bend = new Uint8Array(bytes.length);
+        if (storage.bend?.length !== bytes.length) {
+          storage.bend = new Uint8Array(bytes.length);
+          allocations++;
+        }
         storage.bend.set(bytes);
         fieldCopied = true;
       }
@@ -212,6 +318,7 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
       };
     }
     const result = {
+      program,
       foliage,
       detail: landscape?.detail?.x,
       cut,
@@ -223,6 +330,11 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
       depthWrite,
       transparent,
       alphaTest,
+      alphaHash,
+      forceSinglePass,
+      polygonOffset,
+      polygonOffsetFactor,
+      polygonOffsetUnits,
       visible,
       map,
       alphaMap,
@@ -230,8 +342,8 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
     materials.set(material, result);
     return result;
   }
-  const frustum = new Frustum().setFromProjectionMatrix(
-    new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+  const frustum = storage.frustum.setFromProjectionMatrix(
+    storage.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
     camera.coordinateSystem,
     camera.reversedDepth,
   );
@@ -242,6 +354,26 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
     root.traverseVisible((mesh) => {
       if (!(mesh instanceof Mesh) || !mesh.layers.test(camera.layers)) return;
       if (mesh.frustumCulled && !frustum.intersectsObject(mesh)) return;
+      if (mesh instanceof InstancedMesh && !mesh.count) return;
+      const group = geometryBatches.get(mesh);
+      if (group) {
+        const material = Array.isArray(mesh.material)
+          ? mesh.material.map(coverage)
+          : coverage(mesh.material);
+        for (const member of group.members) {
+          const source = member.draw.root.userData.modelInstance;
+          if (source) sources.add(source);
+          draws.push({
+            owner: { world: owner.world, entity: member.entity },
+            id: mesh.id,
+            geometry: member.mesh.geometry,
+            renderOrder: mesh.renderOrder,
+            material,
+            matrix: matrix(group.slots.get(member.mesh.geometry)!.matrix),
+          });
+        }
+        return;
+      }
       const draw: Draw = {
         owner: { world: owner.world, entity: owner.entity },
         id: mesh.id,
@@ -275,11 +407,37 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
       }
       if (mesh instanceof InstancedMesh) {
         const attribute = mesh.geometry.getAttribute("tkCoverage");
-        draw.instances = {
-          offset: copyInstances(mesh.instanceMatrix.array, 16 * mesh.count),
-          count: mesh.count,
-          coverage: attribute && copyInstances(attribute.array, 2 * mesh.count),
-        };
+        const offset = copyInstances(mesh.instanceMatrix.array, 16 * mesh.count);
+        const coverage = attribute && copyInstances(attribute.array, 2 * mesh.count);
+        // A blended batch reads its per-instance cutoff instead of the material's alphaTest.
+        if (coverage !== undefined && !Array.isArray(draw.material) && draw.material.transparent) {
+          for (let i = coverage + 1; i < used; i += 2) storage.instances[i] ||= transparentCutoff;
+        }
+        draw.instances = { offset, count: mesh.count, coverage };
+        const crowd = crowds.get(mesh);
+        if (crowd) {
+          const { width, image } = crowd.texture;
+          const data = image.data!;
+          const rows = copyInstances(crowd.rows.array, mesh.count * crowd.rows.stride);
+          if (crowd.vertex) {
+            const image = crowd.vertex;
+            image.retain();
+            releases.push(() => image.release());
+            draw.instances.palette = { offset: used, rows, vertex: image };
+          } else {
+            draw.instances.palette = {
+              offset: used,
+              width,
+              half: data instanceof Uint16Array,
+              rows,
+            };
+            for (let i = 0; i < mesh.count; i++) {
+              const start = crowd.rows.array[i * crowd.rows.stride]! * width * 4;
+              storage.instances[rows + i * crowd.rows.stride] = i;
+              copyInstances(data.subarray(start, start + width * 4), width * 4);
+            }
+          }
+        }
       }
       draws.push(draw);
     });
@@ -290,7 +448,16 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
     const release = device.retainCoverage(texture);
     if (release) releases.push(release);
   }
-  return { draws, sources, camera: sampledCamera, references: 1, releases, storage };
+  return {
+    draws,
+    sources,
+    fullRaster,
+    camera: sampledCamera,
+    references: 1,
+    releases,
+    storage,
+    allocations,
+  };
 }
 
 interface Picture extends ReturnType<typeof sample> {
@@ -307,10 +474,46 @@ function release(picture: ReturnType<typeof sample>) {
   return picture.storage;
 }
 
+function selectionBatch(
+  source: BufferGeometry,
+  material: Material | Material[],
+  instances: NonNullable<Draw["instances"]>,
+  values: Float32Array,
+  ids: InstancedBufferAttribute,
+) {
+  const { offset, count, coverage } = instances;
+  const geometry = new BufferGeometry();
+  geometry.setIndex(source.index);
+  for (const [name, attribute] of Object.entries(source.attributes))
+    geometry.setAttribute(name, attribute);
+  if (!instances.palette) geometry.morphAttributes = source.morphAttributes;
+  geometry.morphTargetsRelative = source.morphTargetsRelative;
+  geometry.setDrawRange(source.drawRange.start, source.drawRange.count);
+  for (const group of source.groups)
+    geometry.addGroup(group.start, group.count, group.materialIndex);
+  geometry.setAttribute("tkPickId", ids);
+  if (instances.palette)
+    skinAttributes(
+      geometry,
+      values.subarray(instances.palette.rows, instances.palette.offset),
+      !!instances.palette.vertex,
+    );
+  if (coverage !== undefined) {
+    const rows = values.subarray(coverage, coverage + 2 * count);
+    geometry.setAttribute("tkCoverage", new InstancedBufferAttribute(rows, 2));
+  }
+  const batch = new InstancedMesh(geometry, material, count);
+  batch.userData.sourceGeometry = source;
+  batch.instanceMatrix.array.set(values.subarray(offset, offset + 16 * count));
+  return batch;
+}
+
 function buildSelection(
   picture: ReturnType<typeof sample>,
   game: World,
   device: SpatialDevice,
+  width: number,
+  height: number,
   px = 0,
   py = 0,
 ) {
@@ -319,6 +522,7 @@ function buildSelection(
   const materials: Material[] = [];
   let field: ReturnType<typeof bendTexture> | undefined;
   const skeletons: Skeleton[] = [];
+  const palettes: Texture[] = [];
   const values = picture.storage.instances;
   // The renderer breaks equal transparent depths by object ID. Create proxies in that same order.
   const ordered = picture.draws.slice().sort((a, b) => a.id - b.id);
@@ -333,84 +537,135 @@ function buildSelection(
     skin: binding,
   } of ordered) {
     const count = instances?.count ?? 1;
+    const ids = instances && new InstancedBufferAttribute(new Float32Array(count * 3), 3);
+    let id = 0;
+    const domain = owner.world === game ? 1 : 2;
     for (let i = 0; i < count; i++) {
       const entity = owner.entities?.[i] ?? owner.entity;
-      const id = ((owner.world === game ? 1 : 2) << 16) | entitySlot(entity);
+      const slot = entitySlot(entity);
+      id = (domain << 16) | slot;
       identities.set(id, { world: owner.world, entity });
-      const variant = (original: Coverage) => {
-        const offset = instances?.coverage;
-        const result = idMaterial(
-          offset !== undefined
-            ? {
-                ...original,
-                opacity: values[offset + 2 * i]!,
-                alphaTest: values[offset + 2 * i + 1]!,
-              }
-            : original,
-          id,
-        );
-        const landscape: LandscapeInputs = {};
-        if (original.foliage) {
-          field ??= bendTexture(picture.storage.bend!);
-          landscape.foliage = { ...original.foliage, field };
-        }
-        if (original.detail) landscape.detail = new Vector3(original.detail, px, py);
-        if (
-          device.viewMaterial &&
-          (original.cut || result.alphaTest > 0 || original.foliage || original.detail)
-        ) {
-          const masked = device.viewMaterial(result, { cut: original.cut, ...landscape });
-          materials.push(masked);
-          result.dispose();
-          return masked;
-        }
-        if (result.alphaTest > 0 && result.map && result.vertexColors) installMaskGL(result);
+      ids?.setXYZ(i, domain / 255, (slot >> 8) / 255, (slot & 255) / 255);
+    }
+    const saved = instances?.palette;
+    let palette: CrowdBinding | undefined;
+    if (saved?.vertex) palette = { texture: saved.vertex.texture, vertex: saved.vertex };
+    else if (saved) {
+      const data = values.subarray(saved.offset, saved.offset + count * saved.width * 4);
+      const texture = boneTexture(saved.half ? new Uint16Array(data) : data, saved.width);
+      palette = { texture };
+      palettes.push(texture);
+    }
+    const variant = (original: Coverage) => {
+      const landscape: LandscapeInputs = {};
+      if (original.foliage) {
+        field ??= bendTexture(picture.storage.bend!);
+        landscape.foliage = { ...original.foliage, field };
+      }
+      if (original.detail) landscape.detail = new Vector3(original.detail, px, py);
+      const snapshot = original.program;
+      let result: Material;
+      if (snapshot) {
+        const {
+          shader,
+          vertexColors,
+          tint,
+          horizon,
+          map,
+          detail,
+          layers,
+          values,
+          sampling,
+          imported,
+        } = snapshot;
+        const program = device.createProgram(shader, vertexColors, imported?.channel);
+        result = program.material;
+        Object.assign(result, coverageState(original));
+        program.tint.copy(tint);
+        if (horizon) program.horizon!.copy(horizon);
+        program.update(values, map, detail, layers, sampling, imported);
+        program.bind(picture.camera, width, height);
+      } else result = idMaterial(original, id);
+      const rows = instances?.coverage !== undefined;
+      const pick = instances
+        ? "instances"
+        : snapshot
+          ? new Vector4(domain, (id >> 8) & 255, id & 255, 255).divideScalar(255)
+          : undefined;
+      if (
+        device.viewMaterial &&
+        (pick || original.cut || result.alphaTest > 0 || original.foliage || original.detail)
+      ) {
+        const masked = device.viewMaterial(result, {
+          cut: original.cut,
+          instances: rows,
+          palette,
+          pick,
+          ...landscape,
+        });
+        result.dispose();
+        result = masked;
+      } else {
+        if (rows) installCoverage(result);
+        else if (!snapshot && result.alphaTest > 0 && original.vertexColors) installMaskGL(result);
+        if (palette) installCrowdGL(result, palette);
         if (original.cut) installCut(result, original.cut);
         if (original.foliage || original.detail) installLandscapeGL(result, landscape);
-        materials.push(result);
-        return result;
-      };
-      const coverage = Array.isArray(material) ? material.map(variant) : variant(material);
-      let proxy: Mesh;
-      if (binding) {
-        const skin = new SkinnedMesh(geometry, coverage);
-        const bones = binding.joints.map((world) => {
-          const bone = new Bone();
-          bone.matrixWorld.copy(world);
-          return bone;
-        });
-        const skeleton = new Skeleton(bones, binding.inverses);
-        skeletons.push(skeleton);
-        skin.bindMode = binding.bindMode;
-        skin.bind(skeleton, binding.bindMatrix);
-        proxy = skin;
-      } else {
-        proxy = new Mesh(geometry, coverage);
+        if (pick) {
+          const masked = geometryGL(result, false, undefined, pick);
+          result.dispose();
+          result = masked;
+        }
       }
-      if (morph) proxy.morphTargetInfluences = morph;
-      proxy.renderOrder = renderOrder;
-      proxy.matrixAutoUpdate = false;
-      proxy.matrix.copy(matrix);
-      if (instances)
-        proxy.matrix.multiply(new Matrix4().fromArray(values, instances.offset + i * 16));
-      proxy.frustumCulled = false;
-      scene.add(proxy);
-    }
+      materials.push(result);
+      return result;
+    };
+    const coverage = Array.isArray(material) ? material.map(variant) : variant(material);
+    let proxy: Mesh;
+    if (binding) {
+      const skin = new SkinnedMesh(geometry, coverage);
+      const bones = binding.joints.map((world) => {
+        const bone = new Bone();
+        bone.matrixWorld.copy(world);
+        return bone;
+      });
+      const skeleton = new Skeleton(bones, binding.inverses);
+      skeletons.push(skeleton);
+      skin.bindMode = binding.bindMode;
+      skin.bind(skeleton, binding.bindMatrix);
+      proxy = skin;
+    } else if (instances && ids) {
+      proxy = selectionBatch(geometry, coverage, instances, values, ids);
+    } else proxy = new Mesh(geometry, coverage);
+    if (morph) proxy.morphTargetInfluences = morph;
+    proxy.renderOrder = renderOrder;
+    proxy.matrixAutoUpdate = false;
+    proxy.matrix.copy(matrix);
+    proxy.frustumCulled = false;
+    scene.add(proxy);
   }
   return {
     scene,
     identities,
-    dispose(keepMaterials = false) {
-      if (!keepMaterials) field?.dispose();
+    dispose() {
       for (const skeleton of skeletons) skeleton.dispose();
-      if (!keepMaterials) for (const material of materials) material.dispose();
-      for (const proxy of scene.children) proxy.dispose();
-      scene.clear();
-      scene.dispose();
-    },
-    releaseMaterials() {
+      for (const image of palettes) image.dispose();
       field?.dispose();
       for (const material of materials) material.dispose();
+      for (const proxy of scene.children) {
+        proxy.dispose();
+        if (proxy instanceof InstancedMesh) {
+          // The picture borrows the source vertex and index buffers from the live scene.
+          const layout = proxy.geometry;
+          layout.setIndex(null);
+          for (const name of Object.keys(proxy.userData.sourceGeometry.attributes))
+            layout.deleteAttribute(name);
+          layout.morphAttributes = {};
+          layout.dispose();
+        }
+      }
+      scene.clear();
+      scene.dispose();
     },
   };
 }
@@ -432,7 +687,7 @@ export function prepareIds(
   pin?: (release: () => void) => void,
 ) {
   const picture = sample(device, scene, camera);
-  const selection = buildSelection(picture, game, device);
+  const selection = buildSelection(picture, game, device, 1, 1);
   const target = new WebGLRenderTarget(1, 1, {
     depthTexture: spatialDepthTexture(1, 1, picture.camera.reversedDepth),
   });
@@ -445,12 +700,12 @@ export function prepareIds(
       device.leave();
     }
     if (pin) {
-      pin(selection.releaseMaterials);
+      pin(() => selection.dispose());
       retained = true;
     }
   } finally {
     target.dispose();
-    selection.dispose(retained);
+    if (!retained) selection.dispose();
     release(picture);
   }
 }
@@ -460,14 +715,25 @@ export function readId(
   scene: Scene,
   camera: Camera,
   target: WebGLRenderTarget,
+  x = 0,
+  y = 0,
+  width = 1,
+  height = 1,
 ) {
   const { renderer } = device;
   device.enter();
   try {
     drawId(device, scene, camera, target);
     return renderer instanceof WebGLRenderer
-      ? renderer.readRenderTargetPixelsAsync(target, 0, 0, 1, 1, new Uint8Array(4))
-      : renderer.readRenderTargetPixelsAsync(target, 0, 0, 1, 1);
+      ? renderer.readRenderTargetPixelsAsync(
+          target,
+          x,
+          target.height - height - y,
+          width,
+          height,
+          new Uint8Array(4 * width * height),
+        )
+      : renderer.readRenderTargetPixelsAsync(target, x, y, width, height);
   } finally {
     device.leave();
   }
@@ -530,6 +796,7 @@ export class SpatialPicker {
     }
   }
 
+  /** Return the number of new pose matrices and instance or bend buffers for this sample. */
   stage(
     view: View3D,
     scene: Scene,
@@ -541,13 +808,15 @@ export class SpatialPicker {
     const display = this.displayFor(view, destination);
     const storage = display?.spare;
     if (display) display.spare = undefined;
+    const picture = sample(this.device, scene, camera, storage);
     this.pending.push({
       view,
       width,
       height,
       destination,
-      ...sample(this.device, scene, camera, storage),
+      ...picture,
     });
+    return picture.allocations;
   }
 
   /** Only publish after the destination's final composite succeeded. */
@@ -578,6 +847,53 @@ export class SpatialPicker {
       return;
     }
     this.displays.add({ picture, intent: 0, reading: false });
+  }
+
+  /** Inspect the original coverage without advancing or superseding pointer reads. */
+  async readIds(view: View3D, destination?: number) {
+    const picture = this.displayFor(view, destination)?.picture;
+    if (!picture || !this.device.available || !this.timelineCurrent())
+      throw new Error("No displayed spatial sample for camera " + view.camera);
+    const { width, height } = picture;
+    picture.references++;
+    try {
+      const selection = buildSelection(picture, this.app.world, this.device, width, height);
+      const target = new WebGLRenderTarget(width, height, {
+        depthTexture: spatialDepthTexture(width, height, picture.camera.reversedDepth),
+      });
+      try {
+        const bytes = await readId(
+          this.device,
+          selection.scene,
+          picture.camera,
+          target,
+          0,
+          0,
+          width,
+          height,
+        );
+        const rgba = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (this.device.backend === "webgl2") {
+          const stride = 4 * width;
+          const row = new Uint8Array(stride);
+          for (
+            let top = 0, bottom = rgba.length - stride;
+            top < bottom;
+            top += stride, bottom -= stride
+          ) {
+            row.set(rgba.subarray(top, top + stride));
+            rgba.copyWithin(top, bottom, bottom + stride);
+            rgba.set(row, bottom);
+          }
+        }
+        return { width, height, rgba };
+      } finally {
+        target.dispose();
+        selection.dispose();
+      }
+    } finally {
+      release(picture);
+    }
   }
 
   async pick(view: View3D, x: number, y: number): Promise<SpatialPick> {
@@ -624,19 +940,42 @@ export class SpatialPicker {
       }
       display.reading = true;
       const camera = cloneSpatialCamera(picture.camera);
-      camera.setViewOffset(width, height, px, py, 1, 1);
+      // Hash derivatives and screen-space material inputs need the displayed raster.
+      const { fullRaster } = picture;
+      if (!fullRaster) camera.setViewOffset(width, height, px, py, 1, 1);
       // setViewOffset resets perspective aspect to the rounded raster dimensions.
-      if ("aspect" in camera && "aspect" in picture.camera) {
+      if (!fullRaster && "aspect" in camera && "aspect" in picture.camera) {
         camera.aspect = picture.camera.aspect;
         camera.updateProjectionMatrix();
       }
-      const selection = buildSelection(picture, this.app.world, this.device, px, py);
-      const target = new WebGLRenderTarget(1, 1, {
-        depthTexture: spatialDepthTexture(1, 1, picture.camera.reversedDepth),
+      const selection = buildSelection(
+        picture,
+        this.app.world,
+        this.device,
+        width,
+        height,
+        fullRaster ? 0 : px,
+        fullRaster ? 0 : py,
+      );
+      const w = fullRaster ? width : 1,
+        h = fullRaster ? height : 1;
+      const target = new WebGLRenderTarget(w, h, {
+        depthTexture: spatialDepthTexture(w, h, picture.camera.reversedDepth),
       });
+      if (fullRaster) {
+        target.scissor.set(px, this.device.backend === "webgl2" ? height - 1 - py : py, 1, 1);
+        target.scissorTest = true;
+      }
       let bytes;
       try {
-        bytes = await readId(this.device, selection.scene, camera, target);
+        bytes = await readId(
+          this.device,
+          selection.scene,
+          camera,
+          target,
+          fullRaster ? px : 0,
+          fullRaster ? py : 0,
+        );
       } catch (cause) {
         // WebGPU can abort the pending buffer map before device.lost resolves.
         if (cause instanceof Error && cause.name === "AbortError") return { kind: "stale" };

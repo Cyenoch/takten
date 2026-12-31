@@ -1,0 +1,16 @@
+## 1. Binding Contracts & Pooled Instanced Blended Particles
+
+- [x] 1.1 Extend 3D particle binding types and validators in `packages/features/graphics3d/src/particles.ts` with `softDepthRange`, `billboardMode`, `stretchScale`, `minLength`, flipbook fields (`flipbookCols`, `flipbookRows`, `flipbookFrame`, `flipbookBlend`, `flowMap`, `flowStrength`), centerline ribbon `width`, and wrap/forward-scatter lit smoke options.
+  - Flow requires a blended sheet and a valid data texture. Smoke settings require a standard lit instance. Invalid options identify the emitter and field.
+- [x] 1.2 Refactor `packages/backends/render-pixi/src/three/particleOutputs.ts` to render standard blended `billboard`, `quad`, and `mesh` bindings via pooled per-emitter `InstancedMesh` buffers with per-instance `tkParticleColor` and `tkParticleFrame`, zero-GC back-to-front sorting (skipped under WBOIT/Additive), and vertex-shader camera/velocity-stretched billboard expansion.
+  - Compatible rows share an instanced draw. Opposing cameras each submitted 200 rows in one weighted draw, and the low tier restored two sorted runs around the transparent plane. WebKit and Chrome WebGL2 passed 62 checks each and WebKit WebGPU passed 63. In the warmed 200-row sorting and submission probe, ordinary, weighted and additive paths showed no object growth above the JSC sampling cost over 10,000 submissions. The regression runs 4,096 submissions per mode after 2,000 warmups, checking upload ranges and order as well as allocation counts. This covers particle submission only.
+- [x] 1.3 Implement camera-facing centerline ribbon expansion in `particleOutputs.ts` and particle vertex shaders so ribbons without explicit `edge` vectors face each camera cleanly.
+
+## 2. Soft Depth Fade, Flipbook/Flow-Map Blending & Lit Smoke Shaders
+
+- [x] 2.1 Implement soft-particle depth fade (`precision highp float;`, standard-Z and reversed-Z linear depth parity, premultiplied + additive RGB attenuation, budget-skip sentinel) across WebGL2 and WebGPU particle materials, wiring `softDepthRange > 0` into `device.ts` single-pass opaque depth demand.
+  - The production renderers share a per-view opaque snapshot. WebGL2 and WebGPU pixel checks cover soft intersections, budget fallback, camera changes and device replacement. WebGL2 retains standard depth on devices without reversed depth.
+- [x] 2.2 Implement dual-frame sub-UV flipbook cross-fading (with half-texel tile insets and optional flow-map warping) and translucent wrap + Henyey-Greenstein forward-scattering shading for `lit` particles across WebGL2 and WebGPU.
+  - WebKit WebGL2 and WebGPU pixel checks verify warped tile edges, side-lit wrap and forward scattering from the primary directional light.
+- [x] 2.3 Add unit and pixel regression tests verifying single-draw instancing for 200 blended billboards, smooth soft-particle floor intersection fade, head-on velocity-stretch stability, flipbook frame interpolation without tile bleed, and `bun run check` + `bun run test` passing.
+  - The particle regression group passes on WebKit WebGL2, WebKit WebGPU and Chrome WebGL2, including camera changes, shader preparation, helper-free screenshots, multi-emitter uploads, shared geometry and device replacement. The workspace checks and test suite passed.

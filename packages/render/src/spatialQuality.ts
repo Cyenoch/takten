@@ -12,6 +12,19 @@ import { Quality, qualityLevel, type QualityTier } from "./quality";
 import { worldOfCamera, type View3D } from "./view";
 import { projectionSpan3D } from "./view3D";
 
+export type ResolutionPolicy = {
+  readonly maxDpr: number;
+  readonly maxPixels: number;
+} & (
+  | { readonly mode: "fixed"; readonly scale: number }
+  | {
+      readonly mode: "adaptive";
+      readonly minScale: number;
+      readonly maxScale: number;
+      readonly targetMs: number;
+    }
+);
+
 /** A single-frame display filter for one spatial camera, before UI composition. */
 export type SpatialAA = "off" | "auto" | "fxaa" | "smaa";
 
@@ -65,6 +78,7 @@ interface SpatialLens {
 }
 
 export interface SpatialCameraPost {
+  readonly scene?: readonly PostPass<"shader">[];
   readonly dof?: SpatialLens;
   readonly bloom?: PostPass<"bloom">;
   readonly color?: PostPass<"color">;
@@ -106,8 +120,17 @@ function lensFor(
   return { near: projection.near, far: projection.far, focusDistance, cocScale, maxBlurRadius };
 }
 
-function needsHdr(pass: PostPass, hdr: boolean) {
-  return pass.kind === "bloom" && !hdr && pass.threshold >= 1;
+function spatialBloom(pass: PostPass<"bloom"> | undefined, hdr: boolean, camera: number) {
+  if (!pass || hdr) return pass;
+  if (pass.requireHdr)
+    throw new Error(
+      `[render] camera ${camera}: Bloom.requireHdr cannot run on a linear RGBA8 profile (hdrUnavailable)`,
+    );
+  if (pass.threshold < 1) return pass;
+  if (pass.ldrThreshold === -1) return;
+  if (!(pass.ldrThreshold >= 0 && pass.ldrThreshold < 1))
+    throw new Error(`[render] camera ${camera}: Bloom.ldrThreshold must be -1 or in [0, 1)`);
+  return { ...pass, threshold: pass.ldrThreshold };
 }
 
 /** Resolve the same camera settings for a screen view or a physical texture destination. */
@@ -126,8 +149,13 @@ export function spatialCameraPost(
   const vignette = passes.find((pass) => pass.kind === "vignette");
   const bloom = passes.find((pass) => pass.kind === "bloom");
   return {
+    scene: passes.some((pass) => pass.kind === "shader" && pass.stage === "scene")
+      ? passes.filter(
+          (pass): pass is PostPass<"shader"> => pass.kind === "shader" && pass.stage === "scene",
+        )
+      : undefined,
     dof: typeof lens === "object" ? lens : undefined,
-    bloom: bloom && !needsHdr(bloom, hdr) ? bloom : undefined,
+    bloom: spatialBloom(bloom, hdr, view.camera),
     color,
     vignette,
     vignetteFirst: !!vignette && !!color && vignette.order < color.order,
@@ -139,10 +167,10 @@ export function spatialExposure(
   view: View3D,
   color: PostPass<"color"> | undefined,
   exposure: number,
-  filmic: boolean,
+  hasEnvironmentCurve: boolean,
 ): number {
   if (!color) return exposure;
-  if (filmic && color.tonemap !== Tonemap.None)
+  if (hasEnvironmentCurve && color.tonemap !== Tonemap.None)
     throw new Error(
       `[render] camera ${view.camera}: Environment3D.toneMapping conflicts with ColorAdjust.tonemap`,
     );
@@ -163,6 +191,7 @@ interface SpatialQuality {
 }
 
 export interface SpatialQualityDiagnostic extends SpatialQuality {
+  readonly hdrUnavailable?: true;
   readonly aa: "off" | "msaa" | "fxaa" | "smaa";
   readonly effects: readonly EffectDiagnostic[];
 }
@@ -190,7 +219,12 @@ export function spatialQualityDiagnostic(
   const passes = postEffects(owner, view.camera);
   const bloom = passes.find((pass) => pass.kind === "bloom");
   if (bloom?.enabled && !isIdle(bloom)) {
-    const reason = level < bloom.minQuality ? "tier" : needsHdr(bloom, hdr) ? "hdr" : skips?.bloom;
+    const reason =
+      level < bloom.minQuality
+        ? "tier"
+        : !spatialBloom(bloom, hdr, view.camera)
+          ? "hdr"
+          : skips?.bloom;
     record("bloom", reason);
   }
   for (const pass of passes) {
@@ -205,5 +239,13 @@ export function spatialQualityDiagnostic(
     }
   }
   const aa = resolveSpatialAA(requestedAA, tier, samples) ?? (samples > 1 ? "msaa" : "off");
-  return { tier, hdr, samples, requestedAA, aa, effects };
+  return {
+    tier,
+    hdr,
+    ...(!hdr && { hdrUnavailable: true as const }),
+    samples,
+    requestedAA,
+    aa,
+    effects,
+  };
 }

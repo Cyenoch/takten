@@ -40,6 +40,32 @@ import type { UiClipState } from "./uiSdfPipe";
 
 export { WRAP_CODE, writeTrimBounds };
 
+const QUAD_UVS = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+const QUAD_INDICES = new Uint32Array([0, 1, 2, 0, 2, 3]);
+
+export function spriteQuad(texture: Texture, anchorX: number, anchorY: number): MeshData {
+  const { orig, trim } = texture;
+  const origW = orig.width;
+  const origH = orig.height;
+  const trimX = trim ? trim.x : 0;
+  const trimY = trim ? trim.y : 0;
+  const quadW = trim ? trim.width : origW;
+  const quadH = trim ? trim.height : origH;
+  const x0 = trimX - anchorX * origW;
+  const y0 = trimY - anchorY * origH;
+  const u0 = trim && origW > 0 ? trimX / origW : 0;
+  const v0 = trim && origH > 0 ? trimY / origH : 0;
+  const u1 = trim && origW > 0 ? (trimX + quadW) / origW : 1;
+  const v1 = trim && origH > 0 ? (trimY + quadH) / origH : 1;
+  return {
+    positions: new Float32Array([x0, y0, x0 + quadW, y0, x0 + quadW, y0 + quadH, x0, y0 + quadH]),
+    uvs: trim ? new Float32Array([u0, v0, u1, v0, u1, v1, u0, v1]) : QUAD_UVS,
+    indices: QUAD_INDICES,
+    colors: undefined,
+    color: WHITE,
+  };
+}
+
 /** Meshes up to this many vertices are copied into the batch; above it a draw call of their own is cheaper. */
 const BATCHED_VERTICES = 512;
 

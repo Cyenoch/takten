@@ -234,6 +234,10 @@ describe("smart atlas trimming", () => {
       },
       {
         "normal-sprite.png": await padded(),
+        "soft.png": await makePng(32, 32, (x, y) =>
+          x >= 4 && x < 20 && y >= 8 && y < 25 ? 128 : 0,
+        ),
+        "soft-n.png": await padded(),
         "nine.png": await padded(),
         "tiling.png": await padded(),
         "lut.png": await makePng(64, 4, (x) => (x < 16 ? 255 : 0)),
@@ -262,6 +266,7 @@ describe("smart atlas trimming", () => {
         "scenes/main.scene": JSON.stringify({
           entities: {
             plain: { Sprite: { texture: "normal-sprite.png" } },
+            soft: { Sprite: { texture: "soft.png" }, SpriteNormal: { texture: "soft-n.png" } },
             panel: { Sprite: { texture: "nine.png" }, NineSlice: {} },
             bg: { Sprite: { texture: "tiling.png" }, TilingSprite: {} },
             fx: { ColorAdjust: { lut: "lut.png" } },
@@ -285,6 +290,11 @@ describe("smart atlas trimming", () => {
 
     expect(published.regions["normal-sprite.png"]?.width).toBe(12);
     expect(published.regions["normal-sprite.png"]?.trimX).toBe(10);
+
+    // Keep the transparent neighbours of the soft edges in the shared sampling rectangle.
+    for (const path of ["soft.png", "soft-n.png"]) {
+      expect(published.regions[path]).toMatchObject({ trimX: 3, trimY: 7, width: 19, height: 19 });
+    }
 
     for (const uvDependent of [
       "nine.png",

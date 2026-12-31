@@ -610,6 +610,7 @@ export interface RendererModules {
   readonly graphics3D?: boolean;
   readonly webGPU?: boolean;
   readonly ssr?: boolean;
+  readonly ssil?: boolean;
   readonly fxaa?: boolean;
   readonly smaa?: boolean;
 }
@@ -624,10 +625,14 @@ function rendererDefines(platform: BuildPlatform, options: RendererModules) {
       platform === "headless" || options.transform3D === true || graphics,
     ),
     ENGINE_GRAPHICS3D: JSON.stringify(platform !== "headless" && graphics),
+    ENGINE_SPATIAL_MESHOPT: JSON.stringify(
+      graphics && (platform === "web" || platform === "native"),
+    ),
     ENGINE_WEBGPU: JSON.stringify(
       platform === "native" || (platform === "web" && options.webGPU === true),
     ),
     ENGINE_SPATIAL_SSR: JSON.stringify(graphics && options.ssr === true),
+    ENGINE_SPATIAL_SSIL: JSON.stringify(graphics && options.ssil === true),
     ENGINE_SPATIAL_AA: JSON.stringify(graphics && (options.fxaa === true || options.smaa === true)),
     ENGINE_FXAA: JSON.stringify(graphics && options.fxaa === true),
     ENGINE_SMAA: JSON.stringify(graphics && options.smaa === true),
@@ -854,6 +859,7 @@ export async function bundleCodeEntries(
           project.config.openDataContext !== undefined,
       ),
       ...rendererDefines(platform, options),
+      ENGINE_RENDER_DEBUG: JSON.stringify(dev),
       ENGINE_VFX_AUTHORING: JSON.stringify(dev),
       ...options.define,
     },

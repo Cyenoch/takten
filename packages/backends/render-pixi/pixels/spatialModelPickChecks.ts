@@ -1,4 +1,4 @@
-import { project3D, surfaceHandle } from "@takten/render";
+import { project3D, summarizeRenderDiagnostic, surfaceHandle } from "@takten/render";
 import {
   Animations,
   animationPlugin,
@@ -11,7 +11,7 @@ import type { AssetRegistry, ModelDescriptor3D } from "@takten/assets";
 import { compileSpatialShaderSource } from "@takten/build" with { type: "macro" };
 import type { PublishedAssets } from "@takten/build/runtime";
 import { Camera2D, Camera3D, LocalCamera } from "@takten/camera";
-import { MAX_CAPACITY, entitySlot, type World } from "@takten/ecs";
+import { MAX_CAPACITY, entitySlot, type EntityId, type World } from "@takten/ecs";
 import {
   Cutaway3D,
   Decal3D,
@@ -28,11 +28,11 @@ import {
 } from "@takten/graphics3d";
 import { RenderTarget2D, targetTexture, type SurfaceProgram } from "@takten/render";
 import { Sprite } from "@takten/sprite";
-import { addTransform, addTransform3D } from "@takten/transform";
+import { addTransform, addTransform3D, Transform3D } from "@takten/transform";
 import { Deferred, Effect } from "effect";
 
 import { check, close, shots } from "./report";
-import { GpuWorkCounter } from "./gpuWork";
+import { GpuWorkCounter, measuredFrame } from "./gpuWork";
 import { makeApp, type Scene } from "./scene";
 import { decalReceivers, decalTerrain, decalViews } from "./spatialDecalChecks";
 
@@ -422,6 +422,8 @@ async function modelParts() {
   function model(weight: number): ModelDescriptor3D {
     return {
       version: 1,
+      bufferBytes: data.byteLength,
+      decodedBufferBytes: 2 * 3 * 3 * Float32Array.BYTES_PER_ELEMENT,
       scenes: ["Main"],
       defaultScene: "Main",
       materials: ["Green"],
@@ -704,6 +706,8 @@ function tricolor() {
   ];
   const descriptor: ModelDescriptor3D = {
     version: 1,
+    bufferBytes: data.byteLength,
+    decodedBufferBytes: data.byteLength,
     scenes: ["Main"],
     defaultScene: "Main",
     materials: slots,
@@ -807,6 +811,120 @@ fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0); }`,
       { opening, edge, center, reference },
     );
   } finally {
+    s.dispose();
+  }
+}
+
+async function submissionCosts() {
+  const { path, platform } = tricolor();
+  const s = await makeApp(480, 160, { graphics3D: true, platform });
+  const { world, assets, render } = s;
+  const counter = new GpuWorkCounter();
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = (layerMask: number) => {
+      const id = world.spawn();
+      addTransform3D(world, id, { z: 3 });
+      world.add(id, Camera3D, { projection: "orthographic", height: 6, layerMask });
+      return id;
+    };
+    const main = camera(3);
+    const secondary = camera(1);
+    world.add(secondary, RenderTarget2D, {
+      texture: targetTexture(assets, "cost"),
+      width: 480,
+      height: 160,
+      everyFrames: 0,
+    });
+    const source = assets.asset("model3d", path);
+    const actors = [-6, -3, 0, 3, 6].map((x, i) => {
+      const id = world.spawn();
+      addTransform3D(world, id, { x, scaleX: i === 4 ? -1 : 1 });
+      world.add(id, Model3D, { source, layer: i < 2 ? 0 : 1 });
+      return id;
+    });
+    await Effect.runPromise(assets.whenLoaded());
+    const capture = async () => {
+      const handle = render.requestFrameDiagnostic();
+      counter.take();
+      s.frame();
+      const calls = counter.take();
+      const diagnostic = await measuredFrame(render, handle);
+      const summary = summarizeRenderDiagnostic(diagnostic);
+      const mainView = summary.spatialGroups!.find((row) => row.camera === main)!;
+      const second = summary.spatialGroups!.find((row) => row.camera === secondary)!;
+      return {
+        mainView,
+        second,
+        draws: calls.draws,
+        uploads: diagnostic.stats.uploadBytes,
+        stats: diagnostic.stats.draws,
+        timing: summary.timing.scope,
+        measuredPasses: diagnostic.passes.filter((pass) => pass.gpuMs !== undefined).length,
+        timer: diagnostic.spatial!.caps!.timestampQuery,
+        unavailable: diagnostic.gpuUnavailable,
+      };
+    };
+    const first = await capture();
+    const steady = await capture();
+    world.setField(actors[0]!, Transform3D, "x", -5.75);
+    const moved = await capture();
+    const still = await capture();
+    const pixels = await s.pixels();
+    const groups = moved.mainView.byDraws;
+    const uploads = moved.mainView.byUploadedBytes;
+    const total = uploads.reduce((sum, row) => sum + row.uploadedBytes, 0);
+    const shared = groups.filter((row) => !row.fallback);
+    const fallback = groups.filter((row) => row.fallback);
+    check(
+      "shared model groups follow each submitting camera and a held target has no new work",
+      first.second.refreshed &&
+        first.second.byDraws.length === 3 &&
+        first.second.byDraws.every((row) => row.instances === 2 && row.model === path) &&
+        !moved.second.refreshed &&
+        !moved.second.byDraws.length &&
+        !moved.second.byUploadedBytes.length &&
+        shared.length === 6 &&
+        shared.every((row) => row.instances === 2 && row.draws === 1 && row.model === path) &&
+        fallback.length === 3 &&
+        fallback.every(
+          (row) =>
+            row.model === path &&
+            row.fallback === "reflected or singular transform" &&
+            row.draws === 1,
+        ) &&
+        moved.timing === "shared-passes" &&
+        (moved.timer ? moved.measuredPasses > 0 : moved.unavailable === "unsupported") &&
+        groups.every((row) => !("gpuMs" in row)) &&
+        pixels.at(240, 80)[0]! > 200,
+      { first, moved },
+    );
+    check(
+      `ranked model uploads match one moved three-part instance (${moved.draws} draws, ${moved.uploads}-${still.uploads} bytes, timed passes ${moved.measuredPasses})`,
+      uploads.length === 3 &&
+        uploads.every((row) => row.uploadedBytes === 64) &&
+        total === moved.uploads - still.uploads &&
+        !steady.mainView.byUploadedBytes.length &&
+        !still.mainView.byUploadedBytes.length &&
+        groups.every((row, i) => !i || groups[i - 1]!.key <= row.key) &&
+        moved.draws === moved.stats &&
+        moved.draws === still.draws,
+      { steady, moved, still },
+    );
+    world.setField(actors[4]!, Model3D, "layer", 2);
+    const hidden = await capture();
+    for (const actor of actors.slice(0, 4)) world.setField(actor, Model3D, "layer", 2);
+    const empty = await capture();
+    check(
+      "removing the fallback and shared groups subtracts their submitted draws",
+      moved.draws - hidden.draws === fallback.length &&
+        hidden.mainView.byDraws.length === shared.length &&
+        moved.draws - empty.draws === groups.reduce((sum, row) => sum + row.draws, 0) &&
+        !empty.mainView.byDraws.length,
+      { moved, hidden, empty },
+    );
+  } finally {
+    counter.stop();
     s.dispose();
   }
 }
@@ -1584,40 +1702,96 @@ async function terrainMorph() {
     );
     world.setField(peak, Terrain3D, "visible", false);
     world.setField(camera, Camera3D, "clearColor", 0xff00ff);
-    // A fixed, decimated tile meets the moving one along a sloped,
-    // non-planar edge. Rotate the whole surface across the pixel grid.
+    // Keep one corner coarse until the opposite tile has changed twice.
+    // All four share the same non-planar field and rotated grid.
     const angle = 0.19;
-    for (const x of [0, 16]) {
+    const tiles: EntityId[] = [];
+    for (const [x, z] of [
+      [0, 0],
+      [0, 8],
+      [16, 0],
+      [16, 8],
+    ] as const) {
       const tile = world.spawn();
+      tiles.push(tile);
       addTransform3D(world, tile, { qy: Math.sin(angle), qw: Math.cos(angle) });
       world.add(tile, Terrain3D, {
         source: "slope",
         x,
+        z,
         endX: x + 16,
+        endZ: z + 8,
+        castShadow: true,
         stride: x === 0 ? 3 : 1,
         morphBand: x === 0 ? 0 : 0.8,
       });
       world.add(tile, VisibilityRange3D, { tolerance: 6 });
-      world.add(tile, Surface3D, { color: 0x00ff00, shader: surfaceHandle(TEST_DECAL_TERRAIN) });
+      world.add(tile, Surface3D, {
+        color: 0x00ff00,
+        side: "double",
+        shader: surfaceHandle(TEST_DECAL_TERRAIN),
+      });
       render.spatial
         .bindUniforms({ world: "presentation", entity: tile }, TEST_DECAL_TERRAIN)
         .commit({});
     }
-    for (const height of [4, 8, 12]) {
+    for (const [height, shift, stride] of [
+      [4, -0.25, 1],
+      [8, 0, 2],
+      [12, 0.25, 1],
+      [8, 0, 1],
+    ] as const) {
+      world.setField(tiles[3]!, Terrain3D, "stride", stride);
+      if (height === 8 && stride === 1) world.setField(tiles[0]!, Terrain3D, "stride", 1);
+      world.setField(camera, Transform3D, "x", shift);
       world.setField(camera, Camera3D, "height", height);
       s.frame();
       const image = await s.pixels();
-      shots["terrain-edge-" + height] = image.png;
+      shots["terrain-edge-" + height + "-" + stride] = image.png;
       let holes = 0;
       for (let y = 16; y < 112; y++)
         for (let x = 80; x < 176; x++) {
           const [r, g, b] = image.at(x, y);
           if (r! > g! || b! > g!) holes++;
         }
-      check("mixed-stride terrain covers the seam at " + height + " m span", holes === 0, {
-        holes,
-      });
+      const hits = [];
+      const center = 128 - (shift * 128) / height;
+      for (const [dx, dy] of [
+        [-1, -1],
+        [-1, 1],
+        [1, -1],
+        [1, 1],
+      ] as const) {
+        const hit = await pick(s, Math.floor(center + 3 * dx), 64 + 3 * dy);
+        hits.push(hit.kind === "hit" ? hit.entity : hit.kind);
+      }
+      check(
+        "four terrain tiles meet at " + height + " m span and stride " + stride,
+        holes === 0 && hits.every((id, i) => id === tiles[i]),
+        { holes, hits, tiles },
+      );
     }
+    world.set(sun, Transform3D, { ...down, qy: 0, qz: 0, y: 12 });
+    world.setField(plane, Transform3D, "y", -1);
+    world.add(plane, Primitive3D, { kind: "plane", receiveShadow: true });
+    for (const tile of tiles) world.setField(tile, VisibilityRange3D, "shadowOnly", true);
+    s.frame();
+    const shaded = (await s.pixels()).all();
+    world.setField(sun, Light3D, "castShadow", false);
+    s.frame();
+    const lit = (await s.pixels()).all();
+    let leaks = 0;
+    for (let y = 48; y < 80; y++)
+      for (let x = 112; x < 144; x++) {
+        const channel = (y * 256 + x) * 4 + 2;
+        if (shaded[channel]! + 40 >= lit[channel]!) leaks++;
+      }
+    const center = (64 * 256 + 128) * 4 + 2;
+    check(
+      "four mixed-stride shadow casters cover the receiver at their shared corner",
+      leaks === 0,
+      { leaks, shaded: shaded[center], lit: lit[center] },
+    );
   } finally {
     s.dispose();
   }
@@ -1633,6 +1807,7 @@ export const SPATIAL_MODEL_PICK_SUITES = {
   "spatial-pick-model-fox": fox,
   "spatial-pick-model-cutaway": modelCutaway,
   "spatial-pick-model-parts": modelParts,
+  "spatial-submission-costs": submissionCosts,
   "spatial-pick-model-multipart": multipart,
   "spatial-pick-model-slots": highestSlots,
 };

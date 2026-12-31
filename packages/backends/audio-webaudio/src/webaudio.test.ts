@@ -1133,6 +1133,53 @@ test("two preparation scopes pin every alternate without starting a voice", () =
     }),
   ));
 
+test("preparing a layered cue reads only its physical clips, including shared alternates", () =>
+  runTest(
+    Effect.gen(function* () {
+      const ctx = new FakeContext();
+      ctx.state = "running";
+      const reads: string[] = [];
+      const backend = webAudio({
+        createContext: () => ctx as unknown as AudioContext,
+        loadBytes: (path) =>
+          Effect.sync(() => {
+            reads.push(path);
+            return new Uint8Array();
+          }),
+        gestures: new EventTarget(),
+        page: Object.assign(new EventTarget(), { hidden: false }),
+      });
+      const app = yield* buildApp(
+        createApp()
+          .use(assetsPlugin)
+          .use(transformPlugin)
+          .use(
+            audioPlugin({
+              backend,
+              sounds: {
+                door: {
+                  layers: [
+                    { path: "oak.mp3", others: ["echo.mp3"] },
+                    { path: "iron.mp3", others: ["echo.mp3"] },
+                  ],
+                },
+              },
+            }),
+          ),
+      );
+      const mixer = app.get(AudioMixer);
+      const cue = app.get(Assets).declare("sound", "door");
+      const lease = yield* mixer.prepareSounds([cue]);
+      expect(lease.inspect().kind).toBe("ready");
+      expect(reads.sort()).toEqual(["echo.mp3", "iron.mp3", "oak.mp3"]);
+      expect(ctx.sources).toHaveLength(0);
+      expect(ctx.decodes).toBe(3);
+      mixer.play(cue);
+      expect(ctx.sources).toHaveLength(2);
+      expect(ctx.decodes).toBe(3);
+    }),
+  ));
+
 test("preparation preserves pool variation, cooldown and concurrent voice admission", () =>
   runTest(
     Effect.gen(function* () {

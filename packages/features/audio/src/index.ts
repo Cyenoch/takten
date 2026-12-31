@@ -36,7 +36,8 @@ export type {
   MusicSectionsOptions,
   MusicStartOptions,
 } from "./music";
-export { audioPlugin, type AudioPluginOptions } from "./plugin";
+export { audioPlugin, configuredSoundPools, type AudioPluginOptions } from "./plugin";
+export { soundPoolPaths } from "./sounds";
 export {
   spatialize,
   spatializeMany,

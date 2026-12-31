@@ -1,5 +1,6 @@
 import { DataError, DataReader } from "@takten/assets";
 import {
+  defineEffect3D,
   emitParticleProgram,
   bindParticleProgram,
   type ParticleProgramData,
@@ -222,7 +223,8 @@ export function compileVfxGraphs(
       }
       function expand(owner: Instance, stage: (typeof stages)[number], prefix: string) {
         const e = owner.definition;
-        if (e.kind !== "emitter") throw new Error(owner.path + ": expected an emitter stack");
+        if (e.kind !== "emitter" || e.recipe)
+          throw new Error(owner.path + ": expected an emitter stack");
         if (e.space && e.space !== space)
           throw new Error(owner.path + ": incompatible space, expected " + space);
         if (stack.includes(owner.path) || stack.length >= 16)
@@ -255,6 +257,17 @@ export function compileVfxGraphs(
       }
       const e = emitter.definition;
       if (e.kind !== "emitter") throw new Error(emitter.path + ": expected an emitter");
+      if (e.recipe) {
+        if (doc.space !== "spatial" || source.output || source.execution === "compute")
+          throw new Error(
+            emitter.path + ".recipe: requires a spatial CPU program with its own outputs",
+          );
+        const recipe = defineEffect3D(e.recipe, source.program.id, space);
+        const data = emitParticleProgram(recipe, emitter.path, "cpu");
+        programData.set(id, data);
+        programs.set(id, bindParticleProgram(data));
+        continue;
+      }
       for (const stage of stages) expand(emitter, stage, "");
       const passes = e.passes?.map((pass) => {
         if (pass.op !== "particles") return pass;

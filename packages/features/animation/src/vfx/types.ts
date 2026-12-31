@@ -1,7 +1,7 @@
 import type { App } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
 import type { Affine3D } from "@takten/math";
-import type { BurstOptions } from "@takten/particles";
+import type { SpatialOverrides } from "@takten/particles";
 import type { TimelineTrackDoc } from "../timeline";
 import type { VfxDefinitions, VfxUse } from "./library";
 import type { VfxProgramOutput, VfxProgramSource } from "./profile";
@@ -94,7 +94,7 @@ export interface VfxDoc {
   readonly parameters?: Readonly<Record<string, VfxField & { readonly default: VfxValue }>>;
   readonly events?: Readonly<Record<string, VfxEvent>>;
 }
-export type VfxOverride = Pick<BurstOptions, "sizeScale" | "speedScale" | "countScale" | "tint">;
+export type VfxOverride = SpatialOverrides;
 export interface VfxOptions {
   readonly x?: number;
   readonly y?: number;
@@ -104,6 +104,7 @@ export interface VfxOptions {
   readonly layer?: number;
   readonly zIndex?: number;
   readonly placementScale?: number;
+  /** Layer IDs in a planar effect or spatial recipe layers in the selected profile. */
   readonly overrides?: Readonly<Record<string, VfxOverride>>;
 }
 export type VfxAnchor = { readonly world: World; readonly entity: EntityId } & (
@@ -132,6 +133,8 @@ export interface VfxEventSample extends VfxOccurrence {
 }
 export type VfxState = "running" | "held" | "draining" | "retired";
 export interface VfxSample {
+  /** Rolling checkpoints and input events, using the same size estimates as admission. */
+  readonly estimatedHistoryBytes?: number;
   readonly uniforms: Readonly<Record<string, number>>;
   readonly age: number;
   readonly real: number;
@@ -169,6 +172,8 @@ export interface VfxCost {
   readonly reserved?: number;
   readonly allocatedBytes?: number;
   readonly workPerTick?: number;
+  readonly queries?: number;
+  readonly revisionBytes?: number;
   readonly trailPoints?: number;
   readonly omittedTrails?: number;
   readonly id: string;
@@ -255,6 +260,11 @@ export interface SpatialCopy {
   readonly triangles: number;
 }
 export interface SpatialOutput {
+  bindRecipe?(
+    view: import("@takten/graphics3d").ParticleRows3D,
+    outputs: readonly import("@takten/particles").ParticleVisual3D[],
+    layer: number,
+  ): () => void;
   bindProgram?(
     view: Pick<
       import("@takten/particles").ProgramView,

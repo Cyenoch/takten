@@ -1,24 +1,18 @@
 import type { SurfaceProgram } from "@takten/render";
 import {
   BackSide,
-  CubeDepthTexture,
-  DepthTexture,
+  type Box3,
   DoubleSide,
   FrontSide,
-  GreaterEqualCompare,
-  LessEqualCompare,
-  LinearFilter,
   Matrix3,
   Matrix4,
   MeshDepthMaterial,
   MeshStandardMaterial,
   OrthographicCamera,
-  PointLight,
   Scene,
   ShaderLib,
   ShaderMaterial,
   Vector2,
-  WebGLCubeRenderTarget,
   WebGLRenderer,
   WebGLRenderTarget,
   type Camera,
@@ -26,10 +20,12 @@ import {
   type Mesh,
   type Object3D,
   type RenderTarget,
-  type SpotLight,
 } from "three";
-import type { Renderer } from "three/webgpu";
+import type { Renderer, ShadowBaseNode } from "three/webgpu";
+import { shadowExtent, type ShadowTile, type ShadowLight } from "./shadowAtlas";
+import type { ShadowDepth } from "./shadowDepth";
 import type { Caster } from "./casterInputs";
+import { crowds } from "./crowd";
 import { cutSample, installCut } from "./cutaway";
 import { landscapeSamples } from "./landscape";
 import { installLandscapeGL } from "./landscapeGL";
@@ -37,6 +33,11 @@ import { usesShadowProgram } from "./programs";
 
 const shadowSides = [BackSide, FrontSide, DoubleSide] as const;
 const depthLayer = 2;
+
+export interface ShadowBlit {
+  draw(renderer: Renderer, source?: RenderTarget, offsetX?: number, offsetY?: number): void;
+  dispose(): void;
+}
 
 // Keep the authored surface hook before lighting, decals and camera effects are added.
 interface ShadowProgram {
@@ -129,7 +130,7 @@ function maskedProgram(source: Material, program: ShadowProgram, view: ShadowPas
         );
   };
   const landscape = landscapeSamples.get(source);
-  if (landscape) installLandscapeGL(material, landscape);
+  if (landscape) installLandscapeGL(material, landscape, true);
   const cut = cutSample.get(source);
   if (cut?.edge.w) installCut(material, cut);
   return material;
@@ -151,6 +152,8 @@ export class ShadowPass {
   private previousMip = 0;
   private autoClear = true;
   private measured = false;
+  private blit?: ShadowBlit;
+  private renderObject?: ReturnType<Renderer["getRenderObjectFunction"]>;
   draws = 0;
   triangles = 0;
 
@@ -158,30 +161,9 @@ export class ShadowPass {
     this.scene.matrixWorldAutoUpdate = false;
   }
 
-  prepareGL(renderer: WebGLRenderer, light: PointLight | SpotLight) {
-    const { shadow } = light;
-    shadow.autoUpdate = shadow.needsUpdate = false;
-    if (shadow.map) return;
-    const size = shadow.mapSize.x;
-    const cube = light instanceof PointLight;
-    const target = cube ? new WebGLCubeRenderTarget(size) : new WebGLRenderTarget(size, size);
-    const depth = cube ? new CubeDepthTexture(size) : new DepthTexture(size, size);
-    depth.compareFunction = renderer.capabilities.reversedDepthBuffer
-      ? GreaterEqualCompare
-      : LessEqualCompare;
-    depth.magFilter = depth.minFilter = LinearFilter;
-    // r188 also attaches CubeDepthTexture here; RenderTarget's declaration only names 2D images.
-    target.depthTexture = depth as DepthTexture;
-    shadow.map = target;
-  }
-
-  begin(
-    renderer: WebGLRenderer | Renderer,
-    scene: Scene | undefined,
-    measured: boolean,
-    view: Camera,
-  ) {
+  begin(renderer: WebGLRenderer | Renderer, measured: boolean, view: Camera, blit?: ShadowBlit) {
     this.renderer = renderer;
+    this.blit = blit;
     this.previousTarget = renderer.getRenderTarget();
     this.previousLayer = renderer.getActiveCubeFace();
     this.previousMip = renderer.getActiveMipmapLevel();
@@ -190,9 +172,25 @@ export class ShadowPass {
     this.displayView.copy(view.matrixWorldInverse);
     this.projection.copy(view.projectionMatrix);
     this.ortho.value = view instanceof OrthographicCamera;
+    renderer.autoClear = false;
+    if (blit && !(renderer instanceof WebGLRenderer))
+      this.renderObject = renderer.getRenderObjectFunction();
+  }
+
+  use(light: ShadowLight) {
     this.draws = this.triangles = 0;
-    // WebGPU's ShadowNode supplies the complete override, including mask and position nodes.
-    this.scene.overrideMaterial = scene?.overrideMaterial ?? null;
+    const { renderer } = this;
+    if (this.blit && !(renderer instanceof WebGLRenderer)) {
+      // Preserve r188's per-material alpha, displacement and shadow mask handling.
+      const node = light.shadow.shadowNode as ShadowBaseNode;
+      this.scene.overrideMaterial = node.getShadowMaterial();
+      // r188 forwards a geometry group even though ShadowBaseNode.d.ts calls it a Group.
+      renderer.setRenderObjectFunction(
+        node.getShadowRenderObjectFunction(renderer) as unknown as ReturnType<
+          Renderer["getRenderObjectFunction"]
+        >,
+      );
+    }
   }
 
   private readonly release = ({ target }: { target: Material }) => {
@@ -204,7 +202,7 @@ export class ShadowPass {
   private readonly depth = (source: Material, custom?: Material) => {
     const registered = shadowPrograms.get(source);
     const program =
-      registered && usesShadowProgram(registered.spatial, source.alphaTest > 0)
+      registered && usesShadowProgram(registered.spatial, source.alphaHash || source.alphaTest > 0)
         ? registered
         : undefined;
     if (!program && custom instanceof MeshDepthMaterial) return this.configure(source, custom);
@@ -219,6 +217,7 @@ export class ShadowPass {
     if (material instanceof MeshDepthMaterial) return this.configure(source, material);
     material.visible = source.visible;
     material.side = source.shadowSide ?? shadowSides[source.side];
+    material.alphaHash = source.alphaHash;
     material.alphaTest = source.alphaTest;
     material.opacity = source.opacity;
     return material;
@@ -256,9 +255,10 @@ export class ShadowPass {
     return depth;
   }
 
-  private add(casters: readonly Caster[]) {
+  private add(casters: readonly Caster[], camera: Camera) {
     for (const { mesh, root } of casters) {
       this.roots.add(root);
+      crowds.get(mesh)?.shadow(camera);
       mesh.layers.enable(depthLayer);
       if (this.renderer instanceof WebGLRenderer) {
         const source = mesh.material;
@@ -272,26 +272,93 @@ export class ShadowPass {
     }
   }
 
+  private restore(mesh: Mesh) {
+    mesh.layers.disable(depthLayer);
+    crowds.get(mesh)?.restore();
+  }
+
+  private region(depth: ShadowDepth, x: number, y: number, width: number, height: number) {
+    const { target } = depth;
+    depth.init(this.renderer);
+    target.viewport.set(x, y, width, height);
+    target.scissor.copy(target.viewport);
+    this.renderer.setRenderTarget(target as WebGLRenderTarget);
+  }
+
+  /** Restore only the pixels overwritten by the last dynamic pass. */
+  copy(
+    from: ShadowDepth,
+    sourceTile: ShadowTile,
+    to: ShadowDepth,
+    tile: ShadowTile,
+    pixels?: Box3,
+  ) {
+    if (pixels?.isEmpty()) return 0;
+    const { renderer } = this;
+    const size = shadowExtent(tile);
+    const x = tile.x + tile.guard + (pixels?.min.x ?? 0);
+    const y = tile.y + tile.guard + (pixels ? (this.blit ? size - pixels.max.y : pixels.min.y) : 0);
+    const width = pixels ? pixels.max.x - pixels.min.x : size;
+    const height = pixels ? pixels.max.y - pixels.min.y : size;
+    const offsetX = sourceTile.x - tile.x;
+    const offsetY = sourceTile.y - tile.y;
+    if (renderer instanceof WebGLRenderer) {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const { state } = renderer;
+      // Keep the destination bound for the next draw. The blit rectangle
+      // already limits writes to the previous dynamic silhouette.
+      this.region(to, tile.x + tile.guard, tile.y + tile.guard, size, size);
+      const read = state.getBoundFramebuffer(gl.READ_FRAMEBUFFER);
+      state.bindFramebuffer(gl.READ_FRAMEBUFFER, from.readFramebuffer);
+      try {
+        gl.blitFramebuffer(
+          x + offsetX,
+          y + offsetY,
+          x + offsetX + width,
+          y + offsetY + height,
+          x,
+          y,
+          x + width,
+          y + height,
+          gl.DEPTH_BUFFER_BIT,
+          gl.NEAREST,
+        );
+      } finally {
+        state.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+      }
+    } else {
+      this.region(to, x, y, width, height);
+      if (!pixels && tile.size === from.side && from.side === to.side) {
+        // WebGPU requires copies of depth textures to cover an entire subresource.
+        renderer.copyTextureToTexture(from.texture, to.texture);
+        return from.bytes;
+      }
+      this.blit!.draw(renderer, from.target, offsetX, offsetY);
+    }
+    return width * height * 4;
+  }
+
   draw(
     camera: Camera,
-    target: RenderTarget,
-    face: number,
+    depth: ShadowDepth,
+    tile: ShadowTile,
     clear: boolean,
     subset: readonly Caster[],
     additional?: readonly Caster[],
   ) {
     const { renderer, scene } = this;
-    renderer.setRenderTarget(target as WebGLRenderTarget, face);
-    if (!subset.length && !additional?.length) {
-      if (clear) renderer.clearDepth();
-      return;
+    const size = shadowExtent(tile);
+    this.region(depth, tile.x + tile.guard, tile.y + tile.guard, size, size);
+    if (clear) {
+      if (this.blit && !(renderer instanceof WebGLRenderer)) this.blit.draw(renderer);
+      else renderer.clearDepth();
     }
+    if (!subset.length && !additional?.length) return;
     const mask = camera.layers.mask;
     camera.layers.set(depthLayer);
-    renderer.autoClear = clear;
     try {
-      this.add(subset);
-      if (additional?.length) this.add(additional);
+      this.add(subset, camera);
+      if (additional?.length) this.add(additional, camera);
       for (const root of this.roots) scene.children.push(root);
       if (this.measured) {
         const info = renderer.info.render;
@@ -305,8 +372,8 @@ export class ShadowPass {
       } else renderer.render(scene, camera);
     } finally {
       camera.layers.mask = mask;
-      for (const caster of subset) caster.mesh.layers.disable(depthLayer);
-      if (additional) for (const caster of additional) caster.mesh.layers.disable(depthLayer);
+      for (const caster of subset) this.restore(caster.mesh);
+      if (additional) for (const caster of additional) this.restore(caster.mesh);
       for (const [mesh, material] of this.originals) mesh.material = material;
       this.originals.clear();
       this.roots.clear();
@@ -315,6 +382,8 @@ export class ShadowPass {
   }
 
   end() {
+    if (this.blit && !(this.renderer instanceof WebGLRenderer))
+      this.renderer.setRenderObjectFunction(this.renderObject!);
     this.renderer.autoClear = this.autoClear;
     this.renderer.setRenderTarget(
       this.previousTarget as WebGLRenderTarget | null,

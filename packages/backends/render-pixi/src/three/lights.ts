@@ -20,36 +20,59 @@ import {
   type OrthographicCamera,
   PerspectiveCamera,
   PointLight,
+  RectAreaLight,
   Sphere,
   SpotLight,
-  Vector2,
   Vector3,
 } from "three";
 import { CascadedShadow, snapShadowCenter, type CascadeSettings } from "./cascades";
 import { casterFrustum, receiverFrustum } from "./casters";
 import type { SpatialDevice } from "./device";
 import type { LightingView } from "./lightingView";
-import type { LocalProjection } from "./casterCache";
+import {
+  ShadowLayout,
+  shadowExtent,
+  shadowSample,
+  type ShadowProjection,
+  type ShadowTile,
+} from "./shadowAtlas";
 import type { Range } from "./visibility";
 
 type Description = ReadonlyCursor<typeof Light3D.schema>;
 export type SpatialLight =
-  HemisphereLight | AmbientLight | DirectionalLight | PointLight | SpotLight;
+  HemisphereLight | AmbientLight | DirectionalLight | PointLight | SpotLight | RectAreaLight;
 
 interface DirectionalShadowState extends CascadeSettings {
   readonly single: DirectionalLight["shadow"];
   readonly rawPosition: Vector3;
   readonly forward: Vector3;
-  readonly fade: Vector2;
   cascades: number;
 }
 
 const directionalShadowStates = new WeakMap<DirectionalLight, DirectionalShadowState>();
-// Three binds the same matrix object to the receiving shader on both devices.
-// Store its near plane, far plane and visibility outside the projection.
-export const localShadowCoverage = new WeakMap<Matrix4, Vector3>();
+
+/** A model preparation pass supplies a fitted light directly, without an ECS component. */
+function directionalState(light: DirectionalLight) {
+  let state = directionalShadowStates.get(light);
+  if (!state) {
+    casterFrustum(light);
+    state = {
+      single: light.shadow,
+      rawPosition: light.position.clone(),
+      forward: light.position.clone().sub(light.target.position).normalize(),
+      cascades: 1,
+      splitLambda: 0,
+      blend: 0,
+      margin: 0,
+    };
+    directionalShadowStates.set(light, state);
+  }
+  return state;
+}
+
 const _look = new Matrix4();
 const _target = new Vector3();
+const panelRight = new Vector3();
 
 const localBounds = new Sphere();
 
@@ -66,14 +89,21 @@ export function localLightBounds(light: PointLight | SpotLight) {
   return localBounds;
 }
 
-interface LocalLight {
-  readonly light: PointLight | SpotLight;
+interface RankedLight {
   readonly priority: number;
-  readonly castShadow: boolean;
-  readonly occlusion: Description["occlusion"];
   readonly domain: number;
   readonly entity: number;
   readonly score: number;
+}
+
+function byPriority(a: RankedLight, b: RankedLight) {
+  return b.priority - a.priority || b.score - a.score || a.domain - b.domain || a.entity - b.entity;
+}
+
+interface LocalLight extends RankedLight {
+  readonly light: PointLight | SpotLight;
+  readonly castShadow: boolean;
+  readonly occlusion: Description["occlusion"];
   readonly frustum: Frustum;
 }
 
@@ -100,18 +130,46 @@ function recordLocal(
   });
 }
 
-/** Rank local lights per view and retain maps used by any view in the current frame. */
+interface RankedSun {
+  light: DirectionalLight;
+  priority: number;
+  domain: number;
+  entity: number;
+}
+
+function chooseSun(
+  current: RankedSun | undefined,
+  light: DirectionalLight,
+  priority: number,
+  domain: number,
+  entity: number,
+) {
+  if (
+    !current ||
+    priority > current.priority ||
+    (priority === current.priority &&
+      (domain < current.domain || (domain === current.domain && entity < current.entity)))
+  )
+    return { light, priority, domain, entity };
+  return current;
+}
+
 export class ViewLights {
   private readonly volume = new LightFrustum();
   private readonly emitter = new Vector3();
   private readonly axis = new Vector3();
   private readonly ranked: LocalLight[] = [];
+  private readonly panels: (RankedLight & { light: RectAreaLight })[] = [];
   readonly admitted: (PointLight | SpotLight)[] = [];
-  readonly localShadows: LocalProjection[] = [];
-  private readonly shadowed = new Set<DirectionalLight | PointLight | SpotLight>();
+  readonly projections: ShadowProjection[] = [];
+  readonly layout = new ShadowLayout();
+  private readonly directional: (RankedSun & { view: ShadowView; count: number; reach: number })[] =
+    [];
+  pcss = false;
   private diagnostic?: SpatialLightingCapture;
   readonly cascades = new Map<Matrix4, CascadedShadow>();
-  primary?: { light: DirectionalLight; priority: number; domain: number; entity: number };
+  sun?: RankedSun;
+  primary?: RankedSun;
   culled = 0;
   hasLocal = false;
 
@@ -132,12 +190,13 @@ export class ViewLights {
 
   private reset(diagnostic?: SpatialLightingCapture) {
     this.admitted.length = 0;
-    this.localShadows.length = 0;
+    this.projections.length = this.directional.length = 0;
+    this.pcss = false;
     this.diagnostic = diagnostic;
-    this.ranked.length = this.culled = 0;
+    this.ranked.length = this.panels.length = this.culled = 0;
     this.hasLocal = false;
     this.cascades.clear();
-    this.primary = undefined;
+    this.sun = this.primary = undefined;
   }
 
   addDirectional(
@@ -149,10 +208,12 @@ export class ViewLights {
     domain: number,
     entity: number,
   ) {
+    const active = light.visible && light.intensity > 0;
+    if (active) this.sun = chooseSun(this.sun, light, priority, domain, entity);
     light.castShadow =
-      enabled && light.visible && (view.quality !== "low" || lowShadow) && view.strength > 0;
+      enabled && active && (view.quality !== "low" || lowShadow) && view.strength > 0;
     if (!light.castShadow) return false;
-    const state = directionalShadowStates.get(light)!;
+    const state = directionalState(light);
     const limit = spatialLightLimits[view.quality].cascades;
     const count = Math.min(state.cascades || limit, limit);
     const reach = Math.min(view.range?.shadowDistance ?? view.camera.far, state.single.camera.far);
@@ -160,30 +221,67 @@ export class ViewLights {
       light.castShadow = false;
       return false;
     }
+    this.directional.push({ light, priority, domain, entity, view, count, reach });
+    return true;
+  }
+
+  private placeDirectional(reserve: number) {
+    this.directional.sort(
+      (a, b) => b.priority - a.priority || a.domain - b.domain || a.entity - b.entity,
+    );
+    for (const source of this.directional) {
+      const { light, view, count, reach, priority, domain, entity } = source;
+      const size = view.quality === "high" && count === 1 ? 2048 : 1024;
+      const tiles = this.layout.allocate(size, count, reserve);
+      light.castShadow = !!tiles;
+      this.diagnostic?.light(light, {
+        kind: "directional",
+        domain,
+        entity,
+        priority,
+        intensity: light.intensity,
+        decision: "admitted",
+        shadow: tiles ? "mapped" : "budget",
+      });
+      if (!tiles) continue;
+      this.fitDirectional(light, view, count, reach, tiles[0]!);
+      this.place(light, domain, entity, tiles, view.quality);
+      this.primary = chooseSun(this.primary, light, priority, domain, entity);
+    }
+  }
+
+  private fitDirectional(
+    light: DirectionalLight,
+    view: ShadowView,
+    count: number,
+    reach: number,
+    tile: ShadowTile,
+  ) {
+    const state = directionalShadowStates.get(light)!;
     if (count !== light.shadow.getViewportCount()) {
-      releaseShadow(light);
-      light.shadow =
-        count === 1 ? state.single : new CascadedShadow(count, !!view.setupDirectionalShadow);
+      // Retire Three's cached analytic light node when the shadow graph changes.
+      light.dispose();
+      light.shadow = count === 1 ? state.single : new CascadedShadow(count);
     }
     const shadow = light.shadow;
-    state.fade.set(view.range?.shadowFadeStart ?? 0, view.range?.shadowDistance ?? 0);
-    if (!shadow.shadowNode) view.setupDirectionalShadow?.(light, state.fade);
+    const { fade } = shadowSample(light);
+    fade.set(view.range?.shadowFadeStart ?? 0, view.range?.shadowDistance ?? 0);
+    if (!shadow.shadowNode) view.setupDirectionalShadow?.(light, fade);
     shadow.intensity = view.strength;
-    // Four 1024 tiles cap high-tier fill at the previous single 2048 map.
-    shadow.mapSize.setScalar(view.quality === "high" && count === 1 ? 2048 : 1024);
+    shadow.mapSize.setScalar(tile.size);
     shadow.radius = view.quality === "high" ? 2 : view.quality === "medium" ? 1.5 : 1;
     if (shadow instanceof CascadedShadow) {
       shadow.camera.near = state.single.camera.near;
       shadow.bias = state.single.bias;
       shadow.normalBias = state.single.normalBias;
       shadow.direction.copy(state.forward).normalize();
-      shadow.fit(view.camera, reach, state);
+      shadow.fit(view.camera, reach, state, tile.guard);
       this.cascades.set(shadow.matrix, shadow);
     } else {
-      const direction = snapDirectionalShadow(light, state);
+      const direction = snapDirectionalShadow(light, state, shadowExtent(tile));
       const projection = shadow.camera;
-      const texel = (projection.right - projection.left) / shadow.mapSize.x;
-      const guard = Math.abs(shadow.normalBias) + (shadow.radius + 2) * texel;
+      const texel = (projection.right - projection.left) / shadowExtent(tile);
+      const guard = Math.abs(shadow.normalBias) + (tile.guard + 2) * texel;
       casterFrustum(light).extrude(
         receiverFrustum(view.camera),
         direction,
@@ -191,17 +289,86 @@ export class ViewLights {
         guard + Math.abs(shadow.bias) * (projection.far - projection.near),
       );
     }
-    this.shadowed.add(light);
-    const first = this.primary;
-    if (
-      light.intensity > 0 &&
-      (!first ||
-        priority > first.priority ||
-        (priority === first.priority &&
-          (domain < first.domain || (domain === first.domain && entity < first.entity))))
-    )
-      this.primary = { light, priority, domain, entity };
-    return true;
+  }
+
+  private place(
+    light: ShadowProjection["light"],
+    domain: number,
+    entity: number,
+    tiles: ShadowTile[],
+    quality: QualityTier,
+  ) {
+    const { shadow } = light;
+    shadow.autoUpdate = shadow.needsUpdate = false;
+    const sample = shadowSample(light);
+    const soft = quality === "high" && sample.mode === "pcss" && sample.radius > 0;
+    this.pcss ||= soft;
+    // The hardware's linear comparison already adds half a texel on each side.
+    sample.filter.set(Math.max(0.5, shadow.radius - 0.5), soft ? this.layout.guard : 0);
+    for (const [index, tile] of tiles.entries()) sample.bounds[index]!.copy(tile.bounds);
+    this.projections.push({ light, domain, entity, tiles });
+  }
+
+  addArea(
+    light: RectAreaLight,
+    camera: OrthographicCamera | PerspectiveCamera,
+    frustum: Frustum,
+    domain: number,
+    entity: number,
+    priority: number,
+  ) {
+    const { position, intensity, width, height, quaternion } = light;
+    let decision: SpatialLightDiagnostic["decision"];
+    if (!light.visible) decision = "layer";
+    else if (intensity <= 0) decision = "disabled";
+    else if (!(light.up.lengthSq() > 0)) decision = "invalid-direction";
+    else {
+      // Project both half edges onto each clipping plane. A long thin panel can
+      // straddle the view even when its centre lies well outside it.
+      const right = this.axis.set(width / 2, 0, 0).applyQuaternion(quaternion);
+      const up = this.emitter.set(0, height / 2, 0).applyQuaternion(quaternion);
+      const outside = frustum.planes.some(
+        (plane) =>
+          plane.distanceToPoint(position) <
+          -Math.abs(plane.normal.dot(right)) - Math.abs(plane.normal.dot(up)),
+      );
+      if (!outside) {
+        const score =
+          (intensity * width * height) /
+          Math.max(1e-6, position.distanceToSquared(camera.position));
+        this.panels.push({ light, domain, entity, priority, score });
+        return;
+      }
+      this.culled++;
+      decision = "frustum";
+    }
+    light.visible = false;
+    this.diagnostic?.light(light, {
+      kind: "rectArea",
+      domain,
+      entity,
+      priority,
+      intensity,
+      decision,
+    });
+  }
+
+  private admitAreas(limit: number) {
+    this.panels.sort(byPriority);
+    for (let i = 0; i < this.panels.length; i++) {
+      const { light, domain, entity, priority } = this.panels[i]!;
+      light.visible = i < limit;
+      this.diagnostic?.light(light, {
+        kind: "rectArea",
+        domain,
+        entity,
+        priority,
+        intensity: light.intensity,
+        decision: light.visible ? "admitted" : "budget",
+        shadow: "off",
+      });
+    }
+    return Math.min(limit, this.panels.length);
   }
 
   addLocal(
@@ -291,6 +458,7 @@ export class ViewLights {
     strength: number,
     mode: LightingView["mode"] = "auto",
     shadows = true,
+    maxTextureSize = 4096,
   ) {
     const limits = spatialLightLimits[quality];
     const mandatory = requiredShadowLimits[quality];
@@ -298,12 +466,19 @@ export class ViewLights {
     this.diagnostic?.limits(capacity, shadows && strength ? mandatory.localShadows : 0);
     this.ranked.sort(
       (a, b) =>
-        Number(b.occlusion === "required") - Number(a.occlusion === "required") ||
-        b.priority - a.priority ||
-        b.score - a.score ||
-        a.domain - b.domain ||
-        a.entity - b.entity,
+        Number(b.occlusion === "required") - Number(a.occlusion === "required") || byPriority(a, b),
     );
+    this.layout.begin(quality, maxTextureSize);
+    // Keep room for the complete set of faces of each mandatory local light.
+    let reserve = 0;
+    if (shadows && strength) {
+      for (let i = 0; i < mandatory.localShadows; i++) {
+        const source = this.ranked[i];
+        if (source?.occlusion !== "required") break;
+        reserve += source.light instanceof PointLight ? 6 : 1;
+      }
+    }
+    this.placeDirectional(reserve);
     let casters = 0;
     for (const source of this.ranked) {
       const { light, castShadow, frustum, occlusion } = source;
@@ -320,6 +495,10 @@ export class ViewLights {
       else if (!shadows || !strength) shadow = "disabled";
       else if (!light.distance) shadow = "unbounded";
       else if (!size || casters >= tier.localShadows) shadow = "budget";
+      const faces = light instanceof PointLight ? 6 : 1;
+      if (required) reserve = Math.max(0, reserve - faces);
+      const tiles = shadow === "mapped" ? this.layout.allocate(size, faces, reserve) : undefined;
+      if (shadow === "mapped" && !tiles) shadow = "budget";
       if (required && shadows && shadow !== "mapped") {
         light.visible = false;
         recordLocal(this.diagnostic, source, "occlusion", shadow);
@@ -327,15 +506,15 @@ export class ViewLights {
       }
       this.admitted.push(light);
       recordLocal(this.diagnostic, source, "admitted", shadow);
-      if (shadow !== "mapped") continue;
+      if (!tiles) continue;
       light.castShadow = true;
       light.shadow.intensity = required ? 1 : strength;
-      light.shadow.mapSize.setScalar(size);
+      light.shadow.mapSize.setScalar(tiles[0]!.size);
       // Bound the PCF footprint at the far plane. A unit of perspective
       // depth bias moves a receiver most at that plane, along a corner ray.
       const { distance } = light;
       const slope = light instanceof SpotLight ? Math.tan(Math.max(1e-6, light.angle)) : 1;
-      const texel = (2 * distance * slope) / size;
+      const texel = (2 * distance * slope) / shadowExtent(tiles[0]!);
       const depth =
         (Math.abs(light.shadow.bias) * distance * (distance - light.shadow.camera.near)) /
         light.shadow.camera.near;
@@ -344,27 +523,20 @@ export class ViewLights {
         light.position,
         true,
         Math.abs(light.shadow.normalBias) +
-          (light.shadow.radius + 2) * texel * 2 +
+          (this.layout.guard + 2) * texel * 2 +
           depth * Math.hypot(1, slope, slope),
       );
-      const { matrix, camera } = light.shadow;
-      let coverage = localShadowCoverage.get(matrix);
-      if (!coverage) localShadowCoverage.set(matrix, (coverage = new Vector3()));
-      coverage.set(camera.near, camera.far, required ? 0 : 1);
-      this.shadowed.add(light);
-      this.localShadows.push(source);
+      shadowSample(light).depth[0]!.w = required ? 0 : 1;
+      this.place(light, source.domain, source.entity, tiles, quality);
       casters++;
     }
-    return { casters, omitted: this.ranked.length - this.admitted.length };
+    const areaLights = this.admitAreas(limits.areaLights);
+    const omitted = this.ranked.length - this.admitted.length + this.panels.length - areaLights;
+    return { casters, areaLights, omitted };
   }
 
   clear() {
     this.reset();
-    this.shadowed.clear();
-  }
-
-  releaseUnused(light: SpatialLight) {
-    if ("shadow" in light && !this.shadowed.has(light)) releaseShadow(light);
   }
 }
 
@@ -376,16 +548,13 @@ interface ShadowView {
   setupDirectionalShadow: SpatialDevice["setupDirectionalShadow"];
 }
 
-function releaseShadow(light: DirectionalLight | PointLight | SpotLight) {
-  if (!light.shadow.map) return;
-  // Three retains disabled maps. Dispose through the light to retire WebGPU's shadow node.
-  light.dispose();
-  light.shadow.map = null;
-}
-
-function snapDirectionalShadow(light: DirectionalLight, state: DirectionalShadowState) {
-  const { camera, mapSize } = light.shadow;
-  const texelSize = (camera.right - camera.left) / mapSize.x;
+function snapDirectionalShadow(
+  light: DirectionalLight,
+  state: DirectionalShadowState,
+  extent: number,
+) {
+  const { camera } = light.shadow;
+  const texelSize = (camera.right - camera.left) / extent;
   _target.copy(state.rawPosition).sub(state.forward);
   _look.lookAt(state.rawPosition, _target, light.shadow.camera.up);
   snapShadowCenter(light.position.copy(state.rawPosition), _look, texelSize);
@@ -410,6 +579,8 @@ export function createLight(kind: Description["kind"]): SpatialLight {
       return new PointLight();
     case "spot":
       return new LocalSpotLight();
+    case "rectArea":
+      return new RectAreaLight();
   }
 }
 
@@ -428,9 +599,39 @@ export function updateLight(
     throw new Error(
       `[render-pixi] entity ${entity} Light3D.occlusion requires a bounded shadow-casting point or spot light`,
     );
+  if (data.castShadow && "shadow" in light) {
+    if (
+      !(Number.isFinite(data.lightSize) && data.lightSize >= 0) ||
+      (light instanceof DirectionalLight && data.lightSize >= Math.PI / 2)
+    )
+      throw new Error(
+        `[render-pixi] entity ${entity} Light3D.lightSize must be finite and nonnegative, and below π/2 for a directional light`,
+      );
+    const sample = shadowSample(light);
+    sample.mode = data.shadowMode;
+    sample.radius = light instanceof DirectionalLight ? Math.tan(data.lightSize) : data.lightSize;
+  }
   light.color.setHex(data.color);
   light.intensity = data.intensity;
   light.position.set(pose.m03, pose.m13, pose.m23);
+  if (light instanceof RectAreaLight) {
+    if (!(data.width > 0 && Number.isFinite(data.width)))
+      throw new Error(`[render-pixi] entity ${entity} Light3D.width must be finite and positive`);
+    if (!(data.height > 0 && Number.isFinite(data.height)))
+      throw new Error(`[render-pixi] entity ${entity} Light3D.height must be finite and positive`);
+    light.width = data.width;
+    light.height = data.height;
+    // Orthonormalize the sampled −Z and up axes independently of the dimensions.
+    // A degenerate basis leaves a zero up vector until the next valid pose.
+    const back = _target
+      .set(Math.fround(pose.m02), Math.fround(pose.m12), Math.fround(pose.m22))
+      .normalize();
+    light.up.set(Math.fround(pose.m01), Math.fround(pose.m11), Math.fround(pose.m21));
+    panelRight.crossVectors(light.up, back).normalize();
+    light.up.crossVectors(back, panelRight);
+    if (light.up.lengthSq() > 0)
+      light.quaternion.setFromRotationMatrix(_look.makeBasis(panelRight, light.up, back));
+  }
   if (light instanceof HemisphereLight) {
     light.groundColor.setHex(data.groundColor);
     light.position.set(pose.m01, pose.m11, pose.m21).normalize();
@@ -497,21 +698,7 @@ export function updateLight(
         `[render-pixi] entity ${entity} Light3D requires shadowCascades in [0,4], shadowSplitLambda and shadowCascadeBlend in [0,1], and finite shadowCasterMargin >= 0`,
       );
     }
-    let state = directionalShadowStates.get(light);
-    if (!state) {
-      casterFrustum(light);
-      state = {
-        single: light.shadow,
-        rawPosition: new Vector3(),
-        forward: new Vector3(),
-        fade: new Vector2(),
-        cascades: 0,
-        splitLambda: 0,
-        blend: 0,
-        margin: 0,
-      };
-      directionalShadowStates.set(light, state);
-    }
+    const state = directionalState(light);
     state.rawPosition.set(pose.m03, pose.m13, pose.m23);
     state.forward.set(pose.m02, pose.m12, pose.m22);
     state.cascades = data.shadowCascades;

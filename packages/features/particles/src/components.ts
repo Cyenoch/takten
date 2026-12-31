@@ -1,4 +1,15 @@
-import { bool, defineComponent, f32, f64, fixedArray, i32, u16, u32, u8 } from "@takten/ecs";
+import {
+  enumField,
+  bool,
+  defineComponent,
+  f32,
+  f64,
+  fixedArray,
+  i32,
+  u16,
+  u32,
+  u8,
+} from "@takten/ecs";
 
 /** Fields both kinds of emitters share. */
 const emitter = {
@@ -32,6 +43,21 @@ export const ParticleEmitter = defineComponent(
     restart: u32(0),
   },
   { storage: "sparse", capacity: 512 },
+);
+
+/** A sparse spatial emitter. The program and its particles live only in presentation. */
+export const ParticleEmitter3D = defineComponent(
+  "ParticleEmitter3D",
+  {
+    /** Stable handle returned by Particles.effect3D(name). */
+    effect: u32(0),
+    active: bool(true),
+    seed: u32(0),
+    rateScale: f32(1),
+    space: enumField(["world", "local"]),
+    clock: enumField(["scaled", "real"]),
+  },
+  { storage: "sparse", capacity: 128 },
 );
 
 /** Most particles of one `SimParticles`. */

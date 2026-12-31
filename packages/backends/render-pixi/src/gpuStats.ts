@@ -1,10 +1,17 @@
-import type { RenderPassRecord, SpatialLightingCost } from "@takten/render";
+import type { RenderPassRecord, SpatialOcclusionDiagnostic } from "@takten/render";
 import type { WebGPURenderer } from "pixi.js";
 
 import type { PassTimestampRange } from "./diagnostics";
-import { bytesPerPixel, FrameCounter, type TimestampReadResult } from "./stats";
+import {
+  bytesPerPixel,
+  FrameCounter,
+  timestampResults,
+  TIMESTAMP_FRAMES,
+  type TimestampReadResult,
+} from "./stats";
 
 const MAX_TIMESTAMP_PASSES = 128;
+const COUNTER_BYTES = 4 * Uint32Array.BYTES_PER_ELEMENT;
 const USAGE_MAP_READ = 0x0001;
 const USAGE_COPY_SRC = 0x0004;
 const USAGE_COPY_DST = 0x0008;
@@ -21,6 +28,25 @@ interface WebGpuFlagGlobals {
   readonly GPUMapMode?: {
     readonly READ?: number;
   };
+}
+
+/**
+ * Time covered by at least one measured render pass. The GPU may begin passes
+ * out of encoding order. Sort the supplied query slots in place by start time.
+ */
+function gpuDurationMs(times: BigUint64Array, slots: number[]): number {
+  slots.sort((a, b) => Number(times[2 * a]! - times[2 * b]!));
+  let total = BigInt(0);
+  let end = BigInt(0);
+  for (const slot of slots) {
+    const from = times[2 * slot]!;
+    const to = times[2 * slot + 1]!;
+    const start = from > end ? from : end;
+    if (to <= start) continue;
+    total += to - start;
+    end = to;
+  }
+  return Number(total) / 1_000_000;
 }
 
 /** Bytes that a `writeBuffer` sends: sizes are in elements of a typed array, and in bytes of a buffer. */
@@ -41,39 +67,19 @@ const areaOf = (size: GPUExtent3D): number => {
   return size.width * (size.height ?? 1);
 };
 
-/**
- * Time covered by at least one measured render pass. The GPU may begin passes
- * out of encoding order. Sort the supplied query slots in place by start time.
- */
-export function gpuDurationMs(
-  times: BigUint64Array,
-  slots = Array.from({ length: times.length / 2 }, (_, i) => i),
-): number {
-  slots.sort((a, b) => Number(times[2 * a]! - times[2 * b]!));
-  let total = 0n;
-  let end = 0n;
-  for (const slot of slots) {
-    const from = times[2 * slot]!;
-    const to = times[2 * slot + 1]!;
-    const start = from > end ? from : end;
-    if (to <= start) continue;
-    total += to - start;
-    end = to;
-  }
-  return Number(total) / 1_000_000;
-}
-
 /** A pass that only clears counts as a switch of the target. */
 export class GpuFrameCounter extends FrameCounter {
   private readonly device: GPUDevice;
   private readonly supportsTimestamps: boolean;
   private timestampsArmed = false;
   private skipped?: "busy_skipped" | "incomplete";
-  private pendingRead: number | undefined;
+  // The queue serializes resolve and copy. Only CPU-mapped staging buffers need independent ownership.
+  private readonly staging = new Map<GPUBuffer, number | undefined>();
   private timestampSlot = 0;
   private querySet: GPUQuerySet | undefined;
   private resolveBuffer: GPUBuffer | undefined;
   private readBuffer: GPUBuffer | undefined;
+  private readonly occlusion: { source: GPUBuffer; report: SpatialOcclusionDiagnostic }[] = [];
 
   constructor(renderer: WebGPURenderer) {
     super(renderer);
@@ -123,8 +129,17 @@ export class GpuFrameCounter extends FrameCounter {
     return this.supportsTimestamps;
   }
 
+  override recordOcclusion(source: GPUBuffer, report: SpatialOcclusionDiagnostic) {
+    this.occlusion.push({ source, report });
+  }
+
+  override get hasOcclusionResults() {
+    return this.occlusion.length > 0;
+  }
+
   override get hasPendingTimestamps(): boolean {
-    return this.pendingRead !== undefined;
+    for (const owner of this.staging.values()) if (owner !== undefined) return true;
+    return false;
   }
 
   override reset(): void {
@@ -135,6 +150,7 @@ export class GpuFrameCounter extends FrameCounter {
   }
 
   override disarmTimestamps(): void {
+    this.occlusion.length = 0;
     this.timestampsArmed = false;
     this.skipped = undefined;
     this.timestampSlot = 0;
@@ -145,25 +161,19 @@ export class GpuFrameCounter extends FrameCounter {
   }
 
   override beginTimestamps(): void {
+    this.occlusion.length = 0;
+    this.readBuffer = undefined;
     this.timestampSlot = 0;
     this.skipped = undefined;
     if (!this.supportsTimestamps) {
       this.timestampsArmed = false;
       return;
     }
-    if (
-      this.pendingRead !== undefined ||
-      (this.readBuffer && this.readBuffer.mapState !== "unmapped")
-    ) {
-      this.timestampsArmed = false;
-      this.skipped = "busy_skipped";
-      return;
-    }
+    const queryCount = MAX_TIMESTAMP_PASSES * 2;
+    const bytes = queryCount * 8;
+    const gpuGlobals = globalThis as WebGpuFlagGlobals;
     if (!this.querySet) {
-      const queryCount = MAX_TIMESTAMP_PASSES * 2;
-      const bytes = queryCount * 8;
       this.querySet = this.device.createQuerySet({ type: "timestamp", count: queryCount });
-      const gpuGlobals = globalThis as WebGpuFlagGlobals;
       this.resolveBuffer = this.device.createBuffer({
         label: "takten-diag-timestamp-resolve",
         size: bytes,
@@ -171,35 +181,61 @@ export class GpuFrameCounter extends FrameCounter {
           (gpuGlobals.GPUBufferUsage?.QUERY_RESOLVE ?? USAGE_QUERY_RESOLVE) |
           (gpuGlobals.GPUBufferUsage?.COPY_SRC ?? USAGE_COPY_SRC),
       });
-      this.readBuffer = this.device.createBuffer({
+    }
+    this.timestampsArmed =
+      this.staging.size < TIMESTAMP_FRAMES || Array.from(this.staging.values()).includes(undefined);
+    if (!this.timestampsArmed) this.skipped = "busy_skipped";
+  }
+
+  private acquireReadBuffer(bytes: number) {
+    for (const [buffer, owner] of this.staging) {
+      if (owner !== undefined || buffer.mapState !== "unmapped") continue;
+      if (buffer.size < bytes) {
+        this.staging.delete(buffer);
+        buffer.destroy();
+        break;
+      }
+      return buffer;
+    }
+    if (this.staging.size < TIMESTAMP_FRAMES) {
+      const gpuGlobals = globalThis as WebGpuFlagGlobals;
+      const buffer = this.device.createBuffer({
         label: "takten-diag-timestamp-read",
-        size: bytes,
+        size: Math.max(MAX_TIMESTAMP_PASSES * 16, bytes),
         usage:
           (gpuGlobals.GPUBufferUsage?.COPY_DST ?? USAGE_COPY_DST) |
           (gpuGlobals.GPUBufferUsage?.MAP_READ ?? USAGE_MAP_READ),
       });
+      this.staging.set(buffer, undefined);
+      return buffer;
     }
-    this.timestampsArmed = true;
+    return undefined;
   }
 
   override finishTimestamps(): void {
-    if (!this.timestampsArmed || this.timestampSlot === 0) {
-      this.timestampsArmed = false;
-      return;
-    }
-    const querySet = this.querySet;
-    const resolveBuffer = this.resolveBuffer;
-    const readBuffer = this.readBuffer;
-    if (!querySet || !resolveBuffer || !readBuffer) {
-      this.timestampsArmed = false;
-      return;
-    }
-    const queryCount = this.timestampSlot * 2;
-    const encoder = this.device.createCommandEncoder();
-    encoder.resolveQuerySet(querySet, 0, queryCount, resolveBuffer, 0);
-    encoder.copyBufferToBuffer(resolveBuffer, 0, readBuffer, 0, queryCount * 8);
-    this.device.queue.submit([encoder.finish()]);
     this.timestampsArmed = false;
+    if (this.skipped || (!this.timestampSlot && !this.occlusion.length)) return;
+    const bytes = this.timestampSlot * 16;
+    const readBuffer = this.acquireReadBuffer(bytes + COUNTER_BYTES * this.occlusion.length);
+    if (!readBuffer) {
+      this.skipped = "busy_skipped";
+      return;
+    }
+    this.readBuffer = readBuffer;
+    const encoder = this.device.createCommandEncoder();
+    if (bytes) {
+      encoder.resolveQuerySet(this.querySet!, 0, this.timestampSlot * 2, this.resolveBuffer!, 0);
+      encoder.copyBufferToBuffer(this.resolveBuffer!, 0, readBuffer, 0, bytes);
+    }
+    for (const [index, { source }] of this.occlusion.entries())
+      encoder.copyBufferToBuffer(
+        source,
+        0,
+        readBuffer,
+        bytes + index * COUNTER_BYTES,
+        COUNTER_BYTES,
+      );
+    this.device.queue.submit([encoder.finish()]);
   }
 
   override readTimestamps(
@@ -210,81 +246,77 @@ export class GpuFrameCounter extends FrameCounter {
   ): void {
     const readBuffer = this.readBuffer;
     const slots = this.timestampSlot;
+    const reports = this.occlusion.map(({ report }) => report);
     const skipped = this.skipped;
     this.timestampSlot = 0;
     this.skipped = undefined;
-    if (!this.supportsTimestamps) {
+    if (!this.supportsTimestamps && !reports.length) {
       onComplete?.({ unavailable: "unsupported" });
       return;
     }
-    if (
-      skipped ||
-      this.pendingRead !== undefined ||
-      (readBuffer && readBuffer.mapState !== "unmapped")
-    ) {
+    if (skipped || (readBuffer && readBuffer.mapState !== "unmapped")) {
       onComplete?.({ unavailable: skipped ?? "busy_skipped" });
       return;
     }
-    if (!readBuffer || slots === 0 || !ranges.some((range) => "passIndex" in range)) {
+    if (
+      !readBuffer ||
+      (!reports.length && (!slots || !ranges.some((range) => "passIndex" in range)))
+    ) {
       onComplete?.({ unavailable: "not_requested" });
       return;
     }
-    const byteLength = slots * 2 * 8;
+    const byteLength = slots * 16 + COUNTER_BYTES * reports.length;
     const readMode = (globalThis as WebGpuFlagGlobals).GPUMapMode?.READ ?? MAP_MODE_READ;
     const read = readBuffer.mapAsync(readMode, 0, byteLength);
-    this.pendingRead = frameSeq;
+    this.staging.set(readBuffer, frameSeq);
     void read.then(
       () => {
-        if (this.readBuffer !== readBuffer) return;
-        let totalFrameMs = 0;
-        const passGpuMs = new Map<number, number>();
-        let shadowGpuMs: Map<SpatialLightingCost, number> | undefined;
-        let ok = false;
+        if (!this.staging.has(readBuffer)) return;
+        let result: TimestampReadResult;
         try {
-          const data = new BigUint64Array(readBuffer.getMappedRange(0, byteLength));
-          const frameSlots: number[] = [];
-          const slotsByPass = new Map<number | SpatialLightingCost, number[]>();
-          for (const range of ranges) {
-            const { startSlot, endSlot } = range;
-            const key = "shadow" in range ? range.shadow : range.passIndex;
-            if (typeof key === "number" && !passes[key]) continue;
-            let passSlots = slotsByPass.get(key);
-            if (!passSlots) slotsByPass.set(key, (passSlots = []));
-            for (let slot = startSlot; slot < endSlot && slot < slots; slot++) {
-              passSlots.push(slot);
-              if (typeof key === "number") frameSlots.push(slot);
-            }
+          const data = readBuffer.getMappedRange(0, byteLength);
+          const counts = new Uint32Array(data, slots * 16);
+          for (const [index, report] of reports.entries()) {
+            const offset = index * 4;
+            Object.assign(report, {
+              occludedBatches: counts[offset],
+              occludedMembers: counts[offset + 1],
+              phase1: counts[offset + 2],
+              phase2: counts[offset + 3],
+            });
           }
-          for (const [key, passSlots] of slotsByPass) {
-            const ms = gpuDurationMs(data, passSlots);
-            if (typeof key === "number") passGpuMs.set(key, ms);
-            else (shadowGpuMs ??= new Map()).set(key, ms);
-          }
-          totalFrameMs = gpuDurationMs(data, frameSlots);
-          ok = true;
+          if (slots) {
+            const times = new BigUint64Array(data, 0, slots * 2);
+            result = timestampResults(
+              slots,
+              (indices) => gpuDurationMs(times, indices),
+              passes,
+              ranges,
+            );
+          } else result = { unavailable: "unsupported" };
         } catch {
-          // Device lost or buffer destroyed after mapAsync resolved.
+          // getMappedRange can fail on device loss after mapping completed.
+          result = { unavailable: "loss" };
         } finally {
-          try {
-            if (readBuffer.mapState === "mapped") readBuffer.unmap();
-          } catch {
-            // Buffer already destroyed.
-          }
-          this.pendingRead = undefined;
+          if (readBuffer.mapState === "mapped") readBuffer.unmap();
+          this.staging.set(readBuffer, undefined);
         }
-        if (ok) onComplete?.({ gpuMs: totalFrameMs, passGpuMs, shadowGpuMs });
-        else onComplete?.({ unavailable: "loss" });
+        onComplete?.(result);
       },
       () => {
-        if (this.readBuffer !== readBuffer) return;
-        this.pendingRead = undefined;
+        if (!this.staging.has(readBuffer)) return;
+        this.staging.set(readBuffer, undefined);
         onComplete?.({ unavailable: "loss" });
       },
     );
   }
 
   override cancelTimestamp(frameSeq: number): void {
-    if (this.pendingRead === frameSeq) this.destroyTimestampResources();
+    for (const [buffer, owner] of this.staging) {
+      if (owner !== frameSeq) continue;
+      this.staging.delete(buffer);
+      buffer.destroy();
+    }
   }
 
   override stop(): void {
@@ -294,16 +326,22 @@ export class GpuFrameCounter extends FrameCounter {
   }
 
   private destroyTimestampResources(): void {
-    this.pendingRead = undefined;
+    for (const buffer of this.staging.keys()) buffer.destroy();
+    this.staging.clear();
     this.querySet?.destroy();
     this.querySet = undefined;
     this.resolveBuffer?.destroy();
     this.resolveBuffer = undefined;
-    this.readBuffer?.destroy();
     this.readBuffer = undefined;
   }
 
-  private attachTimestampWrites(descriptor: GPURenderPassDescriptor): GPURenderPassDescriptor {
+  override computeDescriptor(): GPUComputePassDescriptor {
+    return this.attachTimestampWrites({});
+  }
+
+  private attachTimestampWrites<T extends GPURenderPassDescriptor | GPUComputePassDescriptor>(
+    descriptor: T,
+  ): T {
     if (!this.timestampsArmed || !this.querySet) return descriptor;
     if (descriptor.timestampWrites !== undefined || this.timestampSlot >= MAX_TIMESTAMP_PASSES) {
       this.skipped = "incomplete";

@@ -170,7 +170,6 @@ export function casts(
               {
                 kind: "billboard",
                 texture,
-                drawableShare: 0.6,
                 size: 0.44,
                 color: 0xff5210,
                 opacity: "fade",
@@ -178,7 +177,6 @@ export function casts(
               {
                 kind: "billboard",
                 texture,
-                drawableShare: 0.2,
                 order: 1,
                 size: 0.14,
                 color: 0xffdb64,
@@ -189,7 +187,6 @@ export function casts(
               {
                 kind: "billboard",
                 texture,
-                drawableShare: 0.15,
                 size: 0.58,
                 color: 0x987975,
                 opacity: "fade",

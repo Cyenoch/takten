@@ -74,6 +74,8 @@ export interface LandscapeInputs {
   foliage?: FoliageBinding;
   /** Signed detail fraction and the pixel offset for an off-axis pick. */
   detail?: Vector3;
+  /** Override the display mask on the shadow map only. */
+  caster?: Vector3;
 }
 
 export const landscapeSamples = new WeakMap<Material, LandscapeInputs>();

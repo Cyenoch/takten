@@ -305,6 +305,8 @@ export class ShaderParser {
         return TYPE_U32;
       case "bool":
         return TYPE_BOOL;
+      case "DepthInput":
+        return { kind: "depthInput" };
       case "vec2f":
         return TYPE_VEC2_F32;
       case "vec3f":
@@ -775,17 +777,31 @@ export function parseCommentDirectives(
   readonly explicitName?: { readonly value: string; readonly line: number };
   readonly uniforms: readonly UniformDecl[];
   readonly target: "planar" | "spatial" | "shared" | "pbr";
+  readonly post?: "scene" | "display";
   readonly library?: { readonly name: "terrain" | "shore"; readonly line: number };
 } {
   let target: "planar" | "spatial" | "shared" | "pbr" = "planar";
+  let post: "scene" | "display" | undefined;
   let library: { name: "terrain" | "shore"; line: number } | undefined;
   let explicitName: { readonly value: string; readonly line: number } | undefined;
   const uniforms: UniformDecl[] = [];
 
   for (const comment of lineComments) {
     const trimmed = comment.text.trim();
+    if (trimmed.startsWith("@post")) {
+      if (post || target !== "planar" || (trimmed !== "@post scene" && trimmed !== "@post display"))
+        throw new ShaderCompileError(
+          file,
+          comment.line,
+          "use // @post scene or // @post display exactly once",
+          comment.colOffset,
+        );
+      post = trimmed === "@post scene" ? "scene" : "display";
+      continue;
+    }
     if (trimmed.startsWith("@material") || trimmed.startsWith("@spatial")) {
       if (
+        post ||
         target !== "planar" ||
         ![
           "@spatial pbr",
@@ -850,6 +866,7 @@ export function parseCommentDirectives(
   return {
     ...(explicitName !== undefined ? { explicitName } : {}),
     target,
+    post,
     library,
     uniforms,
   };

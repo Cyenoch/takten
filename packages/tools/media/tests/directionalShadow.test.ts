@@ -30,6 +30,19 @@ async function field(png: Uint8Array) {
   };
 }
 
+test("an editor request can interrupt a dense field before publication", async () => {
+  const controller = new AbortController();
+  const roof = slab(2, 6, -7, 3);
+  const work = bakeDirectionalShadow(
+    Array<ShadowCaster3D>(6000).fill(roof),
+    zenith,
+    options,
+    controller.signal,
+  );
+  controller.abort(new Error("scene closed"));
+  await expect(work).rejects.toThrow("scene closed");
+});
+
 test("the light sees the topmost transformed face across pages, regardless of winding and order", async () => {
   const light = { x: 1, y: 2, z: -2 };
   const roof = slab(2, 6, -7, 3);

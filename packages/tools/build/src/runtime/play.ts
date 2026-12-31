@@ -26,6 +26,7 @@ import { Context, Effect, FiberSet, Layer, Schema, type Scope } from "effect";
 
 import {
   capturedCameras,
+  collectDisplayedFrame,
   displayedCameras,
   markerSamples,
   type DisplayedFrame,
@@ -653,19 +654,8 @@ export const play = Effect.fn("Dev.play")(function* (
       try {
         if (advance) opened.frame();
         else settleUiLayout();
-        const diagnostic = capture.consume();
-        if (!diagnostic) {
-          throw new Error(`[run] diagnostic unavailable at step ${app.stepIndex}`);
-        }
-        // Report the work submitted by this frame, including incremental glyph uploads.
-        const frame = {
-          ...state(),
-          cameras: capturedCameras(render, app.world),
-          backend: render.diagnosticBackend,
-          deviceGeneration: render.deviceGeneration,
-          pending: render.pending,
-          diagnostic,
-        };
+        const frame = { ...state(), ...collectDisplayedFrame(app, render, capture) };
+        const { diagnostic } = frame;
         if (lighting?.pixel && !diagnostic.captureError && !diagnostic.pixelError)
           await settleSpatialLighting(diagnostic);
         if (!diagnostic.captureError && diagnostic.gpuUnavailable === "pending") {

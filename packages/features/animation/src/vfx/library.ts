@@ -1,4 +1,5 @@
-import { DataReader } from "@takten/assets";
+import { DataError, DataReader } from "@takten/assets";
+import { defineEffect3D, type Effect3DRecipe } from "@takten/particles";
 import type {
   ProgramEmitter,
   ProgramGrid,
@@ -87,13 +88,11 @@ export const stages = [
   "render",
 ] as const;
 
-export interface VfxEmitter
+interface EmitterFields
   extends
     Definition,
     Pick<
       ProgramEmitter,
-      | "capacity"
-      | "lifetime"
       | "priority"
       | "bursts"
       | "rate"
@@ -114,6 +113,12 @@ export interface VfxEmitter
   readonly grids?: readonly ProgramGrid[];
   readonly passes?: readonly VfxPass[];
 }
+
+export type VfxEmitter = EmitterFields &
+  (
+    | { readonly recipe: Effect3DRecipe; readonly capacity?: never; readonly lifetime?: never }
+    | { readonly recipe?: never; readonly capacity: number; readonly lifetime: number }
+  );
 
 export type VfxDefinitions = Readonly<Record<string, VfxEmitter | VfxGraph>>;
 
@@ -434,6 +439,18 @@ export function readDefinitions(definitions: DataReader) {
       readGraph(r, inputs);
       continue;
     }
+    if (r.has("recipe")) {
+      r.only("kind", "space", "recipe");
+      try {
+        defineEffect3D(r.at("recipe").value as Effect3DRecipe, id);
+      } catch (error) {
+        if (!(error instanceof DataError)) throw error;
+        let at = r.at("recipe");
+        for (const key of error.path) at = typeof key === "number" ? at.item(key) : at.at(key);
+        at.fail(error.reason);
+      }
+      continue;
+    }
     emitterFields(r, inputs);
     r.at("capacity").integer(1, 65536);
     r.at("lifetime").number(Number.MIN_VALUE);
@@ -499,6 +516,20 @@ export function vfxAssets(doc: VfxDoc | VfxLibrary) {
   for (const [id, def] of Object.entries(doc.definitions ?? {})) {
     const path = ["definitions", id];
     if (def.kind === "emitter") {
+      def.recipe?.outputs.forEach((output, i) => {
+        const asset = output.kind === "mesh" ? output.model : output.texture;
+        if (asset)
+          assets.push({
+            path: [
+              ...path,
+              "recipe",
+              "outputs",
+              String(i),
+              output.kind === "mesh" ? "model" : "texture",
+            ],
+            asset,
+          });
+      });
       for (const stage of stages)
         def[stage]?.forEach((m, i) => {
           if ("graph" in m) use(m.graph, [...path, stage, String(i), "graph"]);

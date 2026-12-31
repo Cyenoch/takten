@@ -1,3 +1,4 @@
+import { dataEqual } from "@takten/commands";
 import {
   combineVoxelSelections,
   editVoxel,
@@ -61,7 +62,7 @@ export type Brush = {
     | {
         file: string;
         digest: string;
-        palette: Readonly<Record<string, string>>;
+        palette: VoxelDocument["palette"];
         mapping: Readonly<Record<string, string>>;
       }
     | undefined;
@@ -331,7 +332,10 @@ export function propose(grid: VoxelGrid, changes: readonly VoxelChange[]) {
       const remapped = changes.some(
         (c) => c.kind === "palette" && c.mapping && c.mapping[row.id] !== row.id,
       );
-      return total + (remapped || doc.palette[row.id] !== row.color ? row.hidden : 0);
+      return (
+        total +
+        (remapped || !dataEqual(doc.palette[row.id], grid.doc.palette[row.id]) ? row.hidden : 0)
+      );
     }, 0);
     if (hidden)
       summary +=

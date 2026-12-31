@@ -93,6 +93,53 @@ test("a merged editor preview binds terrain materials in its single world", () =
   materials.dispose();
 });
 
+test("partial spatial writes retain vectors, fail atomically and isolate shared layouts", () => {
+  const app = buildTestApp(builder());
+  const { world } = app;
+  const materials = new SpatialMaterials(app);
+  const shader = {
+    ...fieldProgram,
+    uniforms: { gain: "float", wind: "vec3", weights: { type: "float[]", length: 1 } },
+  } as const;
+  const add = () => {
+    const entity = world.spawn();
+    world.add(entity, Billboard3D, { texture: 23 });
+    world.add(entity, Surface3D, { shader: surfaceHandle(shader) });
+    return { world: "game" as const, entity };
+  };
+  const a = add(),
+    b = add();
+  const first = materials.bind(a, shader);
+  const other = materials.bind(b, shader);
+  const wind: [number, number, number] = [0.3, -0.1, 1];
+  const weights = new Float32Array([0.25]);
+  first.commit({ uniforms: { gain: 2, wind, weights } });
+  other.commit({ uniforms: { gain: 7, wind, weights } });
+  weights[0] = 1;
+  wind[0] = 5;
+  first.set("gain", 3);
+  first.set("wind", [1, 2, NaN]);
+  expect(() => first.commit({ time: 5, map: 9 })).toThrow(/wind/);
+  const read = (owner: typeof a) => materials.current(world)!.get(owner.entity)!.values;
+  expect(read(a)).toEqual({
+    time: 0,
+    map: 23,
+    uniforms: { gain: 2, wind: [0.3, -0.1, 1], weights: [0.25] },
+  });
+  first.set("wind", wind);
+  first.commit();
+  wind[2] = 9;
+  const rebound = materials.bind(a, shader);
+  rebound.set("gain", 8);
+  rebound.commit();
+  expect(read(a)?.uniforms).toEqual({ gain: 8, wind: [5, -0.1, 1], weights: [0.25] });
+  expect(read(b)?.uniforms).toEqual({ gain: 7, wind: [0.3, -0.1, 1], weights: [0.25] });
+  expect(() => rebound.commit({ uniforms: { gain: 5 } as never })).toThrow(/wind/);
+  expect(read(a)?.uniforms.gain).toBe(8);
+  expect(() => rebound.set("missing" as "gain", 0)).toThrow(/unknown uniform/);
+  materials.dispose();
+});
+
 test("one typed writer publishes a complete sample and expires on rebind, loss or entity recycling", () => {
   const app = buildTestApp(builder());
   const { world } = app;

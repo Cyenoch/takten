@@ -44,7 +44,7 @@ export async function probeParticles(spatial: SpatialDevice, check: (texture: Te
         clearAlpha: 0,
         clearColor: 0,
         exposure: 1,
-        filmic: false,
+        toneMapping: "linear",
       }),
     );
     const read = await play.inspect("probe", 256, 18);

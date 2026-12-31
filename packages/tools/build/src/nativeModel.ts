@@ -166,7 +166,7 @@ function textureSource(gltf: DataReader, map: Texture) {
 }
 
 async function packModel(path: string, file: ImportedFile, animation: ModelAnimationData) {
-  const { descriptor, gltf, loader, resource } = await openModelGeometry(path, file);
+  const { descriptor, gltf, parse, resource } = await openModelGeometry(path, file);
   // GLTFLoader drops associations for other scenes. Load each root exactly once, then
   // visit it in the original order of each scene, including shared root skeletons.
   const roots = animation.scenes.map(({ nodes }) =>
@@ -178,7 +178,7 @@ async function packModel(path: string, file: ImportedFile, animation: ModelAnima
     scenes: [{ nodes: [...new Set(roots.flat())] }],
     animations: [],
   };
-  const { scene, parser } = await loader.parseAsync(JSON.stringify(input), "");
+  const { scene, parser } = await parse(input);
   scene.updateMatrixWorld(true);
   const { nodeIndex, primitiveIndex } = modelBindings(descriptor, parser);
   const objects = new Map(scene.children.map((obj) => [nodeIndex(obj), obj]));
@@ -286,7 +286,8 @@ async function packModel(path: string, file: ImportedFile, animation: ModelAnima
     };
   });
 
-  const bufferCount = gltf.optional("buffers", (f) => f.list().length, 0);
+  const bufferCount =
+    descriptor.resources.length - gltf.optional("images", (f) => f.list().length, 0);
   const images: NativeImageData[] = [];
   const payloads: ArrayBufferView[] = [];
   for (const { source, srgb, mipmaps, ...sampling } of textures) {

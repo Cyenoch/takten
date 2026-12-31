@@ -14,16 +14,27 @@ const modelTools = [
   "@takten/tween",
   "@gltf-transform/core",
   "@gltf-transform/extensions",
+  "@gltf-transform/functions",
+  "meshoptimizer",
+  "three",
   "gltf-validator",
   "sharp",
 ];
-const collisionTools = [
-  ...modelTools,
-  "@takten/build",
-  "@takten/physics2d",
-  "@takten/physics3d",
-  "@takten/physics3d-rapier",
-];
+const textureTools = ["@takten/assets", "@takten/build", "@gpu-tex-enc/astc", "sharp"];
+const importTools = new Map([
+  ["astc", textureTools],
+  ["models", [...new Set([...modelTools, ...textureTools])]],
+  [
+    "collision",
+    [
+      ...modelTools,
+      "@takten/build",
+      "@takten/physics2d",
+      "@takten/physics3d",
+      "@takten/physics3d-rapier",
+    ],
+  ],
+]);
 
 // Resolve from the actual importer. Voxel uses tween when evaluating its palette.
 const versions = new Map<string, string>();
@@ -64,7 +75,7 @@ export async function cached(
   make: () => Promise<Uint8Array>,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const tools = kind === "models" ? modelTools : kind === "collision" ? collisionTools : [];
+  const tools = importTools.get(kind) ?? [];
   const hashes = [toolVersion("@takten/media"), ...tools.map(toolVersion)];
   const { outputs } = await cachedBake(
     project.root,

@@ -3,10 +3,14 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { NodeIO, type GLTF } from "@gltf-transform/core";
 import { ALL_EXTENSIONS, type InstancedMesh } from "@gltf-transform/extensions";
-import { readModelDescriptor3D, validateModelSelection3D } from "@takten/assets";
+import { inflateSync } from "node:zlib";
+import { readAstc, readModelDescriptor3D, validateModelSelection3D } from "@takten/assets";
+import { inspectMediaArtifacts } from "@takten/build";
+import { sha256Hex } from "@takten/tools-host";
 import { Effect } from "effect";
 import sharp from "sharp";
 
+import { compileModel } from "../src/models/compile";
 import { testProjects } from "./project";
 
 const project = testProjects();
@@ -265,6 +269,72 @@ test("dev imports a complete generation with rigid props and an animated neighbo
     expect(await built(part.path).bytes()).toEqual(resources[part.uri]!);
 });
 
+test("physical glass and fabric preserve factors, transformed UVs and independent texture roles", async () => {
+  const bytes = fixture((json, data) => {
+    data[10]!.set(new Uint8Array(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]).buffer));
+    json.meshes![1]!.primitives[0]!.attributes.NORMAL = json.accessors!.length;
+    json.accessors!.push({ bufferView: 10, componentType: 5126, type: "VEC3", count: 3 });
+    const map = { index: 1 };
+    json.materials![1]!.normalTexture = map;
+    const extensions = {
+      KHR_materials_ior: { ior: 1.6 },
+      KHR_materials_specular: {
+        specularFactor: 0.7,
+        specularTexture: map,
+        specularColorTexture: map,
+      },
+      KHR_materials_sheen: { sheenColorTexture: map, sheenRoughnessTexture: map },
+      KHR_materials_iridescence: {
+        iridescenceFactor: 0.4,
+        iridescenceTexture: map,
+        iridescenceThicknessTexture: map,
+      },
+      KHR_materials_anisotropy: { anisotropyStrength: 0.5, anisotropyTexture: map },
+      KHR_materials_transmission: { transmissionFactor: 0.6, transmissionTexture: map },
+      KHR_materials_volume: {
+        thicknessFactor: 0.2,
+        attenuationDistance: 2,
+        thicknessTexture: {
+          index: 1,
+          extensions: { KHR_texture_transform: { texCoord: 1, offset: [0.1, 0] } },
+        },
+      },
+    };
+    json.extensionsUsed!.push(...Object.keys(extensions));
+    Object.assign(json.materials![1]!.extensions!, extensions);
+  });
+  const { descriptor } = await compileModel(path, bytes);
+  const json = descriptor.gltf as unknown as GLTF.IGLTF;
+  const extensions = json.materials![1]!.extensions!;
+  expect(extensions).toMatchObject({
+    KHR_materials_ior: { ior: 1.6 },
+    KHR_materials_specular: { specularFactor: 0.7 },
+    KHR_materials_iridescence: { iridescenceFactor: 0.4 },
+    KHR_materials_anisotropy: { anisotropyStrength: 0.5 },
+    KHR_materials_transmission: { transmissionFactor: 0.6 },
+    KHR_materials_volume: {
+      thicknessFactor: 0.2,
+      attenuationDistance: 2,
+      thicknessTexture: {
+        extensions: { KHR_texture_transform: { texCoord: 1, offset: [0.1, 0] } },
+      },
+    },
+  });
+  const texture = (name: string, field: string) =>
+    (extensions["KHR_materials_" + name] as Record<string, GLTF.ITextureInfo>)[field]!.index;
+  const color = texture("specular", "specularColorTexture");
+  const data = texture("specular", "specularTexture");
+  expect(color).not.toBe(data);
+  expect(json.textures![color]!.source).toBe(json.textures![data]!.source);
+  expect(texture("sheen", "sheenColorTexture")).toBe(color);
+  expect(texture("sheen", "sheenRoughnessTexture")).toBe(data);
+  expect(texture("iridescence", "iridescenceTexture")).toBe(data);
+  expect(texture("iridescence", "iridescenceThicknessTexture")).toBe(data);
+  expect(texture("anisotropy", "anisotropyTexture")).toBe(data);
+  expect(texture("transmission", "transmissionTexture")).toBe(data);
+  expect(texture("volume", "thicknessTexture")).toBe(data);
+});
+
 test("invalid sources fail at the indexed binding before publishing", async () => {
   const { assets, project: opened, root } = await project("invalid", plugin, {});
   async function reject(change: NonNullable<Parameters<typeof fixture>[0]>, where: RegExp) {
@@ -280,9 +350,25 @@ test("invalid sources fail at the indexed binding before publishing", async () =
     data[9]!.writeFloatLE(-0.2, 4);
   }, /primitives\[0\].*_TAKTEN_FOLIAGE\[1\].*nonnegative/);
   await reject(
-    (json) => json.extensionsUsed!.push("KHR_materials_transmission"),
-    /extensionsUsed\[5\].*KHR_materials_transmission/,
+    (json) => json.extensionsUsed!.push("KHR_materials_dispersion"),
+    /extensionsUsed\/5.*KHR_materials_dispersion/,
   );
+  await reject((json) => {
+    json.extensionsUsed!.push("KHR_materials_transmission");
+    json.materials![1]!.extensions!.KHR_materials_transmission = { transmissionFactor: 1.01 };
+  }, /\/materials\/1\/extensions\/KHR_materials_transmission\/transmissionFactor/);
+  await reject((json) => {
+    json.extensionsUsed!.push("KHR_materials_volume");
+    json.materials![1]!.extensions!.KHR_materials_volume = {
+      thicknessTexture: { index: 0, uri: "https://example.invalid/image.png" },
+    };
+  }, /\/materials\/1\/extensions\/KHR_materials_volume\/thicknessTexture\/uri/);
+  await reject((json) => {
+    json.extensionsUsed!.push("KHR_materials_specular");
+    json.materials![1]!.extensions!.KHR_materials_specular = {
+      specularColorTexture: { index: 0, extensions: { KHR_texture_transform: { texCoord: 2 } } },
+    };
+  }, /TEXCOORD_2/);
   await reject(
     (json) => delete json.meshes![1]!.primitives[0]!.attributes.TEXCOORD_1,
     /primitives\/0.*TEXCOORD_1/,
@@ -321,9 +407,9 @@ test("invalid sources fail at the indexed binding before publishing", async () =
     /primitives\/0.*POSITION/,
   );
   await reject((json) => {
-    json.extensionsRequired!.push("KHR_materials_transmission");
-    json.extensionsUsed!.push("KHR_materials_transmission");
-  }, /extensionsUsed\[5\].*KHR_materials_transmission/);
+    json.extensionsRequired!.push("KHR_materials_dispersion");
+    json.extensionsUsed!.push("KHR_materials_dispersion");
+  }, /extensionsUsed\/5.*KHR_materials_dispersion/);
   await reject((json) => {
     json.animations![0]!.channels[0]!.target.node = 0;
   }, /animations\/0.*morph/i);
@@ -466,6 +552,7 @@ import { Effect } from "effect";
 export const inputs = [];
 export const configure = options => Effect.succeed(createApp(options).use(transformPlugin).use(assetsPlugin)
   .use(spritePlugin).use(cameraPlugin).use(graphics3D()).use(pixiRender()));`;
+
   const authoring = `import { ComponentRegistry } from "@takten/scene";
 import { authoring as transform } from "@takten/transform/authoring";
 import { authoring as camera } from "@takten/camera/authoring";
@@ -511,3 +598,139 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
   await Bun.write(join(root, file), stage("material_1", "Invalid"));
   await expect(run("web")).rejects.toThrow(/main\.scene.*prop.*ModelAnimation3D.clip2.*Invalid/);
 }, 60_000);
+
+test("model colors get native mip variants while shared data bindings keep the original", async () => {
+  const {
+    assets,
+    project: opened,
+    root,
+  } = await project("model-mips", plugin, {
+    [source]: fixture(),
+    "takten.json": JSON.stringify({
+      name: "model-mips",
+      plugins: [
+        plugin,
+        {
+          use: "@takten/media/textures",
+          config: { astc: [{ include: [path], mipmaps: true, block: "8x8" }] },
+        },
+      ],
+    }),
+  });
+  const out = join(root, "out");
+  const { published } = await assets.publish(opened, "wechat", out, { hashNames: false });
+  const model = readModelDescriptor3D(
+    path,
+    await Bun.file(join(out, published.files[path]!)).json(),
+  );
+  const json = model.gltf as unknown as GLTF.IGLTF;
+  const color = json.materials![0]!.pbrMetallicRoughness!.baseColorTexture!;
+  const data = json.materials![1]!.pbrMetallicRoughness!.metallicRoughnessTexture!;
+  const image = (info: GLTF.ITextureInfo) =>
+    model.resources[json.buffers!.length + json.textures![info.index]!.source!]!.path;
+  expect(published.compressed).toContain(image(color));
+  expect(published.compressed).not.toContain(image(data));
+  expect(published.files[image(color)]).toBeDefined();
+  expect(published.files[image(color) + ".astc"]).toBeDefined();
+  for (const target of ["wechat", "douyin", "web"] as const) {
+    const dir = join(root, "audit-" + target);
+    const { published, origins } = await assets.publish(opened, target, dir, {
+      hashNames: target === "web",
+    });
+    const files = await Promise.all(
+      Array.from(origins, async ([path, asset]) => {
+        const bytes = await Bun.file(join(dir, path)).bytes();
+        return { path, asset, bytes: bytes.length, sha256: sha256Hex(bytes) };
+      }),
+    );
+    const { costs, estimates, issues } = await inspectMediaArtifacts(opened, target, dir, files);
+    const images = costs.filter((file) => file.kind === "texture");
+    expect(issues).toEqual([]);
+    expect(images.filter((file) => file.variants.includes("astc"))).toHaveLength(2);
+    expect(images.filter((file) => file.variants.includes("fallback"))).toHaveLength(2);
+    expect(estimates.textures).toBe(3 * (16 + 5));
+    const first = published.compressed![0]!;
+    const missing = files.filter((file) => file.path !== published.files[first]);
+    const orphan = await inspectMediaArtifacts(opened, target, dir, missing);
+    expect(orphan.issues.map((issue) => issue.code)).toEqual(["UnsupportedVariant"]);
+  }
+});
+
+test("two materials sharing roughness bake independent, reproducible numeric chains", async () => {
+  const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
+  const model = await io.readBinary(fixture());
+  const create = async (data: number[]) =>
+    model
+      .createTexture()
+      .setMimeType("image/png")
+      .setImage(
+        await sharp(Buffer.from(data), { raw: { width: 2, height: 2, channels: 4 } })
+          .png()
+          .toBuffer(),
+      );
+  const flat = [128, 128, 255, 255];
+  const rough = await create(Array(4).fill([64, 26, 190, 255]).flat());
+  const normals = [
+    await create(Array(4).fill(flat).flat()),
+    await create([0, 128, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 0, 128, 128, 255]),
+  ];
+  for (const [index, material] of model.getRoot().listMaterials().entries()) {
+    material
+      .setExtension("KHR_materials_unlit", null)
+      .setNormalTexture(normals[index]!)
+      .setMetallicRoughnessTexture(rough);
+    material
+      .getMetallicRoughnessTextureInfo()!
+      .setTexCoord(0)
+      .setExtension("KHR_texture_transform", null);
+  }
+  const bytes = await io.writeBinary(model);
+  const bake = async (name: string) => {
+    const {
+      assets,
+      project: opened,
+      root,
+    } = await project(name, plugin, {
+      [source]: bytes,
+      "takten.json": JSON.stringify({
+        name,
+        plugins: [
+          plugin,
+          {
+            use: "@takten/media/textures",
+            config: {
+              astc: [{ include: [path], mipmaps: true, block: "8x8", normalVariance: true }],
+            },
+          },
+        ],
+      }),
+    });
+    const out = join(root, "out");
+    const { published } = await assets.publish(opened, "wechat", out, { hashNames: true });
+    const descriptor = readModelDescriptor3D(
+      path,
+      await Bun.file(join(out, published.files[path]!)).json(),
+    );
+    const json = descriptor.gltf as unknown as GLTF.IGLTF;
+    const paths = json.materials!.map((material) => {
+      const slot = material.pbrMetallicRoughness!.metallicRoughnessTexture!;
+      const index = json.textures![slot.index]!.source!;
+      return descriptor.resources[json.buffers!.length + index]!.path;
+    });
+    expect(new Set(paths).size).toBe(2);
+    return Promise.all(
+      paths.map(async (key) => {
+        const bytes = await Bun.file(join(out, published.files[key + ".astc"]!)).bytes();
+        const image = readAstc(inflateSync(bytes), key);
+        expect(image.transfer).toBe("data");
+        expect(image.blockWidth).toBe(4);
+        expect(image.levels).toHaveLength(2);
+        return image.levels;
+      }),
+    );
+  };
+  const first = await bake("rough-a");
+  expect(first).toEqual(await bake("rough-b"));
+  expect(first[0]![0]).toEqual(first[1]![0]);
+  expect(first[0]![1]).not.toEqual(first[1]![1]);
+});

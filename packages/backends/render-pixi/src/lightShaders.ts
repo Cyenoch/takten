@@ -210,16 +210,20 @@ export const SURFACE_VERTEX = `#version 300 es
 in vec2 aPosition; // in the world
 in vec4 aUv; // of the picture and of the normal map
 in vec4 aSurface; // 1 with a normal map, strength, specular, alpha
+in vec4 aAxes; // Right and down for a sprite, zero for a mesh.
 uniform mat3 uProjectionMatrix;
 uniform mat3 uWorldTransformMatrix;
 out vec2 vWorld;
 out vec2 screenUv;
 out vec4 vUv;
 flat out vec4 vSurface;
+flat out vec4 vAxes;
 void main() {
   vWorld = aPosition;
   vUv = aUv;
   vSurface = aSurface;
+  vAxes = aAxes.xy == vec2(0.0) || aAxes.zw == vec2(0.0)
+    ? vec4(0.0) : vec4(normalize(aAxes.xy), normalize(aAxes.zw));
   mat3 mvp = uProjectionMatrix * uWorldTransformMatrix;
   gl_Position = vec4((mvp * vec3(aPosition, 1.0)).xy, 0.0, 1.0);
   screenUv = vec2(gl_Position.x, gl_Position.y * sign(uProjectionMatrix[1][1])) * 0.5 + 0.5;
@@ -239,14 +243,15 @@ vec2 within(mat3 region, vec4 limits, vec2 uv) {
 }`;
 
 /**
- * The axes come from how the picture lies on the triangle, so they also follow flips and bent skins. With `repeats`, the
- * uvs count pictures, and every second one can be mirrored.
+ * Sprites supply their axes directly. Meshes derive them from the UVs on each triangle so they
+ * follow bent skins. With `repeats`, the UVs count pictures and every second one can be mirrored.
  */
 export const surfaceFragment = (repeats: boolean, def?: ShaderDef): string => `#version 300 es
 precision highp float;
 in vec2 vWorld;
 in vec4 vUv;
 flat in vec4 vSurface;
+flat in vec4 vAxes;
 ${def ? meshSampling(def) : "uniform sampler2D uTexture;"}
 uniform sampler2D uNormalMap;
 out vec4 finalColor;
@@ -259,9 +264,13 @@ void main() {
   vec2 worldY = dFdy(vWorld);
   vec2 uvX = dFdx(vUv.xy);
   vec2 uvY = dFdy(vUv.xy);
-  float side = sign(uvX.x * uvY.y - uvY.x * uvX.y);
-  vec2 right = unit(worldX * uvY.y - worldY * uvX.y) * side;
-  vec2 down = unit(worldY * uvX.x - worldX * uvY.x) * side;
+  vec2 right = vAxes.xy;
+  vec2 down = vAxes.zw;
+  if (vAxes == vec4(0.0)) {
+    float side = sign(uvX.x * uvY.y - uvY.x * uvX.y);
+    right = unit(worldX * uvY.y - worldY * uvX.y) * side;
+    down = unit(worldY * uvX.x - worldX * uvY.x) * side;
+  }
   ${
     repeats
       ? `vec2 uv = wrapped(vUv.xy);

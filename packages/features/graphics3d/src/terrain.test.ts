@@ -10,7 +10,7 @@ import {
   terrainOf,
   type TerrainStroke,
 } from "./authoring";
-import { readTerrain } from "./index";
+import { readTerrain, terrainDensity, terrainShape } from "./index";
 
 const file = "assets/terrain/ridge.terrain.json";
 const hill = {
@@ -146,7 +146,7 @@ test("incremental previews and replay agree across breaks, brush modes and shape
     { x: -2, z: -1 },
     { x: -2.02, z: -1 },
   ];
-  for (const mode of ["raise", "lower", "smooth", "level", "paint"] as const) {
+  for (const mode of ["raise", "lower", "smooth", "level", "paint", "density"] as const) {
     for (const shape of ["circle", "square"] as const) {
       const draft = createTerrainStroke(field, {
         mode,
@@ -210,6 +210,9 @@ test("a bad stroke fails before changing the document or recording a step", () =
     { points: [{ x: 0, z: 0, start: "true" }] },
     { shape: "triangle" },
     { mode: "paint", color: -1 },
+    { mode: "density", density: -0.01 },
+    { mode: "density", density: 1.01 },
+    { mode: "density", density: NaN },
     { bounds: { x: 0, z: 0, endX: 5, endZ: 2 } },
     { bounds: { x: 3, z: 0, endX: 1, endZ: 2 } },
   ]) {
@@ -287,6 +290,51 @@ test("the first paint stroke tints white samples and survives undo, redo and reo
   expect(brushTerrain(flat, { ...paint, color: 0xffffff })).toBe(flat);
 });
 
+test("a cropped density stroke respects breaks, falloff, undo and an empty mask", () => {
+  const grid = { ...flat, colors: flat.heights.map((_, i) => 0x338800 + i) };
+  const session = open(JSON.stringify(grid));
+  const initial = session.data.get(file)!;
+  const paint = {
+    mode: "density",
+    density: 0.8,
+    radius: 2,
+    strength: 0.5,
+    bounds: { x: 1, z: 0, endX: 3, endZ: 1 },
+    points: [
+      { x: -4, z: 0 },
+      { x: -2, z: 0 },
+      { x: -4, z: 0 },
+      { x: 2, z: 0, start: true },
+      { x: 4, z: 0 },
+    ],
+  } as const;
+  const run = (change: Partial<TerrainStroke>) =>
+    session.run("terrain.stroke", { file, stroke: { ...paint, ...change } }, user);
+  expect(run({ strength: 0 })).toBeNull();
+  expect(run({ density: 0 })).toBeNull();
+  expect(run({ points: [{ x: -20, z: 0 }] })).toBeNull();
+  expect(session.data.get(file)).toBe(initial);
+  expect(session.history).toHaveLength(0);
+  run({});
+  const painted = session.data.get(file)!;
+  const density = [0, 0, 0, 0.2, 0.4, 0, 0, 0, 0, 0.2, 0.4, 0, 0, 0, 0];
+  expect(painted).toEqual({ ...grid, density });
+  expect(terrainShape(terrainOf(painted))).toEqual(flat);
+  expect(session.history).toHaveLength(1);
+  run({ density: 0, strength: 1, radius: 0.5 });
+  expect(terrainOf(session.data.get(file)!).density).toEqual([
+    0, 0, 0, 0.2, 0, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 0,
+  ]);
+  expect(run({ density: 0, strength: 1, radius: 0.5 })).toBeNull();
+  session.undo(user);
+  expect(session.data.get(file)).toBe(painted);
+  session.undo(user);
+  expect(session.data.get(file)).toBe(initial);
+  expect(session.canUndo(user)).toBeFalse();
+  session.redo(user);
+  expect(open(terrainKind.serialize(session.data.get(file)!)).data.get(file)).toEqual(painted);
+});
+
 test("a square brush uses the larger axis distance along the entire drag", () => {
   const field = { ...flat, width: 4 };
   const point = { ...stroke, radius: 1.25, strength: 1, points: [{ x: 0, z: 0 }] };
@@ -306,7 +354,35 @@ test("a square brush uses the larger axis distance along the entire drag", () =>
   expect(brushTerrain(field, drag).heights[8]).toBeCloseTo(1 / 3);
 });
 
-test("the runtime and the editor validate the same height and paint samples", () => {
+test("density follows both full-resolution triangles, including their diagonal and perimeter", () => {
+  const sample = terrainDensity({ ...hill, density: [0, 1, 0.5, 0, 0.25, 0.75] });
+  expect(sample(-1.5, 90, -0.25)).toBe(0.375);
+  expect(sample(-0.5, -90, 0.25)).toBe(0.375);
+  expect(sample(-1.5, 0, 0.25)).toBe(0.875);
+  expect(sample(0, 0, 0)).toBe(0.25);
+  expect(sample(2, 0, 0.5)).toBe(0.75);
+  expect(sample(2, 0, 0)).toBe(0.5);
+  expect(sample(-2, 0, 0.5)).toBe(1);
+  expect(sample(2.0001, 0, 0)).toBe(0);
+  expect(sample(-2, 0, 0.5001)).toBe(0);
+  expect(terrainDensity(hill)(-1, 0, 0)).toBe(0);
+});
+
+test("a non-square terrain keeps its density through sculpting, tinting and reopening", () => {
+  const density = [0, 0.25, 1, 0.7, 0, 0.5];
+  const session = open(JSON.stringify({ ...hill, density }));
+  const hit = { ...stroke, points: [{ x: -2, z: -0.5 }] };
+  session.run("terrain.stroke", { file, stroke: hit }, user);
+  session.run("terrain.stroke", { file, stroke: { ...hit, mode: "paint", color: 0 } }, user);
+  const text = terrainKind.serialize(session.data.get(file)!);
+  const saved = terrainOf(open(text).data.get(file)!);
+  expect(saved.heights[0]).toBe(0.75);
+  expect(saved.colors?.[0]).not.toBe(hill.colors[0]);
+  expect(saved.density).toEqual(density);
+  expect(readTerrain(new DataReader(JSON.parse(text), file))).toEqual(saved);
+});
+
+test("the runtime and the editor validate the same height, tint and density samples", () => {
   const data = parseData(terrainKind, JSON.stringify(hill), file);
   expect(terrainOf(data, file)).toEqual(hill);
   expect(readTerrain(new DataReader(hill, file))).toEqual(hill);
@@ -322,6 +398,10 @@ test("the runtime and the editor validate the same height and paint samples", ()
     [{ colors: [0] }, "/colors"],
     [{ colors: [0, 2, 1, 0x1000000, 0, 5] }, "/colors/3"],
     [{ colors: [0.5, 2, 1, 0, 0, 5] }, "/colors/0"],
+    [{ density: [0] }, "/density"],
+    [{ density: [0, -0.1, 0, 1, 0, 0] }, "/density/1"],
+    [{ density: [0, 0, 0, 0, 0, 1.01] }, "/density/5"],
+    [{ density: [0, 0, "0.5", 0, 0, 1] }, "/density/2"],
   ] as const) {
     expect(() => terrainKind.normalize({ ...hill, ...bad }, file)).toThrow(
       expect.objectContaining({ issues: [expect.objectContaining({ file, path })] }),
@@ -330,4 +410,7 @@ test("the runtime and the editor validate the same height and paint samples", ()
   expect(() =>
     readTerrain(new DataReader({ ...hill, heights: [0, 2, NaN, 1, 2, 3] }, file)),
   ).toThrow(/ridge\.terrain\.json heights\[2\]/);
+  expect(() =>
+    readTerrain(new DataReader({ ...hill, density: [0, 1, 0, NaN, 0, 0] }, file)),
+  ).toThrow(/ridge\.terrain\.json density\[3\]/);
 });

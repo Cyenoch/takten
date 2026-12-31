@@ -76,11 +76,9 @@ const INPUTS: Record<
 };
 
 function writeChannels(dst: Float32Array, c: number, colorSpace: StageColorSpace): void {
-  const spatial = colorSpace === "spatial-mid" || colorSpace === "spatial-out";
   for (let i = 0; i < 3; i++) {
     const v = ((c >> (16 - 8 * i)) & 0xff) / 255;
-    if (spatial) dst[i] = v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-    else dst[i] = colorSpace === "ldr" ? v : v ** 2.2;
+    dst[i] = colorSpace === "ldr" ? v : v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
   }
 }
 
@@ -190,7 +188,7 @@ export class PostRenderer {
     private readonly targets: TargetPool,
     private readonly textureOf: (handle: number) => Texture | undefined,
     private readonly shaderOf: (handle: number) => ShaderDef | undefined,
-    private readonly halfFloat: boolean,
+    private readonly halfFloat: () => boolean,
     private readonly world?: World,
     private readonly globalGroup?: (def: GlobalShaderParamsDef) => UniformGroup,
     private readonly postInputs?: (world: World, entity: EntityId) => Float32Array | undefined,
@@ -206,7 +204,7 @@ export class PostRenderer {
   }
 
   /** Resolve before choosing intermediate and final color spaces. Returns whether a shader is missing. */
-  resolveStages(stages: readonly PostStage[], ready: PostStage[]): boolean {
+  resolveStages(stages: readonly PostStage[], ready: PostStage[], spatial = false): boolean {
     ready.length = 0;
     let missingShader = false;
     for (const stage of stages) {
@@ -217,6 +215,9 @@ export class PostRenderer {
         if (stage.colors.length) ready.push({ reader: undefined, colors: stage.colors });
       }
     }
+    const last = ready.at(-1)?.reader;
+    // A reduced display stage still needs one full-size transfer after linear interpolation.
+    if (spatial && last?.kind === "shader" && last.scale < 1) ready.push(EMPTY_STAGE);
     return missingShader;
   }
 
@@ -229,9 +230,9 @@ export class PostRenderer {
     linearInput = false,
     dither = true,
   ): void {
-    const profile = qualityRenderProfile(view.tier, this.halfFloat, linearInput ? "3d" : "2d");
+    const profile = qualityRenderProfile(view.tier, this.halfFloat(), linearInput ? "3d" : "2d");
     const ready = this.readyScratch;
-    this.resolveStages(stages, ready);
+    this.resolveStages(stages, ready, linearInput);
     const readyCount = ready.length;
     if (readyCount === 0) {
       this.stage(
@@ -299,9 +300,9 @@ export class PostRenderer {
   ): Drawable[] {
     if (!stages.length) return [];
     const ready = this.readyScratch;
-    this.resolveStages(stages, ready);
+    this.resolveStages(stages, ready, linearInput);
     if (!ready.length) return [this.program(EMPTY_STAGE, "ldr").into(target)];
-    const profile = qualityRenderProfile(tier, this.halfFloat, linearInput ? "3d" : "2d");
+    const profile = qualityRenderProfile(tier, this.halfFloat(), linearInput ? "3d" : "2d");
     const between =
       ready.length > 1
         ? this.between(0, { width: 1, height: 1, pixelRatio: 1 }, profile.hdrFormat)
@@ -360,6 +361,12 @@ export class PostRenderer {
     const uSize = pass.uniforms["uSize"] as Float32Array;
     uSize[0] = view.width;
     uSize[1] = view.height;
+    if (colorSpace === "spatial-out") {
+      // Keep the dither pattern local to the viewport when the camera moves between slots.
+      const pixels = pass.uniforms["uViewPixels"] as Float32Array;
+      pixels[0] = Math.round(to.frame.width * to.source.resolution);
+      pixels[1] = Math.round(to.frame.height * to.source.resolution);
+    }
     try {
       if (stage.reader) {
         this.setInputs(pass.uniforms, textures, stage.reader, view.camera, colorSpace, cameras);
@@ -436,11 +443,12 @@ export class PostRenderer {
         const custom = this.shaderOf(effect.shader);
         const paramTarget = u[paramUniformName(custom)] as Float32Array;
         if (custom && world && camera !== undefined) {
-          const published = this.postInputs?.(world, camera);
+          const owner = effect.owner ?? camera;
+          const published = this.postInputs?.(world, owner);
           if (published) paramTarget.set(published);
           const written =
             published?.length ??
-            readShaderParamsInto(world, camera, PostShader, custom, paramTarget);
+            readShaderParamsInto(world, owner, PostShader, custom, paramTarget);
           paramTarget.fill(0, written);
         } else {
           paramTarget.fill(0);
@@ -462,6 +470,10 @@ export class PostRenderer {
     if (known) return known;
     const { reader, colors } = stage;
     const custom = reader?.kind === "shader" ? this.shaderOf(reader.shader) : undefined;
+    if (custom?.post?.stage === "scene" || (reader?.kind === "shader" && reader.stage === "scene"))
+      throw new Error(
+        "[render-pixi] " + custom?.name + ": scene programs require a Camera3D scene stage",
+      );
     const kinds = colors.map((c) => c.kind);
     const inputs = [...(reader ? [reader.kind] : []), ...kinds].map((kind) => INPUTS[kind]);
     const pass = new FullscreenPass(
@@ -471,6 +483,7 @@ export class PostRenderer {
       },
       Object.assign(
         { uSize: vec(2), uTime: float(), uDither: float() },
+        colorSpace === "spatial-out" ? { uViewPixels: vec(2) } : {},
         ...inputs.map((i) => i.uniforms(custom)),
       ),
       ["uTexture", ...inputs.flatMap((i) => i.textures)],

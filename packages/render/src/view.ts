@@ -125,7 +125,30 @@ export interface SpatialRange {
   readonly shadowStrength: number;
 }
 
+export const renderDebugModes = [
+  "none",
+  "albedo",
+  "normal",
+  "roughness",
+  "metalness",
+  "linearDepth",
+  "shadowCascades",
+  "lightClusters",
+  "overdraw",
+  "mipDensity",
+  "aoBentNormal",
+  "ssil",
+  "ssr",
+  "wireframe",
+] as const;
+export type RenderDebugMode = (typeof renderDebugModes)[number];
+
 export interface View3D extends CameraView {
+  readonly debugView?: RenderDebugMode;
+  /** Sort back to front by default. Weighted blending is opt-in per camera. */
+  readonly transparency?: "sorted" | "wboit";
+  /** Opt into conservative opaque culling for this view. */
+  readonly occlusionCulling?: "off" | "auto";
   readonly kind: "3d";
   /** Rigid camera-to-world transform. The camera looks along local −Z with +Y up. */
   readonly pose: Readonly<Affine3D>;

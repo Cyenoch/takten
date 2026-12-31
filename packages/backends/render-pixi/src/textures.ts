@@ -1,4 +1,5 @@
 import {
+  environmentFormat,
   materialTextureKind,
   parseTexturePath,
   readMaterialTexture,
@@ -9,7 +10,6 @@ import { isCanvasTexturePath, isTargetPath } from "@takten/render";
 import { Deferred, Effect, FiberMap, type Scope } from "effect";
 import {
   BufferImageSource,
-  CompressedSource,
   ImageSource,
   Rectangle,
   RenderTexture,
@@ -18,7 +18,8 @@ import {
   type TextureSource,
 } from "pixi.js";
 
-import { astcFile } from "./astc";
+import { astcFile, astcSource, spatialAstc, type AstcSupport } from "./astc";
+import type { SpatialFrame } from "./three/frame";
 
 export type TextureFilter = "linear" | "nearest";
 /** The upload API receives a pixel source, independently of which sprite requested the image. */
@@ -92,9 +93,10 @@ function splitTextureAlphaQuery(url: string): {
   const fetchUrl = rest ? `${base}?${rest}` : base;
   return {
     fetchUrl,
-    cacheKey: materialTextureKind(fetchUrl)
-      ? fetchUrl
-      : `${fetchUrl}?alphaMode=no-premultiply-alpha`,
+    cacheKey:
+      materialTextureKind(fetchUrl) || environmentFormat(fetchUrl)
+        ? fetchUrl
+        : `${fetchUrl}?alphaMode=no-premultiply-alpha`,
     alphaMode: "no-premultiply-alpha",
   };
 }
@@ -106,10 +108,13 @@ function splitTextureAlphaQuery(url: string): {
 export const createTextureLoader = (
   platform: Pick<Platform, "loadImage" | "fetchBytes" | "texturePath" | "compressedTexture">,
   scaleMode: TextureFilter,
-  readsAstc: () => boolean,
+  readsAstc: () => AstcSupport,
   /** Whether the game asked for WebGPU. */
   webGPU: boolean,
-  validateMaterialTexture?: (source: TextureSource) => void,
+  spatial?: Pick<
+    SpatialFrame,
+    "environmentImage" | "validateMaterialTexture" | "prepareReplacementTexture"
+  >,
 ): Effect.Effect<AssetLoader<Texture, TextureLoadError>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const images = new Map<string, SharedImage>();
@@ -122,6 +127,11 @@ export const createTextureLoader = (
       alphaMode: ImageAlphaMode,
     ): Effect.Effect<LoadedImage, TextureLoadError> =>
       Effect.gen(function* () {
+        if (environmentFormat(fetchUrl)) {
+          if (!spatial)
+            return yield* Effect.fail(new Error(fetchUrl + ": HDR panoramas require graphics3D()"));
+          return yield* spatial.environmentImage(fetchUrl, yield* platform.fetchBytes(fetchUrl));
+        }
         const kind = materialTextureKind(fetchUrl);
         if (kind) {
           const bytes = yield* platform.fetchBytes(fetchUrl);
@@ -142,18 +152,15 @@ export const createTextureLoader = (
           });
           return { source, width, height };
         }
-        const compressed = readsAstc() ? platform.compressedTexture?.(fetchUrl) : undefined;
+        const support = readsAstc();
+        const compressed = support ? platform.compressedTexture?.(fetchUrl) : undefined;
         if (compressed) {
           const bytes = yield* compressed;
-          const { width, height, texture } = yield* Effect.try({
-            try: () => astcFile(bytes, fetchUrl),
+          const image = yield* Effect.try({
+            try: () => astcFile(bytes, fetchUrl, support),
             catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
           });
-          return {
-            source: new CompressedSource({ ...texture, scaleMode, alphaMode }),
-            width,
-            height,
-          };
+          if (image) return astcSource(image, fetchUrl, scaleMode);
         }
         const { source: resource } = yield* loadTextureImage(platform, fetchUrl, alphaMode, webGPU);
         // Pixi's type leaves out ImageData, which no platform returns; mini-game images have the same shape.
@@ -267,8 +274,9 @@ export const createTextureLoader = (
             Effect.ensuring(Effect.suspend(() => (kept ? Effect.void : leave(image)))),
           );
         }),
+      stageReplacement: spatial?.prepareReplacementTexture,
       validateReplacement(_handle, { source }) {
-        if (source instanceof BufferImageSource) validateMaterialTexture?.(source);
+        if (source instanceof BufferImageSource) spatial?.validateMaterialTexture(source);
       },
       unload(texture) {
         const image = imageOf.get(texture);
@@ -285,6 +293,11 @@ export const createTextureLoader = (
       },
       inUse: (texture) => texture instanceof RenderTexture,
       shared: (texture) => texture.source,
-      byteSize: ({ source }) => source.width * source.height * source.arrayLayerCount * 4,
+      byteSize: ({ source }) =>
+        spatialAstc.get(source)?.levels.reduce((sum, mip) => sum + mip.data.byteLength, 0) ??
+        source.width *
+          source.height *
+          source.arrayLayerCount *
+          (source.format === "rgba16float" ? 8 : 4),
     };
   });

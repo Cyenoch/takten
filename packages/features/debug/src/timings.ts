@@ -125,9 +125,11 @@ export class Timings {
     this.pendingSystems = new Float32Array(this.app.systems.length);
     this.frames.attach(this.app, RECORD_FRAME);
     // Exclude work done outside app.frame, including seeks. A frame can resimulate without advancing.
-    this.app.onFrameStart(() => {
-      if (this.pendingSteps > 0) this.resetPending();
-    });
+    this.cleanups.push(
+      this.app.onFrameStart(() => {
+        if (this.pendingSteps > 0) this.resetPending();
+      }),
+    );
     this.frames.setOverwriteHandler((expiredId) => {
       const seq = this.frameIdToRenderSeq.get(expiredId);
       if (seq !== undefined) {
@@ -256,6 +258,9 @@ export class Timings {
         frameRequests: requestOwners.length,
         requestOwners,
         appFrames: this.intervalAppFrames,
+        draws: render?.stats.draws ?? 0,
+        textureBytes: render?.stats.textureBytes ?? 0,
+        entities: this.app.world.aliveCount,
         presents: render?.lastFramePresents ?? 0,
         offscreenWrites: render?.lastFrameOffscreenWrites ?? 0,
         deviceGeneration: pendingGpu?.deviceGeneration ?? render?.deviceGeneration ?? 0,

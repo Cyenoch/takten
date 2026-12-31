@@ -19,8 +19,9 @@ import {
 
 import { ColorMesh } from "./batchNodes";
 import type { Drawable } from "./device";
-import { Part, place, type DrawList, type DrawnNode } from "./drawList";
+import { Part, place, type DrawList } from "./drawList";
 import { FadingGroup } from "./groupFade";
+import { uploadGeometry } from "./instances";
 import { SURFACE_VERTEX, surfaceFragment } from "./lightShaders";
 import { createGlobalUniformGroup, globalUboOf } from "./globalUbo";
 import { meshUniforms } from "./meshNode";
@@ -42,11 +43,12 @@ export function setSurface(node: Container, surface: OwnSurface): void {
   ownSurfaces.set(node, surface);
 }
 
-/** x, y, uv of the picture, uv of the normal map, and four numbers of the surface. */
-const STRIDE = 10;
+/** World position, both UVs, surface parameters and the two world-space edges of a sprite. */
+const STRIDE = 14;
 const QUAD = new Uint32Array([0, 1, 2, 0, 2, 3]);
 const corners = new Float32Array(8);
 const shares = new Float32Array(8);
+const spriteShape = { positions: corners, uvs: shares, indices: QUAD };
 
 interface Shape {
   readonly positions: Float32Array;
@@ -61,8 +63,8 @@ interface Normal {
   readonly specular: number;
 }
 
-/** What is drawn of a node. Undefined: nothing, and it covers nothing. */
-function shapeOf({ node }: DrawnNode): (Shape & { readonly texture: Texture }) | undefined {
+/** A sprite's scratch quad is consumed immediately by Run.add. */
+function shapeOf(node: Sprite | ColorMesh): Shape {
   if (node instanceof Sprite) {
     const { texture, anchor } = node;
     const { minX, minY, maxX, maxY } = node.visualBounds;
@@ -75,15 +77,13 @@ function shapeOf({ node }: DrawnNode): (Shape & { readonly texture: Texture }) |
     corners[6] = minX;
     corners[7] = maxY;
     const { width, height } = texture.orig;
-    for (let i = 0; i < 8; i += 2) {
-      shares[i] = (corners[i] as number) / width + anchor.x;
-      shares[i + 1] = (corners[i + 1] as number) / height + anchor.y;
-    }
-    return { texture, positions: corners, uvs: shares, indices: QUAD };
+    shares[0] = shares[6] = corners[0]! / width + anchor.x;
+    shares[1] = shares[3] = corners[1]! / height + anchor.y;
+    shares[2] = shares[4] = corners[2]! / width + anchor.x;
+    shares[5] = shares[7] = corners[5]! / height + anchor.y;
+    return spriteShape;
   }
-  if (!(node instanceof ColorMesh)) return undefined;
-  const { positions, uvs, indices } = node.geometry;
-  return { texture: node.texture, positions, uvs, indices };
+  return node.geometry;
 }
 
 const repeats = (node: Container): node is ColorMesh =>
@@ -156,6 +156,7 @@ class Run {
           aPosition: { buffer, format: "float32x2", stride, offset: 0 },
           aUv: { buffer, format: "float32x4", stride, offset: 8 },
           aSurface: { buffer, format: "float32x4", stride, offset: 24 },
+          aAxes: { buffer, format: "float32x4", stride, offset: 40 },
         },
         indexBuffer: this.triangles,
       }),
@@ -206,7 +207,7 @@ class Run {
   }
 
   add(
-    { positions, uvs, indices }: Shape,
+    shape: Shape,
     { a, b, c, d, tx, ty }: Matrix,
     texture: Texture,
     normal: Normal | undefined,
@@ -214,10 +215,16 @@ class Run {
   ): void {
     this.texture = texture.source;
     if (normal) this.normal = normal.texture.source;
+    const { positions, uvs, indices } = shape;
     const count = positions.length / 2;
     this.grow(this.vertexCount + count, this.indexCount + indices.length);
     const picture = this.repeats ? Matrix.IDENTITY : texture.textureMatrix.mapCoord;
     const map = this.repeats ? undefined : normal?.texture.textureMatrix.mapCoord;
+    // Match RunQuads' affine basis. Differencing interpolated world positions loses precision
+    // at rotated mask edges. Meshes still need the basis of each deformed triangle.
+    const quad = normal && shape === spriteShape ? (texture.trim ?? texture.orig) : undefined;
+    const width = quad?.width ?? 0;
+    const height = quad?.height ?? 0;
     const { data, vertexCount: first } = this;
     for (let i = 0, at = first * STRIDE; i < count; i++, at += STRIDE) {
       const x = positions[2 * i] as number;
@@ -234,6 +241,10 @@ class Run {
       data[at + 7] = normal?.strength ?? 0;
       data[at + 8] = normal?.specular ?? 0;
       data[at + 9] = alpha;
+      data[at + 10] = a * width;
+      data[at + 11] = b * width;
+      data[at + 12] = c * height;
+      data[at + 13] = d * height;
     }
     for (let i = 0; i < indices.length; i++) {
       this.indices[this.indexCount + i] = first + (indices[i] as number);
@@ -243,8 +254,8 @@ class Run {
   }
 
   end(): void {
-    this.vertices.data = this.data.subarray(0, this.vertexCount * STRIDE);
-    this.triangles.data = this.indices.subarray(0, this.indexCount);
+    uploadGeometry(this.vertices, this.data, this.vertexCount * STRIDE);
+    uploadGeometry(this.triangles, this.indices, this.indexCount);
     setTexture(this.shader, "uTexture", this.texture ?? Texture.EMPTY.source);
     setTexture(this.shader, "uNormalMap", this.normal ?? Texture.EMPTY.source);
   }
@@ -318,40 +329,47 @@ export class NormalPass {
   private readonly mapped;
   private readonly visualMapped;
   private readonly normalOf: (e: EntityId, presentation: boolean) => Normal | undefined;
-  private readonly hasMappedNode: (
-    node: Container,
-    owner: EntityId,
-    part: number,
-    presentation: boolean,
-  ) => boolean;
+  private readonly shown = new Set<Container>();
+  private readonly activeRuns: Run[] = [];
 
   constructor(
     app: App,
     textureOf: (handle: number) => Texture | undefined,
     private readonly drawList: DrawList,
+    private readonly intersects?: (node: Container) => boolean,
   ) {
     const game = app.components.has(SpriteNormal.name) ? app.world : undefined;
     const visual = app.hasPresentation ? app.presentation : undefined;
     this.mapped = game?.query(SpriteNormal);
     this.visualMapped = visual?.query(SpriteNormal);
+    const surface = { texture: Texture.EMPTY, strength: 0, specular: 0 };
     this.normalOf = (e, presentation) => {
       const world = presentation ? visual : game;
       if (!world || !world.isAlive(e) || !world.has(e, SpriteNormal)) return undefined;
       const { texture: handle, strength, specular } = world.get(e, SpriteNormal);
       const texture = textureOf(handle);
-      return texture && { texture, strength, specular };
+      if (!texture) return undefined;
+      surface.texture = texture;
+      surface.strength = strength;
+      surface.specular = specular;
+      return surface;
     };
-    this.hasMappedNode = (node, owner, part, presentation) =>
+  }
+
+  private visible(node: Container, part: number): boolean {
+    return (
+      covers(part) &&
       node.visible &&
       node.renderable &&
       node.alpha > 0 &&
-      covers(part) &&
-      (ownSurfaces.get(node)?.mapped === true ||
-        (this.used && this.normalOf(owner, presentation) !== undefined));
+      (!this.intersects || this.intersects(node))
+    );
   }
 
   /** Keep the maximum concurrent runs seen across the previous frame's views. */
   beginFrame(): void {
+    this.shown.clear();
+    this.activeRuns.length = 0;
     for (const pool of this.pools) pool.beginFrame();
     for (const [def, pool] of this.materials) {
       if (!pool.beginFrame()) this.materials.delete(def);
@@ -378,15 +396,22 @@ export class NormalPass {
 
   /** Pure read-only check whether any drawn object in `layers` carries a normal map. */
   hasNormals(layers: readonly number[]): boolean {
-    for (let i = 0; i < layers.length; i++) {
-      if (this.drawList.anyDrawn(layers[i]!, this.hasMappedNode)) return true;
+    const mapped = this.used;
+    for (const layer of layers) {
+      const drawn = this.drawList.drawnIn(layer);
+      const { nodes, entities, parts, presentation } = drawn;
+      for (const i of drawn.indices()) {
+        const node = nodes[i]!;
+        const own = ownSurfaces.get(node);
+        if (own ? !own.mapped : !mapped || !this.normalOf(entities[i]!, presentation[i]!)) continue;
+        if (this.visible(node, parts[i]!)) return true;
+      }
     }
     return false;
   }
 
   /** Gets ready to `draw` these layers in this view. Returns whether anything they show has a normal map. */
   prepare(layers: readonly number[]): boolean {
-    if (!this.hasNormals(layers)) return false;
     const shown = this.collect(layers);
     if (shown.size === 0) return false;
     for (const child of this.root.children) {
@@ -417,8 +442,9 @@ export class NormalPass {
 
   /** In this view: where things are depends on it, see `DrawList.beforeView`. */
   private collect(layers: readonly number[]): Set<Container> {
-    const shown = new Set<Container>();
-    const runs: Run[] = [];
+    const { shown, activeRuns: runs } = this;
+    shown.clear();
+    runs.length = 0;
     for (const pool of this.pools) pool.beginView();
     for (const pool of this.materials.values()) pool.beginView();
     this.activeMaterials.length = 0;
@@ -430,67 +456,71 @@ export class NormalPass {
       shown.add(picture);
       if (picture.parent !== parent) parent.addChild(picture);
     };
-    for (const drawn of layers.flatMap((l) => this.drawList.drawnIn(l))) {
-      const { node, owner, part } = drawn;
-      if (!node.visible || !node.renderable || node.alpha <= 0 || !covers(part)) continue;
-      const own = ownSurfaces.get(node);
-      const normal = own ? undefined : this.normalOf(owner, drawn.presentation);
-      // The buffer starts out flat.
-      if (!shown.size && !own?.mapped && !normal) continue;
-      const group = node.parent instanceof FadingGroup ? node.parent : undefined;
-      if (group !== previousGroup) {
-        run = undefined;
-        parent = this.root;
-        if (group) {
-          const fade = this.fades.take();
-          fade.use(group.opacity);
-          add(fade);
-          parent = fade;
+    for (const layer of layers) {
+      const drawn = this.drawList.drawnIn(layer);
+      const { nodes, entities, parts, presentation } = drawn;
+      for (const i of drawn.indices()) {
+        const node = nodes[i]!;
+        if (!this.visible(node, parts[i]!)) continue;
+        const own = ownSurfaces.get(node);
+        const normal = own ? undefined : this.normalOf(entities[i]!, presentation[i]!);
+        // The buffer starts out flat.
+        if (!shown.size && !own?.mapped && !normal) continue;
+        const group = node.parent instanceof FadingGroup ? node.parent : undefined;
+        if (group !== previousGroup) {
+          run = undefined;
+          parent = this.root;
+          if (group) {
+            const fade = this.fades.take();
+            fade.use(group.opacity);
+            add(fade);
+            parent = fade;
+          }
+          previousGroup = group;
         }
-        previousGroup = group;
+        if (own) {
+          const picture = own.picture();
+          place(picture, node.localTransform);
+          picture.alpha = node.alpha;
+          add(picture);
+          run = undefined;
+          continue;
+        }
+        if ((node instanceof ShadedSprite || node instanceof PlainSprite) && node.def) {
+          const sprite = this.sprites.take();
+          sprite.use(node, normal?.texture ?? Texture.EMPTY);
+          sprite.strength = normal?.strength ?? 0;
+          sprite.specular = normal?.specular ?? 0;
+          place(sprite, node.localTransform);
+          sprite.alpha = node.alpha;
+          add(sprite);
+          run = undefined;
+          continue;
+        }
+        if (!(node instanceof Sprite || node instanceof ColorMesh)) continue;
+        const shape = shapeOf(node);
+        const { texture } = node;
+        if (node instanceof ColorMesh && node.customShaderDef) {
+          const material = this.materialRun(node.customShaderDef);
+          material.begin();
+          material.material(node, normal);
+          material.add(shape, node.localTransform, texture, normal, node.alpha);
+          material.end();
+          this.activeMaterials.push(material);
+          add(material.mesh);
+          run = undefined;
+          continue;
+        }
+        const wraps = repeats(node) ? node : undefined;
+        if (wraps || !run?.takes(texture, normal)) {
+          run = wraps ? this.repeated.take() : this.runs.take();
+          runs.push(run);
+          run.begin();
+          add(run.mesh);
+        }
+        if (wraps) run.repeat(texture, normal, wraps.wrapX, wraps.wrapY);
+        run.add(shape, node.localTransform, texture, normal, node.alpha);
       }
-      if (own) {
-        const picture = own.picture();
-        place(picture, node.localTransform);
-        picture.alpha = node.alpha;
-        add(picture);
-        run = undefined;
-        continue;
-      }
-      if ((node instanceof ShadedSprite || node instanceof PlainSprite) && node.def) {
-        const sprite = this.sprites.take();
-        sprite.use(node, normal?.texture ?? Texture.EMPTY);
-        sprite.strength = normal?.strength ?? 0;
-        sprite.specular = normal?.specular ?? 0;
-        place(sprite, node.localTransform);
-        sprite.alpha = node.alpha;
-        add(sprite);
-        run = undefined;
-        continue;
-      }
-      const shape = shapeOf(drawn);
-      if (!shape) continue;
-      const { texture } = shape;
-      if (node instanceof ColorMesh && node.customShaderDef) {
-        const material = this.materialRun(node.customShaderDef);
-        material.begin();
-        material.material(node, normal);
-        material.add(shape, node.localTransform, texture, normal, node.alpha);
-        material.end();
-        this.activeMaterials.push(material);
-        add(material.mesh);
-        run = undefined;
-        continue;
-      }
-      const wraps = repeats(node) ? node : undefined;
-      if (wraps || !run?.takes(texture, normal)) {
-        run = wraps ? this.repeated.take() : this.runs.take();
-        runs.push(run);
-        run.begin();
-        add(run.mesh);
-      }
-      if (wraps) run.repeat(texture, normal, wraps.wrapX, wraps.wrapY);
-      run.add(shape, node.localTransform, texture, normal, node.alpha);
     }
     for (const used of runs) used.end();
     return shown;

@@ -742,6 +742,7 @@ describe("viewport camera shortcuts & canvas right-click menu", () => {
       choice: new mods.Store({ at: null, ids: [] }),
       values: new mods.Store({ shown: null, dragging: false }),
       frameAgain: () => false,
+      rememberSpatialPlace: () => undefined,
       dispose: () => {},
       focus: () => {},
     };

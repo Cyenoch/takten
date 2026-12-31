@@ -1,3 +1,4 @@
+import type { AssetRegistry } from "@takten/assets";
 import { Camera2D, Camera3D } from "@takten/camera";
 import type { EntityId } from "@takten/ecs";
 import { Environment3D, Light3D, Primitive3D, Surface3D } from "@takten/graphics3d";
@@ -468,8 +469,15 @@ export async function lightingViews() {
   await preparedTarget();
   const s = await makeApp(192, 96, { graphics3D: true, presentationEntities: 16 });
   const { world, assets } = s;
+  const live = new Set<number>();
+  const stop = s.render.traceResources(({ kind, owner, id }) => {
+    if (!owner.startsWith("spatial.surface:") && !owner.startsWith("spatial.instances:")) return;
+    if (kind === "create") live.add(id);
+    if (kind === "release" || kind === "loss") live.delete(id);
+  });
   try {
-    const { eye: left } = field(s);
+    const { eye: left, panel } = field(s);
+    const receivers = [panel];
     const right = world.spawn();
     addTransform3D(world, right, { x: 1, z: 8 });
     world.set(left, Camera3D, { viewportWidth: 0.625, layerMask: 3 });
@@ -482,7 +490,7 @@ export async function lightingViews() {
       height: 8,
       far: 32,
     });
-    world.add(right, Environment3D, { localLights: "auto" });
+    world.add(right, Environment3D, { localLights: "auto", toneMapping: "linear" });
     const lamps = distribute(s, 96);
     for (const [i, lamp] of lamps.entries()) {
       world.set(lamp, Light3D, { color: i % 2 ? 0xff0000 : 0x0000ff, layer: 1 + (i % 2) });
@@ -490,6 +498,7 @@ export async function lightingViews() {
     // Only the first, compact camera sees this instanced physical material.
     for (const x of [0, 2]) {
       const inset = world.spawn();
+      receivers.push(inset);
       addTransform3D(world, inset, { x, y: -1.6, z: 0.25, scaleZ: 0.1 });
       world.add(inset, Primitive3D, { layer: 2 });
       world.add(inset, Surface3D, { kind: "physical", clearcoat: 0.5 });
@@ -527,6 +536,7 @@ export async function lightingViews() {
     world.set(left, Camera3D, { active: false });
     world.set(right, Camera3D, { active: true });
     const compact = await capture(s);
+    const warmed = [...live];
     compareLighting("two orthographic cameras keep their own light budgets", mixed, split(compact));
     world.set(right, Camera3D, { active: false });
     world.add(s.camera, Camera2D, { clearColor: 0x00ff00 });
@@ -550,6 +560,25 @@ export async function lightingViews() {
       },
     );
     compareLighting("the first returning 3D view restores its own lamps", reentered, compact);
+    world.set(right, Camera3D, { active: false });
+    world.add(s.camera, Camera2D, { clearColor: 0x00ff00 });
+    for (let i = 0; i < 6; i++) s.frame();
+    world.remove(s.camera, Camera2D);
+    world.set(right, Camera3D, { active: true });
+    const resumed = await capture(s);
+    check(
+      "a longer planar interlude retires the camera without recompiling its live drawables",
+      resumed.diagnostic.stats.programsCompiled === 0 &&
+        warmed.length > 0 &&
+        warmed.length === live.size &&
+        warmed.every((id) => live.has(id)),
+      { compiled: resumed.diagnostic.stats.programsCompiled, warmed, live: [...live] },
+    );
+    compareLighting(
+      "returning after camera retirement restores the same lit pixels",
+      resumed,
+      compact,
+    );
     world.set(right, Camera3D, { projection: "perspective" });
     world.set(right, Environment3D, { localLights: "clustered" });
     const plain = await capture(s);
@@ -627,7 +656,56 @@ export async function lightingViews() {
         refreshed.rgba.some((v, i) => i % 4 === 2 && Math.floor(i / 4) % 192 > 120 && v > 45),
       [redPixels(target), redPixels(refreshed)],
     );
+    world.set(left, Camera3D, { active: false });
+    world.set(right, Camera3D, { active: false });
+    s.frame();
+    const cached = live.size;
+    for (const id of receivers) world.destroyImmediate(id);
+    s.frame();
+    check(
+      "removing the paused receivers releases their materials and instance buffers",
+      cached > 0 && !live.size,
+      { cached, live: [...live] },
+    );
+    const unavailable = assets.declare("texture", "target:unloaded-periodic");
+    const ready = Promise.withResolvers<void>();
+    const detach = (assets as AssetRegistry).deferLoad(
+      unavailable,
+      Effect.promise(() => ready.promise),
+    );
+    world.set(right, Camera3D, { active: true });
+    world.set(right, RenderTarget2D, { texture: unavailable, everyFrames: 4 });
+    world.set(left, Camera3D, { active: true });
+    for (const x of [-1, 1]) {
+      const box = world.spawn();
+      addTransform3D(world, box, { x });
+      world.add(box, Primitive3D);
+      world.add(box, Surface3D, { kind: "physical", clearcoat: 0.5 });
+    }
+    s.frame();
+    const allocated = live.size;
+    world.remove(left, Camera3D);
+    for (let i = 0; i < 4; i++) s.frame();
+    check(
+      "an unloaded periodic target cannot retain drawables from a removed canvas camera",
+      allocated > 0 &&
+        !live.size &&
+        assets.status(unavailable).state === "pending" &&
+        !s.render.displayedTarget(unavailable) &&
+        s.render.targetViews.some((row) => row.texture === unavailable),
+      { allocated, live: [...live], status: assets.status(unavailable).state },
+    );
+    ready.resolve();
+    detach();
+    await Effect.runPromise(assets.whenLoaded([unavailable]));
+    s.frame();
+    check(
+      "the periodic camera acquires its own drawables when its texture is ready",
+      s.render.displayedTarget(unavailable)?.camera === right && live.size > 0,
+      { live: [...live] },
+    );
   } finally {
+    stop();
     s.dispose();
   }
 }
@@ -644,7 +722,7 @@ export function field(s: Scene) {
     fovY: 2 * Math.atan(0.5),
     far: 32,
   });
-  world.add(eye, Environment3D, { localLights: "clustered" });
+  world.add(eye, Environment3D, { localLights: "clustered", toneMapping: "linear" });
   const panel = world.spawn();
   addTransform3D(world, panel, { scaleX: 16, scaleY: 10 });
   world.add(panel, Primitive3D, { kind: "plane", receiveShadow: true });
@@ -674,6 +752,7 @@ export function distribute(s: Scene, count: number, dense = false) {
 }
 
 export async function lightingClusters() {
+  await (await import("./lightingDepth")).lightingDepth();
   await checkLocalCoverage();
   await checkSpotEdges();
   const s = await makeApp(128, 80, { graphics3D: true });
@@ -841,13 +920,21 @@ export async function lightingClusters() {
       check(
         "a sparse " + count + "-light field uses every slot",
         admitted === count &&
+          image.diagnostic.spatial!.views[0]!.selection?.omittedLights === 0 &&
           (count <= 16
             ? view.directReason === "few"
             : view.clusters?.words === Math.ceil(count / 32)) &&
           (tail
             ? blue > 100 && last === tail
             : image.rgba.some((value, i) => i % 4 !== 3 && value > 45)),
-        { admitted, blue, words: view.clusters?.words, last, tail },
+        {
+          admitted,
+          blue,
+          words: view.clusters?.words,
+          last,
+          tail,
+          reversedZ: image.diagnostic.spatial!.caps?.reversedZ,
+        },
       );
       if (count === 256) {
         const overflow = world.spawn();

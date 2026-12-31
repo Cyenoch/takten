@@ -7,7 +7,7 @@ import {
 } from "@takten/math";
 import { mixColor } from "@takten/tween";
 
-import type { TerrainData } from "./terrain";
+import type { TerrainData, TerrainField } from "./terrain";
 import type { TerrainStroke } from "./terrainCommands";
 
 export const MAX_TERRAIN_POINTS = 16_384;
@@ -80,35 +80,56 @@ function smoothed(field: Heightfield3D, key: number) {
   return heights[key]! + delta / count;
 }
 
+/** Density has no mesh attributes or normal halo. Allocate only after a sample changes. */
+function editDensity(
+  field: TerrainField,
+  edit: (set: (key: number, value: number) => void) => void,
+) {
+  let density: number[] | undefined;
+  edit((key, value) => {
+    if (value === (density?.[key] ?? field.density?.[key] ?? 0)) return;
+    density ??= field.density
+      ? Array.from(field.density)
+      : Array<number>(field.heights.length).fill(0);
+    density[key] = value;
+  });
+  return density ? { ...field, density } : field;
+}
+
 /** Preview and replay both apply the largest weight per vertex to the original field. */
-function strokePreview(field: Heightfield3D, stroke: TerrainStroke) {
+function strokePreview(field: TerrainField, stroke: TerrainStroke) {
   const weights = new Map<number, number>();
-  const paint = stroke.mode === "paint";
-  const samples = paint ? field.colors : field.heights;
+  const { mode } = stroke;
+  const channel = mode === "paint" ? "colors" : mode === "density" ? "density" : "heights";
+  const samples = field[channel];
   let current = field;
   let applied = 0;
-  return function preview(): Heightfield3D {
+  return function preview(): TerrainField {
     if (applied === stroke.points.length || stroke.strength === 0) return current;
     const first = stroke.points[0]!;
     const target =
-      stroke.mode === "level"
-        ? (stroke.height ?? heightfieldAt(field, first.x, first.z))
-        : undefined;
-    if (stroke.mode === "level" && target === undefined) return current;
-    current = editHeightfield(current, paint ? "colors" : "heights", (set) => {
+      mode === "density"
+        ? (stroke.density ?? 1)
+        : mode === "level"
+          ? (stroke.height ?? heightfieldAt(field, first.x, first.z))
+          : undefined;
+    if (mode === "level" && target === undefined) return current;
+    const edit = (set: (key: number, value: number) => void) => {
       sweep(field, stroke, applied, (key, weight) => {
         if (weight <= (weights.get(key) ?? 0)) return;
         weights.set(key, weight);
-        const value = samples?.[key] ?? 0xffffff;
-        if (paint) set(key, mixColor(value, stroke.color ?? 0xffffff, weight));
-        else if (stroke.mode === "raise") set(key, value + weight);
-        else if (stroke.mode === "lower") set(key, value - weight);
+        const value = samples?.[key] ?? (mode === "paint" ? 0xffffff : 0);
+        if (mode === "paint") set(key, mixColor(value, stroke.color ?? 0xffffff, weight));
+        else if (mode === "raise") set(key, value + weight);
+        else if (mode === "lower") set(key, value - weight);
         else {
           const goal = target ?? smoothed(field, key);
           set(key, weight === 1 ? goal : v2.lerpScalar(value, goal, weight));
         }
       });
-    });
+    };
+    current =
+      channel === "density" ? editDensity(current, edit) : editHeightfield(current, channel, edit);
     applied = stroke.points.length;
     return current;
   };
@@ -116,13 +137,13 @@ function strokePreview(field: Heightfield3D, stroke: TerrainStroke) {
 
 /** Apply one stroke to an immutable source. A stroke that changes nothing retains the source. */
 export function brushTerrain(field: TerrainData, stroke: TerrainStroke): TerrainData;
-export function brushTerrain(field: Heightfield3D, stroke: TerrainStroke): Heightfield3D;
-export function brushTerrain(field: Heightfield3D, stroke: TerrainStroke): Heightfield3D {
+export function brushTerrain(field: TerrainField, stroke: TerrainStroke): TerrainField;
+export function brushTerrain(field: TerrainField, stroke: TerrainStroke): TerrainField {
   return strokePreview(field, stroke)();
 }
 
 /** Collect local hits between frames. A miss ends the line, and finish seals the command input. */
-export function createTerrainStroke(field: Heightfield3D, options: Omit<TerrainStroke, "points">) {
+export function createTerrainStroke(field: TerrainField, options: Omit<TerrainStroke, "points">) {
   type Point = TerrainStroke["points"][number];
   const points: Point[] = [];
   const input: TerrainStroke = { ...options, points };

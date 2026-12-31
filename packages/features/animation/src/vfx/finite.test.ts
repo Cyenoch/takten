@@ -139,7 +139,7 @@ test("a rigid bloom keeps its stagger, placement and interpolated scale", () =>
           scenes: [{ name: "Main", nodes: [0] }],
           nodes: [{ name: "Petal", mesh: 0 }],
           meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
-          accessors: [{ count: 3 }],
+          accessors: [{ count: 3, type: "VEC3", componentType: 5126 }],
         },
       };
       const app = yield* buildApp(

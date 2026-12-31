@@ -11,6 +11,7 @@ export type {
   PackingStrategy,
 } from "./types";
 export {
+  computeTrimBounds,
   packAtlases,
   type PackAtlasesOptions,
   type PackAtlasesResult,

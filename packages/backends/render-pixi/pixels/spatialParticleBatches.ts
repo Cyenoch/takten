@@ -219,7 +219,7 @@ export async function interleavedParticleBatches() {
   const { app, render, world } = s;
   try {
     world.remove(s.camera, Camera2D);
-    render.setQuality("low");
+    render.setQuality("medium");
     let offscreen = false;
     const sources = [0, 1].map((i) => {
       const camera = world.spawn();

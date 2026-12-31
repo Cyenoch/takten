@@ -7,7 +7,7 @@ import {
   Primitive3D,
   Surface3D,
 } from "@takten/graphics3d";
-import { addTransform3D } from "@takten/transform";
+import { addTransform3D, Transform3D } from "@takten/transform";
 import { Effect } from "effect";
 import { Mesh, MeshBasicMaterial, PlaneGeometry } from "three";
 import type { PixiRender } from "../src";
@@ -36,7 +36,7 @@ export async function spatialContact() {
       near: 0.1,
       far: 120,
     });
-    world.add(eye, Environment3D, { aoStrength: 1 });
+    world.add(eye, Environment3D, { aoStrength: 1, toneMapping: "linear" });
     const sun = world.spawn();
     addTransform3D(world, sun, { qy: -Math.sin(Math.PI / 8), qw: Math.cos(Math.PI / 8), z: 5 });
     world.add(sun, Light3D, {
@@ -200,14 +200,15 @@ export async function spatialContact() {
     const occluded = await sample("ambient-ao");
     const repeat = await sample("repeated");
     const half = Math.ceil(width / 2) * Math.ceil(height / 2);
+    const bentBytes = width * height * 2 + half * 8;
     check(
       "GTAO grounds ambient light at a crease without darkening the open plane",
       occluded.values[2]! + 4 < open.values[2]! && occluded.far.join() === open.far.join(),
       { open, occluded },
     );
     check(
-      "GTAO reuses the full-res attachments with two half-resolution R8 targets",
-      occluded.bytes - on.bytes === half * 2 &&
+      "GTAO packs the bent direction and visibility together in both half-res passes and the shared mask",
+      occluded.bytes - on.bytes === bentBytes &&
         occluded.depth === on.depth &&
         repeat.programs === 0 &&
         all.depth === on.depth &&
@@ -239,7 +240,7 @@ export async function spatialContact() {
     check(
       "medium retains both effects and low spends nothing on either",
       medium.values[3]! + 20 < off.values[3]! &&
-        mediumBoth.bytes - medium.bytes === half * 2 &&
+        mediumBoth.bytes - medium.bytes === bentBytes &&
         base.bytes === low.bytes &&
         base.draws === low.draws &&
         base.passes === low.passes &&
@@ -262,7 +263,19 @@ export async function spatialContact() {
       { shadowless, noSun },
     );
 
+    world.set(floor, Surface3D, { color: 0xffffff });
+    const white = await sample("white-corner");
+    world.set(floor, Surface3D, { color: 0x404040 });
+    const dark = await sample("dark-corner");
+    const retained = (sample: typeof white) => sample.near[0]! / sample.far[0]!;
+    check(
+      "multi-bounce retains more of a white corner's open-plane luminance than a dark corner's",
+      retained(white) > retained(dark) + 0.06 && white.near[0]! < white.far[0]!,
+      { white: retained(white), dark: retained(dark) },
+    );
+    world.set(floor, Surface3D, { color: 0xb0b0b0 });
     const sky = s.assets.texture("white");
+    const redSky = s.assets.texture("odd");
     await Effect.runPromise(s.assets.whenLoaded());
     world.set(eye, Environment3D, { image: sky, aoStrength: 0 });
     world.set(floor, Surface3D, { kind: "physical", metalness: 1, roughness: 0.5 });
@@ -275,6 +288,35 @@ export async function spatialContact() {
       { metalAO, metal },
     );
     world.set(ambient, Light3D, { intensity: 0 });
+    world.set(eye, Environment3D, { image: redSky });
+    const tintedSky = await sample("bent-red-sky");
+    world.set(eye, Environment3D, { image: sky });
+    const restoredSky = await sample("bent-white-sky");
+    check(
+      "a shared bent-normal material uses the current environment after a panorama change",
+      tintedSky.far[0]! > 100 &&
+        tintedSky.far[1]! < 2 &&
+        restoredSky.far[1]! > 100 &&
+        tintedSky.far[0] === restoredSky.far[0],
+      { red: tintedSky.far, white: restoredSky.far },
+    );
+    // Tilt the reflection toward the lip to put its glossy lobe behind the occluder.
+    world.set(prop, Transform3D, { z: 0.2, scaleZ: 0.4 });
+    world.set(floor, Transform3D, { qy: -Math.sin(Math.PI / 12), qw: Math.cos(Math.PI / 12) });
+    world.set(floor, Surface3D, { roughness: 0.12 });
+    const blocked = await sample("overhang");
+    world.set(eye, Environment3D, { aoStrength: 0 });
+    const exposed = await sample("overhang-open");
+    check(
+      "the overhang excludes the reflected sky from the glossy lobe only inside the crease",
+      exposed.near[0]! > 80 &&
+        blocked.near[0]! < exposed.near[0]! * 0.35 &&
+        blocked.values[1]! < 10 &&
+        blocked.far.join() === exposed.far.join(),
+      { blocked: blocked.values, exposed: exposed.values, far: [blocked.far, exposed.far] },
+    );
+    world.set(floor, Transform3D, { qy: 0, qw: 1 });
+    world.set(prop, Transform3D, { z: 0.1, scaleZ: 0.2 });
     world.set(floor, Surface3D, { color: 0, metalness: 0, kind: "standard", emissive: 0x40c000 });
     world.set(eye, Environment3D, { image: 0, aoStrength: 1 });
     const emission = await sample("emission");
@@ -371,7 +413,7 @@ async function slopingSurface() {
     const eye = world.spawn();
     addTransform3D(world, eye, { z: 16 });
     world.add(eye, Camera3D, { projection: "orthographic", height: 10 });
-    world.add(eye, Environment3D, { aoStrength: 1 });
+    world.add(eye, Environment3D, { aoStrength: 1, toneMapping: "linear" });
     const ambient = world.spawn();
     addTransform3D(world, ambient);
     world.add(ambient, Light3D, { kind: "ambient", intensity: 1 });
@@ -444,7 +486,7 @@ async function sharedViews() {
         viewportWidth: 1 / count,
         order: i,
       });
-      world.add(eye, Environment3D, { aoStrength: 1 });
+      world.add(eye, Environment3D, { aoStrength: 1, toneMapping: "linear" });
       eyes.push(eye);
     }
     const ambient = world.spawn();
@@ -466,7 +508,7 @@ async function sharedViews() {
     const cost = report.resources!.views;
     const expected = await s.pixels();
     const shade = eyes.map((_, index) => expected.at(index * 64 + 34, 32)[0]!);
-    const targetBytes = 64 * 64 * 10 + 32 * 32 * 2;
+    const targetBytes = 64 * 64 * 12 + 32 * 32 * 8;
     const over = cost[4]!;
     check(
       "MSAA shares one single-sample surface per admitted view and leaves the fifth view unfiltered",

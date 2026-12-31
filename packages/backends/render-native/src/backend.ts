@@ -194,6 +194,8 @@ export interface CameraOutput {
 
 interface SpriteRecord {
   entity: EntityId;
+  presentation: boolean;
+  submitted: boolean;
   slot: number;
   layer: number;
   zIndex: number;
@@ -236,6 +238,8 @@ interface SpriteRecord {
   hasNineSlice: boolean;
 }
 
+type FrameItem = NativeDrawItem & { readonly sprite?: SpriteRecord };
+
 /**
  * Pure-wgpu native desktop `RenderApi` implementation driven by `libtakten_native`.
  * Zero `pixi.js` and zero DOM dependencies. Renders both `app.world` and `app.presentation`,
@@ -264,13 +268,12 @@ export class NativeRender extends RenderBase {
   private readonly portraitTextures = new Map<number, NativeTextureEntry>();
   private readonly pages = new Map<string, PageEntry>();
   private readonly pageInflight = new Map<string, Deferred.Deferred<PageEntry, PlatformError>>();
-  private readonly drawnPartsCache: DrawnPart[] = [];
   private readonly contributors: NativeContributor[] = [];
   private readonly pendingOffscreenPasses: NativeOffscreenPass[] = [];
   // Canvas indices and negative output handles are stable when texture cameras skip refreshes.
   private readonly postTargets = new Map<number, NativeTextureEntry>();
-  private readonly frameWorldItems: NativeDrawItem[] = [];
-  private readonly frameScreenItems: NativeDrawItem[] = [];
+  private readonly frameWorldItems: FrameItem[] = [];
+  private readonly frameScreenItems: FrameItem[] = [];
   private readonly viewUboOffsets: number[] = [];
   private readonly postRtUboOffsets: number[] = [];
   private readonly postQuadUboOffsets: number[] = [];
@@ -1115,11 +1118,38 @@ export class NativeRender extends RenderBase {
   }
 
   override drawnParts(): readonly DrawnPart[] {
-    return this.drawnPartsCache;
+    return this.spriteParts();
   }
 
   override drawnPartsOf(entity: EntityId): readonly DrawnPart[] {
-    return this.drawnPartsCache.filter((part) => part.entity === entity);
+    return this.spriteParts(entity);
+  }
+
+  /** Keep the sorted records for picking, even when no camera needed a particular quad. */
+  private spriteParts(entity?: EntityId): DrawnPart[] {
+    const parts: DrawnPart[] = [];
+    for (const items of [this.frameWorldItems, this.frameScreenItems]) {
+      for (const { sprite } of items) {
+        if (!sprite || sprite.presentation) continue;
+        if (entity === undefined ? !sprite.submitted : sprite.entity !== entity) continue;
+        const width = sprite.hasNineSlice ? sprite.nineSliceW : sprite.width;
+        const height = sprite.hasNineSlice ? sprite.nineSliceH : sprite.height;
+        parts.push({
+          entity: sprite.entity,
+          layer: sprite.layer,
+          matrix: {
+            a: sprite.mA,
+            b: sprite.mB,
+            c: sprite.mC,
+            d: sprite.mD,
+            tx: sprite.mTx,
+            ty: sprite.mTy,
+          },
+          bounds: { x: -sprite.anchorX * width, y: -sprite.anchorY * height, width, height },
+        });
+      }
+    }
+    return parts;
   }
 
   override screenshot(): Effect.Effect<string, PlatformError> {
@@ -1169,7 +1199,7 @@ export class NativeRender extends RenderBase {
     isPresentation: boolean,
     alpha: number,
     views: readonly View[],
-    emit: (item: NativeDrawItem) => void,
+    emit: (item: FrameItem) => void,
   ): number {
     const q = world.query(Read(Sprite), Read(GlobalTransform2D), Read(PrevGlobalTransform2D));
     const [s, global, prev] = q.cursors;
@@ -1201,8 +1231,8 @@ export class NativeRender extends RenderBase {
       : 0;
     const m = this.scratchMat;
     const visKind = isPresentation ? ("presentation" as const) : undefined;
-    const parts = this.drawnPartsCache;
     let count = 0;
+    let records = 0;
 
     for (let i = 0, n = q.count(); i < n; i++) {
       const entity = q.seek(i);
@@ -1399,10 +1429,12 @@ export class NativeRender extends RenderBase {
         continue;
       }
 
-      let rec = pool[count];
+      let rec = pool[records++];
       if (!rec) {
         rec = {
           entity,
+          presentation: isPresentation,
+          submitted: false,
           slot: 0,
           layer: 0,
           zIndex: 0,
@@ -1448,6 +1480,7 @@ export class NativeRender extends RenderBase {
       }
 
       rec.entity = entity;
+      rec.submitted = false;
       rec.slot = tie;
       rec.layer = s.layer;
       rec.zIndex = s.zIndex;
@@ -1497,32 +1530,17 @@ export class NativeRender extends RenderBase {
 
       const itemRec = rec;
       const capturedTex = tex;
-      const trackPart = !isPresentation;
       emit({
+        sprite: itemRec,
         layer: rec.layer,
         zIndex: rec.zIndex,
         ySort: rec.ySort,
         tie: rec.slot,
-        emit: (batch) => {
+        emit: (batch, _render, view) => {
+          if (view && !spriteInView(itemRec, view)) return;
           if (this.writing && !this.writing.canSample(capturedTex.texId)) return;
           emitSpriteRecord(batch, this, itemRec, capturedTex, elapsedTime);
-          if (trackPart) {
-            const w = itemRec.hasNineSlice ? itemRec.nineSliceW : itemRec.width;
-            const h = itemRec.hasNineSlice ? itemRec.nineSliceH : itemRec.height;
-            parts.push({
-              entity: itemRec.entity,
-              layer: itemRec.layer,
-              matrix: {
-                a: itemRec.mA,
-                b: itemRec.mB,
-                c: itemRec.mC,
-                d: itemRec.mD,
-                tx: itemRec.mTx,
-                ty: itemRec.mTy,
-              },
-              bounds: { x: -itemRec.anchorX * w, y: -itemRec.anchorY * h, width: w, height: h },
-            });
-          }
+          itemRec.submitted = true;
         },
       });
       count++;
@@ -1680,7 +1698,7 @@ export class NativeRender extends RenderBase {
     worldItems.length = 0;
     screenItems.length = 0;
 
-    const routeItem = (item: NativeDrawItem) => {
+    const routeItem = (item: FrameItem) => {
       const def = this.layers.defs[item.layer];
       if (def?.space === "screen") {
         if (!this.screenLayersHidden) screenItems.push(item);
@@ -1710,6 +1728,7 @@ export class NativeRender extends RenderBase {
       );
     }
 
+    const worldSprites = worldItems.length;
     for (let i = 0; i < this.contributors.length; i++) {
       this.contributors[i]!.collect(alpha, realDt, routeItem, views);
     }
@@ -1774,7 +1793,6 @@ export class NativeRender extends RenderBase {
       let passCount = 0;
       batch.reset();
       scene?.beginBatch(batch, targets?.held);
-      this.drawnPartsCache.length = 0;
 
       const hasOffscreenBakes = this.pendingOffscreenPasses.length > 0;
 
@@ -2023,7 +2041,15 @@ export class NativeRender extends RenderBase {
       stats.vertices = submitted ? batch.indexCount + batch.spatialIndices : 0;
       stats.passes = submitted ? passCount : 0;
       stats.uploadBytes = batch.activeUboBytes + batch.vertexBytes + batch.indexBytes;
-      stats.drawn = submitted ? drawnCount + screenItems.length + (scene?.drawn ?? 0) : 0;
+      stats.culled = 0;
+      if (submitted) {
+        for (const item of worldItems) {
+          if (item.sprite && !item.sprite.submitted) stats.culled++;
+        }
+      }
+      stats.drawn = submitted
+        ? worldSprites - stats.culled + screenItems.length + (scene?.drawn ?? 0)
+        : 0;
       if (rc === 2) {
         // The host skips all swapchain passes, including the final post quad.
         // SpatialDiagnostics charges each spatial pass by its submission record.
@@ -2037,7 +2063,8 @@ export class NativeRender extends RenderBase {
               (view, i) =>
                 view.kind === "2d" &&
                 (targets?.writes[i] || viewPosts[i]) &&
-                showsLayer(view, item.layer),
+                showsLayer(view, item.layer) &&
+                (!item.sprite || (item.sprite.submitted && spriteInView(item.sprite, view))),
             )
           )
             stats.drawn++;
@@ -2086,6 +2113,14 @@ export class NativeRender extends RenderBase {
   dispose(): void {
     if (this.disposed || this.disposing) return;
     this.disposing = true;
+    try {
+      this.disposeFeatures();
+    } finally {
+      this.disposeResources();
+    }
+  }
+
+  private disposeResources(): void {
     this.scene?.dispose();
     this._prefabPortraits?.dispose();
     this._prefabPortraits = undefined;
@@ -2117,11 +2152,25 @@ export class NativeRender extends RenderBase {
     this.presSpritePool.length = 0;
     this.frameWorldItems.length = 0;
     this.frameScreenItems.length = 0;
-    this.drawnPartsCache.length = 0;
     this.disposed = true;
     this.clearSamples();
     this.disposing = false;
   }
+}
+
+/** Project the logical quad, which contains either flipped trim and the full flash/material quad. */
+function spriteInView(sprite: SpriteRecord, { matrix: m, viewport }: View2D): boolean {
+  if (sprite.hasNineSlice) return true;
+  const { mA, mB, mC, mD, mTx, mTy, width, height, anchorX, anchorY } = sprite;
+  const cx = (0.5 - anchorX) * width;
+  const cy = (0.5 - anchorY) * height;
+  const x = mA * cx + mC * cy + mTx;
+  const y = mB * cx + mD * cy + mTy;
+  const px = m.a * x + m.c * y + m.tx - viewport.x;
+  const py = m.b * x + m.d * y + m.ty - viewport.y;
+  const rx = (Math.abs(m.a * mA + m.c * mB) * width + Math.abs(m.a * mC + m.c * mD) * height) / 2;
+  const ry = (Math.abs(m.b * mA + m.d * mB) * width + Math.abs(m.b * mC + m.d * mD) * height) / 2;
+  return px >= -rx && px <= viewport.width + rx && py >= -ry && py <= viewport.height + ry;
 }
 
 function emitSpriteRecord(

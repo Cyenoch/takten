@@ -38,4 +38,4 @@ export {
 export { voxelTopology, voxelGap, voxelSlice, voxelComponents, voxelFaces } from "./topology";
 export { voxelCrease, voxelCreases } from "./creases";
 export { voxelDiff } from "./guards";
-export { voxelColors, voxelUsage, reduceVoxelColors } from "./palette";
+export { voxelColor, voxelColors, voxelUsage, reduceVoxelColors } from "./palette";

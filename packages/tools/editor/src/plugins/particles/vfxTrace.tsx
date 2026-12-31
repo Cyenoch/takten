@@ -433,6 +433,34 @@ export function TracePanel({ stage, clock, file, doc, layer, surface, comparison
                 {words.estimate} {cost.workPerTick} / {limits.workPerTick}
               </div>
             )}
+            {cost.queries !== undefined && (
+              <div>
+                {words.queries} {cost.queries}
+              </div>
+            )}
+            {cost.revisionBytes !== undefined && (
+              <div>
+                {words.revisions} {cost.revisionBytes} B
+              </div>
+            )}
+            {evidence?.spatial?.views.map(({ camera, particleRuns, surfaces }, index) => {
+              const runs = particleRuns?.filter((run) => run.emitter === cost.id) ?? [];
+              const draws =
+                surfaces?.particleDraws?.filter((draw) => draw.emitters.includes(cost.id)) ?? [];
+              if (!runs.length && !draws.length) return null;
+              return (
+                <div key={index}>
+                  {camera} · {words.draws} {draws.length} · {words.triangles}{" "}
+                  {draws.reduce((total, draw) => total + draw.triangles, 0)}
+                  {runs.map((run, i) => (
+                    <div key={i}>
+                      {run.kind} · {words.culled} {run.culled} · {words.dropped} {run.dropped}{" "}
+                      {run.reason}
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
             {cost.allocatedBytes !== undefined && (
               <div>
                 {words.program} {(cost.allocatedBytes / 1024).toFixed(1)} /{" "}
@@ -466,6 +494,18 @@ export function TracePanel({ stage, clock, file, doc, layer, surface, comparison
               ).toFixed(2)}{" "}
               MiB
             </div>
+            {sample?.estimatedHistoryBytes !== undefined && (
+              <div>
+                {words.historyBytes} {sample.estimatedHistoryBytes} B
+              </div>
+            )}
+            {evidence.spatial?.views.map(({ camera, captureBytes }, i) =>
+              captureBytes ? (
+                <div key={i}>
+                  {camera} · {words.captureBytes} {captureBytes} B
+                </div>
+              ) : null,
+            )}
             {evidence.spatial?.views[0] && (
               <div>
                 {words.triangles} {evidence.spatial.views[0].triangles ?? words.unavailable}

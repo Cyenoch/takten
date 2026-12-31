@@ -1,6 +1,22 @@
+import { associatedRole, spatialAstc } from "../astc";
+import type { ToneMapping3D } from "@takten/graphics3d";
+import { compressedTexture } from "./compressed";
 import { bytesOf } from "./measure";
-import { OpticsTargets, type OpticsPipeline } from "./optics";
+import { warmupGL } from "./warmup";
+import { OpticsTargets, type OpticsPipeline, type ExposureMeter } from "./optics";
 import { ReflectionTargets, type ReflectionPipeline, type ReflectionSettings } from "./reflections";
+import { DepthPyramid, type DepthReducer } from "./hiz";
+import { isOcclusionReveal, type GpuOcclusion } from "./occlusion";
+import type { Drawable } from "./instances";
+import { PlanarTargets } from "./planar";
+import { RippleTargets, type RipplePass } from "./ripples";
+import type { CreatePlane, PlaneSurface } from "./water";
+import type { SpatialScene } from "./scene";
+import { IndirectTargets, type IndirectPipeline, type IndirectSettings } from "./indirect";
+import { ScatteringTargets, type ScatteringInputs, type ScatteringPass } from "./scattering";
+import { Silhouettes, type Silhouette } from "./silhouettes";
+import type { InkInput, InkSettings } from "./ink";
+import { opaqueMaxLod, transmissionInputs, type OpaqueFilter } from "./pyramid";
 import {
   SurfaceGeometry,
   SurfaceTargets,
@@ -8,10 +24,20 @@ import {
   type ViewOcclusion,
 } from "./surface";
 import { createSky, type SkyShader } from "./sky";
+import { PhysicalSkies, type SkyCamera, type SkyRequest } from "./physicalSky";
+import type { EnvironmentPipeline } from "./environmentPass";
+import {
+  EnvironmentMaps,
+  panoramaTexture,
+  type EnvironmentFilter,
+  type ProbeMaps,
+} from "./environmentMaps";
 import { Atmosphere, type CreateAtmosphereGPU } from "./atmosphere";
 import { LocalLightBuffers } from "./localLightsGL";
-import { bindDestination, destinationReaders } from "./blend";
+import { bindDestination, destinationReaders, type DestinationSnapshot } from "./blend";
+import { supportsWboit, weightedTarget, type RenderSplit } from "./transparency";
 import type { Sampling } from "./materials";
+import type { TerrainContact } from "./surfaceDetail";
 import { TargetPool } from "../pool";
 import { modelView, sampleView, selectModelView, textureStorage, trilinear } from "./modelTextures";
 import type { DeviceProgram } from "./programs";
@@ -20,11 +46,15 @@ import { spatialDepthTexture } from "./depth";
 import { OutlineTargets, type OutlineField, type ViewOutlines } from "./outlines";
 import { readLinearPixel } from "./lightingPixel";
 import { lightingView } from "./lightingView";
+import { prepareAreaLights } from "./areaLights";
 import { publishCoverage } from "./casterInputs";
 import type { BindParticleDepth } from "./particleShaders";
+import { geometryBatches } from "./geometryBatch";
 import { activeDiagnostic, type DiagnosticSession } from "../diagnostics";
 import {
   type PhysicalResourceLedger,
+  type RenderFrameDiagnostic,
+  type SpatialOcclusionDiagnostic,
   type SpatialCameraPost,
   type SurfaceProgram,
   effectLimits,
@@ -37,9 +67,13 @@ import {
 } from "@takten/render";
 import { RenderTexture, Sprite, Texture, type Renderer, type TextureSource } from "pixi.js";
 import {
+  ACESFilmicToneMapping,
+  AgXToneMapping,
+  NeutralToneMapping,
+  LinearToneMapping,
+  CompressedTexture,
   DataArrayTexture,
   DataTexture,
-  FramebufferTexture,
   type Material,
   type Object3D,
   EquirectangularReflectionMapping,
@@ -53,6 +87,7 @@ import {
   ClampToEdgeWrapping,
   RepeatWrapping,
   MirroredRepeatWrapping,
+  InstancedMesh,
   Mesh,
   UnsignedByteType,
   type Camera,
@@ -71,24 +106,37 @@ import {
 import type { WebGPURenderer } from "three/webgpu";
 
 declare const ENGINE_SPATIAL_SSR: boolean | undefined;
+declare const ENGINE_SPATIAL_SSIL: boolean | undefined;
+declare const ENGINE_RENDER_DEBUG: boolean | undefined;
 
-export interface ViewSampling {
-  readonly readers: Mesh[];
-  readonly samples: number;
-}
+export const toneMappings = {
+  neutral: NeutralToneMapping,
+  agx: AgXToneMapping,
+  aces: ACESFilmicToneMapping,
+  linear: LinearToneMapping,
+} as const satisfies Record<ToneMapping3D, number>;
 
 export interface ViewColor {
+  readonly occlusionDraws?: readonly Drawable[];
+  readonly terrainContact?: TerrainContact;
+  readonly planes?: readonly PlaneSurface[];
+  readonly debug?: import("./debugViews").DebugFactory;
   readonly post?: SpatialCameraPost;
+  readonly meter?: import("../backend").AutoExposure;
+  readonly entries?: readonly import("./optics").SceneEntry[];
+  readonly seconds?: number;
+  readonly grade?: { texture: import("three").Data3DTexture; intensity: number };
   readonly edgeShadows?: ReadonlySet<Mesh>;
   readonly outlines?: ViewOutlines;
-  readonly sampling?: ViewSampling;
+  readonly samples?: number;
   readonly surface?: ViewOcclusion | false;
   readonly reflections?: ReflectionSettings;
+  readonly indirect?: IndirectSettings;
   readonly roots?: Object3D[];
   /** The displayed scene owns this frame number. Shader warm-up uses a separate scene. */
   readonly frame?: number;
   /** Screenshots omit any helpers attached for the viewport draw. */
-  readonly pass?: "display" | "overlay" | "screenshot";
+  readonly pass?: "display" | "overlay" | "screenshot" | "variant";
   /** Scratch control renders inherit the displayed view's scene-input budget. */
   readonly inspectionOf?: object;
   readonly quality?: QualityTier;
@@ -96,25 +144,39 @@ export interface ViewColor {
   readonly programs?: readonly DeviceProgram[];
   readonly surfaces?: ViewSurfaceCapture;
   readonly softParticles?: ReadonlySet<BindParticleDepth>;
+  readonly weighted?: ReadonlySet<Material>;
+  readonly scattering?: ReadonlyMap<Material, ScatteringInputs>;
+  readonly silhouettes?: ReadonlyMap<Mesh, Silhouette>;
+  readonly stencil?: boolean;
+  readonly ink?: InkSettings;
+  readonly transmissive?: ReadonlySet<Material>;
   readonly clearColor: number;
   readonly clearAlpha: number;
   readonly exposure: number;
-  readonly filmic: boolean;
+  readonly toneMapping: ToneMapping3D;
+  readonly deband?: boolean;
   readonly linearOutput?: boolean;
   /** Warm the linear transfer as well as the current display output before a post effect switches on. */
   readonly prepareLinearOutput?: boolean;
 }
 
 type TextureRole = "color" | "premultiplied" | "data" | "sky" | "environment";
+const materialRoles = ["material", "bakedShadow", "weights"] as const;
+type MaterialRole = (typeof materialRoles)[number];
 
 export interface SpatialDevice {
+  allowHdr?: boolean;
+  profile(tier: QualityTier): ReturnType<typeof qualityRenderProfile>;
+  deblockInspection?: import("@takten/render").DeblockInspection;
+  readonly shadingTier?: QualityTier;
   readonly backend: GpuBackend;
   /** Retire scene resources before Three replaces its WebGL renderer in place. */
   onContextLoss?(release: () => void): () => void;
   /** Optional physical resource ledger for lifetime attribution. */
   attachLedger?(ledger: PhysicalResourceLedger): void;
   backfillResources?(): void;
-  readonly volumes?: import("../fields/volume").FluidVolumes;
+  resetExposure(key: object): void;
+  readonly volumes?: import("../fields/volumeView").FluidVolumes;
   readonly particleCompute?: import("../compute/runtime").ParticleCompute;
   readonly captures: number;
   allowSurface(key: object, frame: number, screenshot: boolean): boolean;
@@ -125,15 +187,28 @@ export interface SpatialDevice {
   setupDirectionalShadow?(light: DirectionalLight, fade: Vector2): void;
   setupLocalShadow?(light: PointLight | SpotLight): void;
   readonly createAtmosphere?: CreateAtmosphereGPU;
+  physicalSky?(request: SkyRequest): ReturnType<PhysicalSkies["prepare"]>;
+  releasePhysicalSky?(camera: SkyCamera): void;
+  reflectionProbe?(panorama: ThreeTexture): ProbeMaps;
+  createPlane: CreatePlane;
+  drawPlanars(
+    scene: SpatialScene,
+    view: import("@takten/render").View3D,
+    key: { destination?: number },
+    width: number,
+    height: number,
+  ): void;
   createProgram(shader: SurfaceProgram, vertexColors?: boolean, uvChannel?: number): DeviceProgram;
   readonly available: boolean;
   readonly renderer: WebGLRenderer | WebGPURenderer;
+  readonly crowd?: import("./crowd").CrowdDevice;
   /** Additional sampled texture/sampler pairs that fit in this fragment stage. */
   remainingFragmentSlots(textures: number, samplers: number): number;
   setQuality(tier: QualityTier): void;
+  prepareViews(tier: QualityTier): void;
   beginFrame(seconds: number, quality?: QualityTier): void;
   beginView(): void;
-  sampling(scene: Scene): ViewSampling;
+  sampleCount(requested?: number, tier?: QualityTier): number;
   compile(
     scene: Scene,
     camera: Camera,
@@ -141,6 +216,8 @@ export interface SpatialDevice {
     size: number,
     quality: QualityTier,
     linearOutput?: boolean,
+    current?: () => boolean,
+    requested?: number,
   ): void | Promise<unknown>;
   bindSky(scene: Scene, camera: Camera, width: number, height: number): (() => void) | undefined;
   draw(
@@ -151,19 +228,28 @@ export interface SpatialDevice {
     height: number,
     options: ViewColor,
   ): Texture;
-  release(key: object): void;
+  /** A frozen output may retire its scratch while preserving the published format. */
+  release(key: object, reason?: "frozen"): { hdr: boolean; samples: number } | undefined;
   readLinearPixel(key: object, x: number, y: number): Promise<readonly [number, number, number]>;
-  createShadowPreview?(depth: DepthTexture, ratio: number, reversed: boolean): Material;
+  createShadowPreview?(
+    depth: DepthTexture,
+    ratio: number,
+    reversed: boolean,
+    bounds: import("three").Vector4,
+  ): Material;
   bindModelTextures?(resources: readonly object[]): void;
   uploadModelTexture?(texture: ThreeTexture): void;
   validateMaterialTexture(source: TextureSource): void;
+  prepareMaterialReplacement(previous: Texture, next: Texture): void;
   sample(
     texture: Texture,
-    role?: TextureRole | "layers" | "bakedShadow",
+    role?: TextureRole | "layers" | "bakedShadow" | "weights",
     sampling?: Sampling,
   ): ThreeTexture;
   retainCoverage(texture: ThreeTexture): (() => void) | undefined;
   targetBytes(): number;
+  caps?(): GpuCaps;
+  releaseDebugViews?(): void;
   ownsTexture?(texture: ThreeTexture): boolean;
   textureCosts?(): {
     textureBytes: number;
@@ -176,11 +262,16 @@ export interface SpatialDevice {
   /** Physical target metrics of a single view's current render targets. */
   viewTargetInfo?(key: object):
     | {
+        readonly occlusion?: SpatialOcclusionDiagnostic;
         readonly bytes: number;
+        readonly targets?: NonNullable<
+          RenderFrameDiagnostic["spatial"]
+        >["views"][number]["targetBytes"];
         readonly hdr: boolean;
         readonly samples: number;
         readonly resolveBytes: number;
-        readonly opaqueResolves: number;
+        readonly resolves: number;
+        readonly captureBytes?: number;
         readonly depthBytes: number;
         readonly multisampleBytes: number;
       }
@@ -193,23 +284,14 @@ export interface SpatialDevice {
   dispose(): void | Promise<void>;
 }
 
-interface Published {
-  readonly texture: Texture;
-  update(): void;
-  dispose(): void;
-}
-
-interface EnvironmentFilter<Cube extends RenderTarget> {
-  fromEquirectangular(source: ThreeTexture, previous?: Cube): Cube;
-  dispose(): void;
-}
-
 interface SpatialCaps extends GpuCaps {
   readonly limits: Pick<GPUSupportedLimits, "maxTextureDimension2D" | "maxTextureArrayLayers">;
 }
 
 interface Transfer<T extends RenderTarget, Cube extends RenderTarget> extends Pick<
   SpatialDevice,
+  | "createPlane"
+  | "crowd"
   | "available"
   | "onContextLoss"
   | "renderer"
@@ -229,17 +311,31 @@ interface Transfer<T extends RenderTarget, Cube extends RenderTarget> extends Pi
   | "volumes"
 > {
   readonly pixi: Renderer;
+  readonly setLTC?: typeof import("three/webgpu").RectAreaLightNode.setLTC;
+  readonly shadowBlit?: import("./casterPass").ShadowBlit;
   createOptics(): OpticsPipeline<T>;
   createSurface(): SurfaceBackend<T>;
   caps(): SpatialCaps;
   readonly samples: number;
+  supportedSamples?(requested: number, hdr: boolean, stencil: boolean): number;
   readonly Target: new (width: number, height: number, options: RenderTargetOptions) => T;
-  createFilter(): EnvironmentFilter<Cube>;
+  createFilter(halfFloat: boolean): EnvironmentFilter<Cube>;
+  createEnvironmentPass?(): EnvironmentPipeline;
+  supportsAerialVolume?(): boolean;
   createSkyShader?(direction: Matrix3): SkyShader;
   bind(target: T): void;
-  createSnapshot(linear: T, color: boolean, depth: boolean, mipmaps: boolean): OpaqueSnapshot;
+  createSnapshot(linear: T, color: boolean, depth: boolean, filter: OpaqueFilter): OpaqueSnapshot;
+  createDestination(linear: T): DestinationSnapshot;
+  renderSplit: RenderSplit<T>;
+  createDepthReducer(): DepthReducer<T>;
+  createOcclusion?(): GpuOcclusion<T>;
+  createSoftwareOcclusion?(): import("./occlusionGL").SoftwareOcclusion;
+  createRipples(): RipplePass<T>;
   createReflections?(): ReflectionPipeline<T>;
-  publish(target: T): Published;
+  createIndirect?(): IndirectPipeline<T>;
+  createScattering(): ScatteringPass<T>;
+  bindApertures?(): () => void;
+  publish(target: T): Texture;
   borrow(texture: Texture): GPUTexture | WebGLTexture;
   bindSampler(texture: ExternalTexture, owner: ThreeTexture): { dispose(): void };
   decode(source: ExternalTexture, role: TextureRole): void;
@@ -248,101 +344,112 @@ interface Transfer<T extends RenderTarget, Cube extends RenderTarget> extends Pi
     options: ViewColor,
     edges?: RenderTarget,
     selection?: OutlineField,
+    ink?: InkInput,
   ): void;
-}
-
-interface OpaqueComposite {
-  readonly reuse: boolean;
-  draw(): void;
 }
 
 interface OpaqueSnapshot {
   readonly target: RenderTarget;
   readonly color: boolean;
-  readonly resolves: number;
-  /** Whether this view captured its opaque inputs. */
-  render(scene: Scene, camera: Camera, composite?: OpaqueComposite): boolean;
+  readonly filter: OpaqueFilter;
+  readonly pyramid?: { bytes: number; scratch: RenderTarget };
+  readonly split?: boolean;
+  /** Return the number of extra resolves required by this copy. */
+  copy(split: boolean): number;
 }
 
 /** Use the first actual transparent slot in Three's main render list, including glass
  * that does not read the snapshot. Keep every caster in the shadow lists. */
-export function captureBeforeTransparency(
+function captureBeforeTransparency(
   renderer: SpatialDevice["renderer"],
   linear: RenderTarget,
-  target: RenderTarget,
-  color: boolean,
-  copy: () => void,
-): OpaqueSnapshot {
+  scene: Scene,
+  camera: Camera,
+  afterOpaque: () => void,
+  force: boolean,
+) {
   const before = new Map<Object3D, Object3D["onBeforeRender"]>();
   const transparent = (material: Material) => material.visible && material.transparent;
   function restore() {
     for (const [object, callback] of before) object.onBeforeRender = callback;
     before.clear();
   }
-  return {
-    color,
-    target,
-    resolves: linear.samples ? (target.texture?.generateMipmaps ? 2 : 1) : 0,
-    render(scene, camera, composite) {
-      let captured = false;
-      const processOpaque = () => {
-        restore();
-        if (!composite?.reuse) copy();
-        composite?.draw();
-        captured = true;
-      };
-      const capture: Object3D["onBeforeRender"] = function (this: Object3D, ...args) {
-        const original = before.get(this)!;
-        const [, , eye, , material] = args;
-        if (material.transparent && eye === camera && renderer.getRenderTarget() === linear) {
-          processOpaque();
-        }
-        original.apply(this, args);
-      };
-      try {
-        scene.traverseVisible((object) => {
-          const material = (object as { material?: Material | Material[] }).material;
-          if (
-            !material ||
-            !(Array.isArray(material) ? material.some(transparent) : transparent(material))
-          )
-            return;
-          before.set(object, object.onBeforeRender);
-          object.onBeforeRender = capture;
-        });
-        renderer.render(scene, camera);
-        // An opaque-only scene reaches the end without a transparent callback.
-        if (composite && !captured) processOpaque();
-        return captured;
-      } finally {
-        restore();
-      }
-    },
+  let captured = false;
+  const processOpaque = () => {
+    restore();
+    afterOpaque();
+    captured = true;
   };
+  const capture: Object3D["onBeforeRender"] = function (this: Object3D, ...args) {
+    const original = before.get(this)!;
+    const [, , eye, , material] = args;
+    if (material.transparent && eye === camera && renderer.getRenderTarget() === linear) {
+      processOpaque();
+    }
+    original.apply(this, args);
+  };
+  try {
+    scene.traverseVisible((object) => {
+      const material = (object as { material?: Material | Material[] }).material;
+      if (
+        !material ||
+        !(Array.isArray(material) ? material.some(transparent) : transparent(material))
+      )
+        return;
+      before.set(object, object.onBeforeRender);
+      object.onBeforeRender = capture;
+    });
+    renderer.render(scene, camera);
+    // An opaque-only scene reaches the end without a transparent callback.
+    if (force && !captured) processOpaque();
+    return captured;
+  } finally {
+    restore();
+  }
 }
 
-function snapshotBytes({ target }: OpaqueSnapshot) {
+function snapshotBytes({ target, pyramid }: OpaqueSnapshot) {
   const color = target.textures.length ? bytesOf(target.texture) : 0;
-  return color + (target.depthTexture ? bytesOf(target.depthTexture) : 0);
+  return color + (target.depthTexture ? bytesOf(target.depthTexture) : 0) + (pyramid?.bytes ?? 0);
 }
 
 interface Picture<T extends RenderTarget> {
+  readers: number;
+  contact?: SurfaceTargets<T>;
+  ripples?: RippleTargets<T>;
+  wboit?: ReturnType<typeof weightedTarget<T>>;
+  wboitId?: number;
   surface?: SurfaceTargets<T>;
   outlines?: OutlineTargets<T>;
   reflections?: ReflectionTargets<T>;
+  hiz?: DepthPyramid<T>;
+  culling?: GpuOcclusion<T>;
+  software?: import("./occlusionGL").SoftwareOcclusion;
+  occlusion?: SpatialOcclusionDiagnostic;
+  indirect?: IndirectTargets<T>;
+  scattering?: ScatteringTargets<T>;
   optics?: OpticsTargets<T>;
+  meter?: ExposureMeter;
+  ev?: ThreeTexture;
+  meterId?: number;
   surfaceFrame?: number;
   opaque?: OpaqueSnapshot;
-  opaqueFrame?: { frame: number; helpers: boolean; reflection?: ReflectionSettings };
-  destination?: FramebufferTexture;
+  opaqueFrame?: {
+    frame: number;
+    helpers: boolean;
+    reflection?: ReflectionSettings;
+    indirect?: IndirectSettings;
+  };
+  destinationResolve?: DestinationSnapshot;
+  resolves: number;
   destinationId?: number;
   linear: T;
   display: T;
-  published?: Published;
+  published?: Texture;
   linearId?: number;
   displayId?: number;
-  publishedId?: number;
   opaqueId?: number;
+  pyramidId?: number;
 }
 
 interface SampleVersion {
@@ -353,18 +460,17 @@ interface SampleVersion {
 }
 
 interface MaterialSample extends SampleVersion {
-  readonly texture: DataTexture | DataArrayTexture;
+  readonly texture: DataTexture | DataArrayTexture | CompressedTexture;
   state: "published" | "retired";
 }
 
 interface Sample<T> extends SampleVersion {
   target: T;
-  environmentId?: number;
   borrowed?: ExternalTexture;
   readonly producer: Texture;
   readonly map: Map<Texture, Sample<T>>;
   defaultBinding?: boolean;
-  state: "dirty" | "published" | "filtered" | "retired";
+  state: "dirty" | "published" | "retired";
   dispose(): void;
 }
 
@@ -388,33 +494,41 @@ interface ModelSampler {
   dispose(): void;
 }
 
-// Both r188 PMREM generators use six RGBA16F faces. The reusable source includes
-// the whole mip chain, while the filtered result declares its own levels.
-function cubeBytes(size: number, levels = Infinity) {
-  let bytes = 0;
-  for (let level = 0; level < levels && size > 0; level++, size >>= 1) {
-    bytes += 6 * size * size * 8;
-  }
-  return bytes;
-}
-
 export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>(
   transfer: Transfer<T, Cube>,
 ): SpatialDevice {
   const { pixi, Target, samples, enter, leave } = transfer;
   const webGPU = pixi.name === "webgpu";
-  function sampling(scene: Scene): ViewSampling {
-    const readers = destinationReaders(scene);
-    return { readers, samples: readers.length ? 0 : samples };
+  let allowHdr = true;
+  function spatialProfile(tier: QualityTier) {
+    return qualityRenderProfile(tier, allowHdr && caps().halfFloatTargets, "3d");
+  }
+  function sampleCount(
+    requested = samples,
+    tier = quality ?? pickQuality(caps()),
+    stencil = false,
+  ) {
+    if (requested <= 1) return 0;
+    const hdr = spatialProfile(tier).linearHdr;
+    return transfer.supportedSamples?.(requested, hdr, stencil) ?? (requested === 4 ? 4 : 0);
   }
   let captures = 0;
   let scenePasses = 0;
   let geometry: SurfaceGeometry<T> | undefined;
+  let debugViews: import("./debugViews").DebugViews<T> | undefined;
   let reflections: ReflectionPipeline<T> | undefined;
+  let ripplePass: RipplePass<T> | undefined;
+  let depthReducer: DepthReducer<T> | undefined;
+  let indirectPipeline: IndirectPipeline<T> | undefined;
+  let scatterPass: ScatteringPass<T> | undefined;
+  let silhouettes: Silhouettes<T> | undefined;
   let optics: OpticsPipeline<T> | undefined;
   const skippedSceneInputs: string[] = [];
   const pictures = new Map<object, Picture<T>>();
+  // Mirrors render before the primary view selects its stencil and MSAA attachments.
+  const planars = new Map<object, PlanarTargets<T>>();
   const skies = new Map<Scene, ReturnType<typeof createSky>>();
+  let physical: PhysicalSkies | undefined;
   const modelSamplers = new Map<ExternalTexture, ModelSampler>();
   const modelViews = new WeakMap<ThreeTexture, ModelView>();
   const inputs = {
@@ -490,17 +604,21 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
   }
   // Coverage reads may outlive their input, especially for a frozen portrait.
   const versions = new Map<ThreeTexture, Sample<T> | MaterialSample>();
-  const environments = new Map<Sample<T>, Cube>();
-  let filter: EnvironmentFilter<Cube> | undefined;
-  let filterBytes = 0;
-  let filterId: number | undefined;
+  const environments = new EnvironmentMaps(
+    () => transfer.createFilter(caps().halfFloatTargets),
+    enter,
+    leave,
+  );
+  let environmentPass: EnvironmentPipeline | undefined;
+  function environmentPipeline() {
+    if (!transfer.createEnvironmentPass)
+      throw new Error("[render-pixi] missing environment pipeline");
+    return (environmentPass ??= transfer.createEnvironmentPass());
+  }
   const scratch = new TargetPool();
   const converted = new Set<T>();
   const free = new Map<Texture, T>();
-  const materials = new Map<
-    TextureSource,
-    { material?: MaterialSample; bakedShadow?: MaterialSample }
-  >();
+  const materials = new Map<TextureSource, Partial<Record<MaterialRole, MaterialSample>>>();
   const ids = new WeakMap<T, number>();
   const conversionBytes = (target: T) => bytesOf(target.texture);
   function dropTarget(target: T) {
@@ -520,7 +638,14 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
   let quality: QualityTier | undefined;
   let ledger: PhysicalResourceLedger | undefined;
   let lightBuffers: LocalLightBuffers | undefined;
+  let areaLights: ReturnType<typeof prepareAreaLights> | undefined;
   let nextReaderId = 1;
+
+  function prepareAreaTables(scene: Scene) {
+    if (areaLights || !lightingView(scene)?.areaLights) return;
+    areaLights = prepareAreaLights(transfer.renderer, caps().float32Filterable, transfer.setLTC);
+    areaLights.track(ledger);
+  }
 
   function linearDepthBytes(linear: T) {
     // r188 also allocates a single-sample depth attachment on the WebGL resolve FBO.
@@ -549,6 +674,8 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         bytes: linearBytes(linear),
         pass: "world3D",
       });
+    }
+    if (!ledger.isLive(picture.displayId)) {
       picture.displayId = ledger.create({
         resourceClass: "target",
         owner: "spatial.view.display",
@@ -556,27 +683,49 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         pass: "world3D.encode",
       });
     }
-    if (picture.published && webGPU && !ledger.isLive(picture.publishedId))
-      picture.publishedId = ledger.create({
-        resourceClass: "texture",
-        owner: "spatial.view.published",
-        bytes: pixels * displayBytes,
-      });
-    if (picture.destination && !ledger.isLive(picture.destinationId))
+    if (picture.destinationResolve && !ledger.isLive(picture.destinationId))
       picture.destinationId = ledger.create({
-        resourceClass: "texture",
+        resourceClass: linear.samples ? "target" : "texture",
         owner: "spatial.view.destination",
         bytes: pixels * colorBytes,
       });
+    if (picture.wboit && !ledger.isLive(picture.wboitId))
+      picture.wboitId = ledger.create({
+        resourceClass: "target",
+        owner: "spatial.view.wboit",
+        bytes: picture.wboit.bytes,
+        pass: "world3D",
+      });
     picture.surface?.track(ledger);
+    picture.contact?.track(ledger);
     picture.outlines?.track(ledger);
     picture.reflections?.track(ledger);
+    picture.hiz?.track(ledger);
+    picture.culling?.track(ledger);
+    picture.ripples?.track(ledger);
+    picture.indirect?.track(ledger);
+    picture.scattering?.track(ledger);
     picture.optics?.track(ledger);
+    if (picture.meter && !ledger.isLive(picture.meterId))
+      picture.meterId = ledger.create({
+        resourceClass: "target",
+        owner: "spatial.view.exposure",
+        bytes: picture.meter.bytes,
+        pass: "world3D",
+      });
+    if (opaque?.pyramid && !ledger.isLive(picture.pyramidId))
+      picture.pyramidId = ledger.create({
+        resourceClass: "target",
+        owner: "spatial.view.pyramid.scratch",
+        pass: "world3D",
+        bytes: bytesOf(opaque.pyramid.scratch.texture),
+      });
     if (opaque && !ledger.isLive(picture.opaqueId))
       picture.opaqueId = ledger.create({
         resourceClass: "target",
         owner: "spatial.view.opaque",
-        bytes: snapshotBytes(opaque),
+        bytes:
+          snapshotBytes(opaque) - (opaque.pyramid ? bytesOf(opaque.pyramid.scratch.texture) : 0),
         pass: "world3D.opaque",
       });
   }
@@ -625,20 +774,30 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     }
   }
 
-  function materialSample(
-    source: TextureSource,
-    role: "material" | "bakedShadow" = "material",
-  ): MaterialSample {
+  function materialSample(source: TextureSource, role: MaterialRole = "material"): MaterialSample {
     const samples = materials.get(source);
     if (samples?.[role]) return samples[role];
     validateMaterialTexture(source);
     // The asset owns the immutable, bottom-up bytes. Only Three uploads them.
     const { resource, width, height, arrayLayerCount } = source;
-    const texture =
-      source.viewDimension === "2d-array"
-        ? new DataArrayTexture(resource, width, height, arrayLayerCount)
-        : new DataTexture(resource, width, height);
-    if (texture instanceof DataArrayTexture) {
+    const chain = spatialAstc.get(source);
+    const hdr = source.format === "rgba16float";
+    const texture = hdr
+      ? panoramaTexture(resource, width, height, caps().halfFloatTargets)
+      : chain
+        ? compressedTexture(chain)
+        : source.viewDimension === "2d-array"
+          ? new DataArrayTexture(resource, width, height, arrayLayerCount)
+          : new DataTexture(resource, width, height);
+    if (texture instanceof CompressedTexture) {
+      const { minFilter, magFilter } = samplingFilters(
+        source,
+        source.minFilter === "linear",
+        false,
+      );
+      texture.minFilter = minFilter;
+      texture.magFilter = magFilter;
+    } else if (texture instanceof DataArrayTexture) {
       // Packed heights use integer loads. Nearest, level-zero storage also
       // keeps r188 from binding an unused sampler on WebGPU.
       if (role === "material") {
@@ -647,8 +806,9 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         texture.minFilter = LinearMipmapLinearFilter;
         texture.generateMipmaps = true;
       }
-    } else {
-      texture.colorSpace = SRGBColorSpace;
+    } else if (!hdr) {
+      // Splat bytes are four independent coefficients. Filter and build mips in linear RGBA8.
+      if (role !== "weights") texture.colorSpace = SRGBColorSpace;
       const mipmapped = source.minFilter === "linear" && source.magFilter === "linear";
       Object.assign(texture, samplingFilters(source, mipmapped, false));
     }
@@ -677,7 +837,16 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       if (!ledger.isLive(sample.ledgerId)) {
         sample.ledgerId = ledger.create({
           resourceClass: "texture",
-          owner: sample.texture instanceof DataArrayTexture ? "spatial.layers" : "spatial.srgba",
+          owner:
+            sample.texture.mapping === EquirectangularReflectionMapping
+              ? "spatial.environment.panorama"
+              : sample.texture instanceof DataArrayTexture
+                ? "spatial.layers"
+                : sample.texture instanceof CompressedTexture
+                  ? "spatial.astc"
+                  : sample.texture.colorSpace === SRGBColorSpace
+                    ? "spatial.srgba"
+                    : "spatial.weights",
           bytes: bytesOf(sample.texture),
         });
         sample.baselineReaders = 0;
@@ -685,38 +854,29 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       return;
     }
     if (!converted.has(sample.target)) return;
-    const cube = environments.get(sample);
-    if (cube && !ledger.isLive(sample.environmentId))
-      sample.environmentId = ledger.create({
-        resourceClass: "texture",
-        owner: "spatial.environment",
-        bytes: cubeBytes(cube.width, cube.texture.mipmaps.length),
-      });
-    if (filterBytes && !ledger.isLive(filterId))
-      filterId = ledger.create({
-        resourceClass: "target",
-        owner: "spatial.environment.scratch",
-        bytes: filterBytes,
-      });
     if (ledger.isLive(sample.ledgerId)) return;
     sample.ledgerId = trackTexture(sample.target);
     sample.baselineReaders = 0;
   }
 
   function pictureBytes(picture: Picture<T>): number {
-    const { linear, display, published, opaque } = picture;
-    const pixels = linear.width * linear.height;
-    const color = linear.texture.type === HalfFloatType ? 8 : 4;
+    const { linear, display, opaque } = picture;
     const displayBytes = display.texture.type === HalfFloatType ? 8 : 4;
     let bytes = linearBytes(linear);
     if (opaque) bytes += snapshotBytes(opaque);
+    if (picture.wboit) bytes += picture.wboit.bytes;
     if (picture.surface) bytes += picture.surface.bytes;
+    if (picture.contact) bytes += picture.contact.bytes;
     if (picture.outlines) bytes += picture.outlines.bytes;
     if (picture.reflections) bytes += picture.reflections.bytes;
+    if (picture.hiz) bytes += picture.hiz.bytes;
+    if (picture.ripples) bytes += picture.ripples.bytes;
+    if (picture.indirect) bytes += picture.indirect.bytes;
+    if (picture.scattering) bytes += picture.scattering.bytes;
     if (picture.optics) bytes += picture.optics.bytes;
-    if (picture.destination) bytes += pixels * color;
+    if (picture.meter) bytes += picture.meter.bytes;
+    if (picture.destinationResolve) bytes += bytesOf(picture.destinationResolve.texture);
     bytes += display.width * display.height * displayBytes;
-    if (published && webGPU) bytes += pixels * displayBytes;
     return bytes;
   }
 
@@ -786,80 +946,224 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     quality = tier;
   }
 
+  // Private draws need the same quality and active volumes as the next picture.
+  // Only a presented frame advances Three's clock and ages shared resources.
+  function prepareViews(tier: QualityTier) {
+    captures = scenePasses = 0;
+    setQuality(tier);
+    transfer.volumes?.beginFrame(ledger);
+  }
+
   function pictureFor(
     key: object,
     width: number,
     height: number,
-    { readers, samples: multisampling }: ViewSampling,
+    multisampling: number,
     hdr: boolean,
     linearOutput?: boolean,
+    stencil?: boolean,
   ) {
     const type = hdr ? HalfFloatType : UnsignedByteType;
     const displayType = linearOutput && hdr ? HalfFloatType : UnsignedByteType;
     let picture = pictures.get(key);
+    const linear = () =>
+      new Target(width, height, {
+        type,
+        samples: multisampling,
+        resolveDepthBuffer: false,
+        resolveStencilBuffer: false,
+        stencilBuffer: !!stencil,
+        depthTexture: spatialDepthTexture(width, height, caps().reversedZ, stencil),
+      });
     if (
       !picture ||
-      !!picture.destination !== !!readers.length ||
       picture.linear.texture.type !== type ||
+      picture.linear.samples !== multisampling ||
       picture.display.texture.type !== displayType ||
       picture.display.width !== width ||
       picture.display.height !== height ||
-      picture.published?.texture.destroyed
+      picture.published?.destroyed
     ) {
-      release(key);
+      releasePicture(key);
       picture = {
-        linear: new Target(width, height, {
-          type,
-          samples: multisampling,
-          resolveDepthBuffer: false,
-          // Explicit D32F also selects the matching MSAA renderbuffer in r188.
-          depthTexture: spatialDepthTexture(width, height, caps().reversedDepth),
-        }),
+        readers: 0,
+        resolves: 0,
+        linear: linear(),
         display: new Target(width, height, { type: displayType, depthBuffer: false }),
       };
-      if (readers.length) {
-        picture.destination = new FramebufferTexture(width, height);
-        picture.destination.type = type;
-      }
       pictures.set(key, picture);
+    } else if (stencil !== undefined && picture.linear.stencilBuffer !== stencil) {
+      // These attachments reference the old depth or framebuffer. Keep the published
+      // color and exposure history when a focus comes and goes.
+      releaseSnapshot(picture);
+      releaseWeighted(picture);
+      releaseDestination(picture);
+      picture.linear.dispose();
+      if (picture.linearId !== undefined) ledger?.release(picture.linearId);
+      picture.linearId = undefined;
+      picture.linear = linear();
     }
     trackPicture(picture);
     return picture;
   }
 
-  function release(key: object) {
+  function releaseSnapshot(picture: Picture<T>) {
+    if (picture.opaqueId !== undefined) ledger?.release(picture.opaqueId);
+    if (picture.pyramidId !== undefined) ledger?.release(picture.pyramidId);
+    picture.opaque?.pyramid?.scratch.dispose();
+    picture.opaque?.target.dispose();
+    picture.opaque = picture.opaqueFrame = undefined;
+    picture.opaqueId = picture.pyramidId = undefined;
+  }
+
+  function releaseWeighted(picture: Picture<T>) {
+    picture.wboit?.target.dispose();
+    if (picture.wboitId !== undefined) ledger?.release(picture.wboitId);
+    picture.wboitId = picture.wboit = undefined;
+  }
+
+  function releaseDestination(picture: Picture<T>) {
+    picture.destinationResolve?.dispose();
+    if (picture.destinationId !== undefined) ledger?.release(picture.destinationId);
+    picture.destinationId = picture.destinationResolve = undefined;
+  }
+
+  function releaseMeter(picture: Picture<T>) {
+    picture.meter?.dispose();
+    if (picture.meterId !== undefined) ledger?.release(picture.meterId);
+    picture.meter = picture.ev = picture.meterId = undefined;
+  }
+
+  function release(key: object, reason?: "frozen") {
+    const picture = pictures.get(key);
+    if (reason === "frozen") {
+      // Metering, waves and planar projections carry history into the next refresh.
+      // A lighting inspection can still be reading the last linear target.
+      if (
+        !picture ||
+        picture.readers ||
+        picture.meter ||
+        picture.ripples ||
+        picture.culling ||
+        picture.software ||
+        planars.get(key)?.bytes
+      )
+        return;
+      const format = {
+        hdr: picture.linear.texture.type === HalfFloatType,
+        samples: Math.max(1, picture.linear.samples),
+      };
+      releasePicture(key);
+      return format;
+    }
+    releasePlanars(key);
+    releasePicture(key);
+    return undefined;
+  }
+
+  function releasePlanars(key: object) {
+    const slots = planars.get(key);
+    if (!slots) return;
+    planars.delete(key);
+    slots.dispose(ledger);
+  }
+
+  function releasePicture(key: object) {
     const picture = pictures.get(key);
     if (!picture) return;
     pictures.delete(key);
     if (picture.linearId !== undefined) ledger?.release(picture.linearId);
     if (picture.displayId !== undefined) ledger?.release(picture.displayId);
-    if (picture.publishedId !== undefined) ledger?.release(picture.publishedId);
-    if (picture.opaqueId !== undefined) ledger?.release(picture.opaqueId);
-    if (picture.destinationId !== undefined) ledger?.release(picture.destinationId);
-    picture.destination?.dispose();
-    picture.published?.dispose();
+    releaseSnapshot(picture);
+    releaseDestination(picture);
+    releaseWeighted(picture);
+    picture.published?.destroy(true);
     picture.display.dispose();
     picture.linear.dispose();
-    picture.opaque?.target.dispose();
+    releaseMeter(picture);
     picture.surface?.dispose(ledger);
+    picture.contact?.dispose(ledger);
     picture.outlines?.dispose(ledger);
     picture.reflections?.dispose(ledger);
+    picture.hiz?.dispose(ledger);
+    picture.culling?.dispose(ledger);
+    picture.ripples?.dispose(ledger);
+    picture.indirect?.dispose(ledger);
+    picture.scattering?.dispose(ledger);
     picture.optics?.dispose(ledger);
   }
 
+  function drawContact(
+    owner: Pick<Picture<T>, "contact">,
+    contact: TerrainContact | undefined,
+    scene: Scene,
+    camera: Camera,
+    width: number,
+    height: number,
+  ) {
+    const prior = owner.contact;
+    if (prior && (!contact || prior.target.width !== width || prior.target.height !== height)) {
+      prior.dispose(ledger);
+      owner.contact = undefined;
+    }
+    if (!contact) return;
+    const field = (owner.contact ??= new SurfaceTargets(
+      Target,
+      width,
+      height,
+      camera.reversedDepth,
+      undefined,
+      false,
+      true,
+      "terrainContact",
+    ));
+    if (ledger?.tracking) field.track(ledger);
+    geometry ??= new SurfaceGeometry(transfer.createSurface());
+    transfer.bind(field.target);
+    const override = scene.overrideMaterial;
+    scene.overrideMaterial = null;
+    try {
+      geometry.render(transfer.renderer, scene, camera, contact.roots, undefined, true);
+      contact.target = field.target;
+    } finally {
+      scene.overrideMaterial = override;
+    }
+  }
+
   function restore() {
+    transfer.volumes?.dispose(ledger);
     lightBuffers?.dispose();
     lightBuffers = undefined;
+    areaLights?.release(ledger);
+    areaLights = undefined;
     capabilities = undefined;
+    debugViews?.dispose(ledger);
+    debugViews = undefined;
     quality = undefined;
     for (const source of materials.keys()) releaseMaterial(source);
+    physical?.dispose();
+    physical = undefined;
+    environmentPass?.dispose();
+    environmentPass = undefined;
+    environments.dispose();
     for (const ref of regionRefs.values()) ref.release();
     for (const sampler of modelSamplers.values()) sampler.dispose();
-    for (const key of pictures.keys()) release(key);
+    for (const key of pictures.keys()) releasePicture(key);
+    for (const key of planars.keys()) releasePlanars(key);
     geometry?.dispose();
     geometry = undefined;
+    silhouettes?.dispose();
+    silhouettes = undefined;
     reflections?.dispose();
     reflections = undefined;
+    ripplePass?.dispose();
+    ripplePass = undefined;
+    depthReducer?.dispose();
+    depthReducer = undefined;
+    indirectPipeline?.dispose();
+    indirectPipeline = undefined;
+    scatterPass?.dispose();
+    scatterPass = undefined;
     optics?.dispose();
     optics = undefined;
     for (const scene of skies.keys()) releaseSky(scene);
@@ -977,22 +1281,29 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     return sample;
   }
 
-  function sampledTexture(sample: Sample<T> | MaterialSample, sampling?: Sampling): ThreeTexture {
+  function sampledTexture(
+    sample: Sample<T> | MaterialSample,
+    sampling?: Sampling | "sky",
+  ): ThreeTexture {
     const owner = "texture" in sample ? sample.texture : sample.target.texture;
-    const limit = anisotropy(owner, sampling?.anisotropy);
+    const limit = sampling === "sky" ? 1 : anisotropy(owner, sampling?.anisotropy);
     if (!sampling && limit === 1) return owner;
     const bindings = (sample.views ??= new Map());
-    const key = sampling
-      ? [
-          sampling.wrapU,
-          sampling.wrapV,
-          sampling.uvScaleX,
-          sampling.uvScaleY,
-          sampling.uvOffsetX,
-          sampling.uvOffsetY,
-          limit,
-        ].join("/")
-      : String(limit);
+    const key =
+      sampling === "sky"
+        ? "sky"
+        : sampling
+          ? [
+              sampling.wrapU,
+              sampling.wrapV,
+              sampling.uvScaleX,
+              sampling.uvScaleY,
+              sampling.uvOffsetX,
+              sampling.uvOffsetY,
+              sampling.channel ?? 0,
+              limit,
+            ].join("/")
+          : String(limit);
     const prior = bindings.get(key);
     if (prior) {
       prior.used = true;
@@ -1000,7 +1311,15 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     }
     const texture = sampleView(owner);
     texture.anisotropy = limit;
-    if (sampling) {
+    if (sampling === "sky") {
+      // Keep the native image and any material samplers. The sky owns only its wrap and filtering.
+      texture.mapping = EquirectangularReflectionMapping;
+      texture.wrapS = RepeatWrapping;
+      texture.magFilter = LinearFilter;
+      texture.minFilter =
+        owner.generateMipmaps || owner.mipmaps.length > 1 ? LinearMipmapLinearFilter : LinearFilter;
+    } else if (sampling) {
+      texture.channel = sampling.channel ?? 0;
       texture.wrapS = wraps[sampling.wrapU];
       texture.wrapT = wraps[sampling.wrapV];
       texture.repeat.set(sampling.uvScaleX, sampling.uvScaleY);
@@ -1015,6 +1334,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       dispose() {
         bindings.delete(key);
         views.delete(texture);
+        if (sampling === "sky") environments.release(texture);
         binding.dispose();
         texture.dispose();
         texture.sourceTexture = null;
@@ -1028,6 +1348,16 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     return texture;
   }
 
+  function materialPanorama(source: TextureSource, role: "sky" | "environment") {
+    const sample = materialSample(source);
+    const map =
+      sample.texture.mapping === EquirectangularReflectionMapping
+        ? sample.texture
+        : sampledTexture(sample, "sky");
+    activeDiagnostic(pixi)?.read(source);
+    return role === "sky" ? map : environments.filter(map);
+  }
+
   function releaseVersion(sample: Sample<T> | MaterialSample) {
     if (--sample.references > 0) {
       if (sample.state === "retired" && sample.ledgerId !== undefined) {
@@ -1038,25 +1368,15 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     if (sample.views) for (const view of sample.views.values()) view.dispose();
     if ("texture" in sample) {
       versions.delete(sample.texture);
+      environments.release(sample.texture);
       if (sample.ledgerId !== undefined) ledger?.release(sample.ledgerId);
       sample.texture.dispose();
-      sample.texture.image.data = null;
+      if (sample.texture instanceof CompressedTexture) sample.texture.mipmaps = [];
+      else sample.texture.image.data = null;
       return;
     }
     versions.delete(sample.target.texture);
-    if (sample.environmentId !== undefined) ledger?.release(sample.environmentId);
-    const environment = environments.get(sample);
-    if (environment) {
-      environments.delete(sample);
-      environment.dispose();
-    }
-    if (filter && !environments.size) {
-      filter.dispose();
-      filter = undefined;
-      filterBytes = 0;
-      if (filterId !== undefined) ledger?.release(filterId);
-      filterId = undefined;
-    }
+    environments.release(sample.target.texture);
     const { target, producer, map } = sample;
     const active = map.get(producer);
     if (
@@ -1072,24 +1392,6 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       producer.once("destroy", dropFree).once("update", dropFree);
       if (sample.ledgerId !== undefined) ledger?.reuse(sample.ledgerId);
     } else dropTarget(target);
-  }
-
-  function prefilter(sample: Sample<T>) {
-    enter();
-    try {
-      filter ??= transfer.createFilter();
-      const result = filter.fromEquirectangular(sample.target.texture, environments.get(sample));
-      environments.set(sample, result);
-      const bytes = cubeBytes(result.width);
-      if (filterId !== undefined && filterBytes !== bytes) {
-        ledger?.release(filterId);
-        filterId = undefined;
-      }
-      filterBytes = bytes;
-      trackSample(sample);
-    } finally {
-      leave();
-    }
   }
 
   function borrow(input: Texture) {
@@ -1149,8 +1451,40 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
 
   return {
     backend: webGPU ? "webgpu" : "webgl2",
+    profile: spatialProfile,
+    get allowHdr() {
+      return allowHdr;
+    },
+    set allowHdr(value: boolean) {
+      allowHdr = value;
+    },
+    get shadingTier() {
+      return quality ?? pickQuality(caps());
+    },
     setQuality,
     bindSky,
+    physicalSky(request) {
+      if (!physical) {
+        let volumeSupport: boolean | undefined;
+        physical = new PhysicalSkies(environmentPipeline(), environments, {
+          webGPU,
+          enter,
+          leave,
+          halfFloat: caps().halfFloatTargets,
+          get volumeSupport() {
+            return (volumeSupport ??= transfer.supportsAerialVolume?.() ?? false);
+          },
+        });
+        physical.backfill(ledger);
+      }
+      return physical.prepare(request);
+    },
+    releasePhysicalSky(camera) {
+      physical?.release(camera);
+    },
+    reflectionProbe(source) {
+      return environments.probe(source, Target, environmentPipeline());
+    },
     uploadModelTexture: uploadTexture,
     bindModelTextures(resources) {
       for (const texture of resources) {
@@ -1179,11 +1513,22 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       scratch.attachLedger(nextLedger);
       this.backfillResources?.();
     },
+    resetExposure(key) {
+      const picture = pictures.get(key);
+      if (picture) picture.ev = undefined;
+    },
     backfillResources() {
       scratch.backfill();
+      environments.backfill(ledger);
+      physical?.backfill(ledger);
       lightBuffers?.backfill(ledger);
+      areaLights?.track(ledger);
+      debugViews?.track(ledger);
       for (const target of converted) trackTexture(target);
       for (const picture of pictures.values()) trackPicture(picture);
+      if (ledger?.tracking) {
+        for (const slots of planars.values()) slots.track(ledger);
+      }
       for (const sample of versions.values()) {
         trackSample(sample);
         if (!ledger?.tracking || sample.ledgerId === undefined) continue;
@@ -1197,7 +1542,17 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       }
     },
     createProgram: transfer.createProgram,
+    createPlane: transfer.createPlane,
     validateMaterialTexture,
+    prepareMaterialReplacement(previous, next) {
+      const material = materials.get(previous.source);
+      for (const role of materialRoles) if (material?.[role]) materialSample(next.source, role);
+      const old = regionRefs.get(previous)?.input ?? previous;
+      for (const role of ["color", "premultiplied", "data"] as const)
+        if (inputs[role].has(old) || mipTargets[role].has(old))
+          this.sample(next, role === "premultiplied" ? associatedRole(next.source) : role);
+      if (inputs.environment.has(old)) this.sample(next, "environment");
+    },
     viewMaterial: transfer.viewMaterial,
     copyLightLayout: transfer.copyLightLayout,
     retireLighting: transfer.retireLighting,
@@ -1220,8 +1575,19 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     get available() {
       return transfer.available;
     },
+    get crowd() {
+      return transfer.crowd;
+    },
     get renderer() {
       return transfer.renderer;
+    },
+    releaseDebugViews() {
+      debugViews?.dispose(ledger);
+      debugViews = undefined;
+    },
+    caps() {
+      const { limits: _limits, ...hardware } = caps();
+      return hardware;
     },
     remainingFragmentSlots(textures, samplers) {
       if ("gpu" in pixi) {
@@ -1242,10 +1608,15 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       if (!picture) throw new Error("Lighting view was released");
       enter();
       try {
-        return readLinearPixel(transfer.renderer, picture.linear, x, y).then((color) => {
-          if (pictures.get(key) !== picture) throw new Error("Lighting view was replaced");
-          return color;
-        });
+        picture.readers++;
+        return readLinearPixel(transfer.renderer, picture.linear, x, y)
+          .then((color) => {
+            if (pictures.get(key) !== picture) throw new Error("Lighting view was replaced");
+            return color;
+          })
+          .finally(() => {
+            picture.readers--;
+          });
       } finally {
         leave();
       }
@@ -1253,36 +1624,58 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     viewTargetInfo(key) {
       const picture = pictures.get(key);
       if (!picture) return undefined;
+      const slots = planars.get(key);
+      const { linear, wboit, opaque, destinationResolve } = picture;
+      const linearColor = bytesOf(linear.texture);
+      const destination = destinationResolve ? bytesOf(destinationResolve.texture) : 0;
+      const pyramid = opaque?.pyramid?.bytes ?? 0;
+      const captureBytes = opaque ? snapshotBytes(opaque) : 0;
+      const weightedColor = wboit?.target.samples ? wboit.colorBytes : 0;
       return {
-        bytes: pictureBytes(picture),
+        bytes: pictureBytes(picture) + (slots?.bytes ?? 0),
+        occlusion: picture.occlusion,
+        targets: {
+          wboit: wboit?.bytes ?? 0,
+          destination,
+          opaque: captureBytes - pyramid,
+          pyramid,
+          hiz: picture.hiz?.bytes ?? 0,
+          ssr: picture.reflections?.bytes ?? 0,
+          planar: slots?.mirrorBytes ?? 0,
+          ripples: picture.ripples?.bytes ?? 0,
+          ssil: picture.indirect?.bytes ?? 0,
+          subsurface: picture.scattering?.bytes ?? 0,
+          surface:
+            (picture.surface?.bytes ?? 0) +
+            (picture.contact?.bytes ?? 0) +
+            (slots?.contactBytes ?? 0),
+          optics: (picture.optics?.bytes ?? 0) + (picture.meter?.bytes ?? 0),
+        },
         depthBytes:
           linearDepthBytes(picture.linear) +
           (picture.surface ? bytesOf(picture.surface.target.depthTexture!) : 0) +
-          (picture.reflections?.depth.bytes ?? 0) +
+          (picture.contact ? bytesOf(picture.contact.target.depthTexture!) : 0) +
+          (picture.hiz?.bytes ?? 0) +
+          (slots?.depthBytes ?? 0) +
+          (picture.scattering?.depthBytes ?? 0) +
           (picture.outlines?.depthBytes ?? 0) +
           (picture.opaque?.target.depthTexture ? bytesOf(picture.opaque.target.depthTexture) : 0),
-        opaqueResolves: picture.opaque?.resolves ?? 0,
-        resolveBytes: picture.linear.samples
-          ? picture.linear.width *
-            picture.linear.height *
-            (picture.linear.texture.type === HalfFloatType ? 8 : 4)
-          : 0,
-        multisampleBytes:
-          picture.linear.width *
-          picture.linear.height *
-          picture.linear.samples *
-          (picture.linear.texture.type === HalfFloatType ? 8 : 4),
+        resolves: picture.linear.samples ? picture.resolves : 0,
+        captureBytes,
+        resolveBytes: linear.samples ? linearColor + destination + weightedColor : 0,
+        multisampleBytes: (linearColor + weightedColor) * linear.samples,
         hdr: picture.linear.texture.type === HalfFloatType,
         samples: Math.max(1, picture.linear.samples || 1),
       };
     },
     ownsTexture: (texture) => versions.has(texture),
     textureCosts() {
-      let textureBytes = 0;
+      let textureBytes = areaLights?.bytes ?? 0;
       let mipBytes = 0;
-      let environmentBytes = filterBytes;
-      for (const cube of environments.values())
-        environmentBytes += cubeBytes(cube.width, cube.texture.mipmaps.length);
+      let scratchBytes = scratch.transientBytes;
+      for (const { opaque } of pictures.values())
+        if (opaque?.pyramid) scratchBytes += bytesOf(opaque.pyramid.scratch.texture);
+      const environmentBytes = environments.bytes;
       let conversion = 0;
       let retiredBytes = 0;
       for (const target of converted) conversion += conversionBytes(target);
@@ -1290,7 +1683,11 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         if ("texture" in sample) {
           const bytes = bytesOf(sample.texture);
           textureBytes += bytes;
-          mipBytes += bytes - sample.texture.image.data!.byteLength;
+          mipBytes +=
+            bytes -
+            (sample.texture instanceof CompressedTexture
+              ? sample.texture.mipmaps[0]!.data.byteLength
+              : sample.texture.image.data!.byteLength);
           if (sample.state === "retired") retiredBytes += bytes;
         } else if (sample.state === "retired" && converted.has(sample.target))
           retiredBytes += conversionBytes(sample.target);
@@ -1298,20 +1695,23 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       return {
         textureBytes,
         mipBytes,
-        scratchBytes: scratch.transientBytes,
+        scratchBytes,
         environmentBytes,
         conversionBytes: conversion,
         retiredBytes,
       };
     },
     targetBytes() {
-      let bytes = scratch.transientBytes + filterBytes + (transfer.volumes?.bytes() ?? 0);
-      for (const cube of environments.values()) {
-        bytes += cubeBytes(cube.width, cube.texture.mipmaps.length);
-      }
+      let bytes =
+        scratch.transientBytes +
+        environments.bytes +
+        (physical?.bytes ?? 0) +
+        (transfer.volumes?.bytes() ?? 0) +
+        (debugViews?.targetBytes ?? 0);
       for (const picture of pictures.values()) {
         bytes += pictureBytes(picture);
       }
+      for (const slots of planars.values()) bytes += slots.bytes;
       for (const target of converted) bytes += conversionBytes(target);
       return bytes;
     },
@@ -1348,65 +1748,145 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         releaseVersion(sample);
       };
     },
+    prepareViews,
     beginFrame(seconds, tier) {
+      environments.beginFrame();
       for (const view of views.values()) {
         if (!view.used && !view.readers) view.dispose();
         else view.used = false;
       }
       scratch.endFrame();
-      captures = scenePasses = 0;
-      setQuality(tier ?? pickQuality(caps()));
       transfer.beginFrame(seconds);
-      transfer.volumes?.beginFrame();
+      prepareViews(tier ?? pickQuality(caps()));
     },
     beginView() {
       // Screenshots skip beginFrame, and spatial reads can precede Pixi's first prerender.
       pixi.gc.now = performance.now();
     },
-    sampling,
-    compile(scene, camera, key, size, tier, linearOutput) {
+    sampleCount,
+    compile(scene, camera, key, size, tier, linearOutput, current = () => true, requested) {
       const { renderer } = transfer;
-      const local = Atmosphere.prepare(scene);
-      enter();
-      try {
-        local?.bind(camera);
-        // Match the linear attachment used by the preparation draw. WebGL keys
-        // the canvas and offscreen color spaces separately, WebGPU also keys formats.
-        const { linearHdr } = qualityRenderProfile(tier, caps().halfFloatTargets, "3d");
-        const picture = pictureFor(key, size, size, sampling(scene), linearHdr, linearOutput);
-        transfer.bind(picture.linear);
-        if ("extensions" in renderer && !renderer.extensions.has("KHR_parallel_shader_compile")) {
-          renderer.compile(scene, camera);
-          return;
+      const shadows = renderer.shadowMap.enabled;
+      const { linearHdr } = spatialProfile(tier);
+      const picture = pictureFor(
+        key,
+        size,
+        size,
+        sampleCount(requested, tier),
+        linearHdr,
+        linearOutput,
+      );
+      const submit = <Result>(compile: () => Result) => {
+        const local = Atmosphere.prepare(scene);
+        const previous = renderer.shadowMap.enabled;
+        enter();
+        try {
+          renderer.shadowMap.enabled = shadows;
+          prepareAreaTables(scene);
+          local?.bind(camera);
+          transfer.bind(picture.linear);
+          return compile();
+        } finally {
+          renderer.shadowMap.enabled = previous;
+          local?.restore();
+          leave();
         }
-        return renderer.compileAsync(scene, camera);
-      } finally {
-        // WebGL compileAsync gathers the lights before waiting for native links.
-        local?.restore();
-        leave();
+      };
+      if ("extensions" in renderer) return warmupGL(renderer, scene, camera, current, submit);
+      return submit(() => renderer.compileAsync(scene, camera));
+    },
+    drawPlanars(spatial, view, key, width, height) {
+      const tier = quality ?? pickQuality(caps());
+      const { linearHdr } = spatialProfile(tier);
+      const views = linearHdr ? spatial.planarViews(view, key.destination) : undefined;
+      if (!views?.length) return releasePlanars(key);
+      let slots = planars.get(key);
+      if (!slots) planars.set(key, (slots = new PlanarTargets<T>()));
+      const diagnostic = activeDiagnostic(pixi);
+      const start = diagnostic?.timestampSlot();
+      try {
+        slots.update(
+          Target,
+          width,
+          height,
+          views,
+          (pass, slot) => {
+            const { target } = slot;
+            const { scene, camera, programs, softParticles, transmissive, terrainContact } =
+              spatial.preparePlanar(pass, key.destination, target.width, target.height);
+            const local = Atmosphere.localLights(scene);
+            const { renderer } = transfer;
+            const shadows = lightingView(scene)?.shadows;
+            let detachSky;
+            let atlasSamplers;
+            const hidden = new Set<Material | Mesh>();
+            enter();
+            try {
+              prepareAreaTables(scene);
+              local?.bind(camera);
+              renderer.setClearColor(view.clearColor, 1);
+              // Scene readers need a completed opaque image. A secondary view never samples its own write.
+              for (const program of programs) {
+                if (program.shader.spatial.color || program.shader.spatial.depth) {
+                  if (program.material.visible) hidden.add(program.material);
+                } else program.bind(camera, target.width, target.height);
+              }
+              if (softParticles) for (const bind of softParticles) bind(camera);
+              if (transmissive)
+                for (const material of transmissive) if (material.visible) hidden.add(material);
+              for (const reader of destinationReaders(scene, camera)) hidden.add(reader);
+              for (const reader of hidden) reader.visible = false;
+              drawContact(slot, terrainContact, scene, camera, target.width, target.height);
+              shadows?.render(renderer, transfer.shadowBlit);
+              if (!webGPU && shadows?.pcss) {
+                shadows.active.bindSamplers();
+                atlasSamplers = shadows.active;
+              }
+              detachSky = bindSky(scene, camera, target.width, target.height);
+              transfer.bind(target);
+              renderer.render(scene, camera);
+            } finally {
+              for (const reader of hidden) reader.visible = true;
+              if (terrainContact) terrainContact.target = undefined;
+              atlasSamplers?.unbindSamplers();
+              detachSky?.();
+              local?.restore();
+              leave();
+            }
+          },
+          ledger,
+        );
+        diagnostic?.recordStage("planarReflection", start);
+      } catch (error) {
+        release(key);
+        throw error;
       }
     },
     draw(scene, camera, key, width, height, options) {
       const tier = options.quality ?? quality ?? pickQuality(caps());
-      const profile = qualityRenderProfile(tier, caps().halfFloatTargets, "3d");
-      const output = options.sampling ?? sampling(scene);
+      const profile = spatialProfile(tier);
       // Retain the view's admission decision even if removing an overlay changes the targets.
       const screenshot = options.pass === "screenshot";
       const source = screenshot ? pictures.get(options.inspectionOf ?? key) : undefined;
       const displayed = source?.opaqueFrame;
       const replay = screenshot && displayed?.frame === options.frame ? displayed : undefined;
+      const stencil =
+        !!options.stencil || !!options.scattering?.size || !!options.silhouettes?.size;
       const picture = pictureFor(
         key,
         width,
         height,
-        output,
+        sampleCount(options.samples, tier, stencil),
         profile.linearHdr,
         options.linearOutput,
+        stencil,
       );
       const local = Atmosphere.localLights(scene, !!options.roots);
       enter();
       let detachSky;
+      let atlasSamplers;
       try {
+        prepareAreaTables(scene);
         if (!webGPU && !lightBuffers) {
           lightBuffers = LocalLightBuffers.for(transfer.renderer as WebGLRenderer);
           lightBuffers.backfill(ledger);
@@ -1420,9 +1900,20 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
               : options.reflections
             : undefined;
         let programs = options.programs;
+        let indirect = screenshot ? replay?.indirect : options.indirect;
         let softParticles = options.softParticles;
-        let volume = transfer.volumes?.select(camera, options.view);
+        let transmissive = options.transmissive?.size ? options.transmissive : undefined;
+        let water = options.planes?.some((plane) => plane.water);
+        const compute = options.pass === "variant" ? undefined : transfer.particleCompute;
+        let volume =
+          options.pass === "variant" ? undefined : transfer.volumes?.select(camera, options.view);
         skippedSceneInputs.length = 0;
+        if (indirect && (tier !== "high" || !caps().halfFloatTargets)) {
+          skippedSceneInputs.push("ssil");
+          indirect = undefined;
+        }
+        if (options.view?.transparency === "wboit" && !supportsWboit(caps(), profile.linearHdr))
+          skippedSceneInputs.push("wboit");
         // Preparation visits each shader independently. At runtime only consumers
         // of an unavailable view input yield, while the base scene still draws.
         if (
@@ -1433,10 +1924,23 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
             skippedSceneInputs.push("ssr");
             reflection = undefined;
           }
+          if (indirect) {
+            skippedSceneInputs.push("ssil");
+            indirect = undefined;
+          }
           if (softParticles) {
             skippedSceneInputs.push("softParticles");
             for (const bind of softParticles) bind(camera);
             softParticles = undefined;
+          }
+          if (transmissive) {
+            skippedSceneInputs.push("transmission");
+            for (const material of transmissive) material.visible = false;
+            transmissive = undefined;
+          }
+          if (water) {
+            skippedSceneInputs.push("water");
+            water = false;
           }
           if (volume) {
             skippedSceneInputs.push("volume");
@@ -1450,36 +1954,61 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
           });
         }
         const depth =
-          !!softParticles || !!volume || !!programs?.some(({ shader }) => shader.spatial.depth);
-        const color = !!reflection || !!programs?.some(({ shader }) => shader.spatial.color);
+          !!water ||
+          !!softParticles ||
+          !!volume ||
+          !!programs?.some(({ shader }) => shader.spatial.depth);
+        const filtered =
+          !!water ||
+          !!transmissive ||
+          !!indirect ||
+          programs?.some(({ shader }) => shader.spatial.colorLod);
+        const filter: OpaqueFilter =
+          filtered && (width > 1 || height > 1) ? "filtered" : reflection ? "hardware" : "none";
+        const color =
+          !!filtered || !!reflection || !!programs?.some(({ shader }) => shader.spatial.color);
         if (picture.reflections && !reflection) {
           picture.reflections.dispose(ledger);
           picture.reflections = undefined;
+        }
+        if (picture.indirect && !indirect) {
+          picture.indirect.dispose(ledger);
+          picture.indirect = undefined;
         }
         if (
           picture.opaque &&
           (picture.opaque.color !== color ||
             !!picture.opaque.target.depthTexture !== depth ||
-            !!picture.opaque.target.texture?.generateMipmaps !== !!reflection)
+            picture.opaque.filter !== filter)
         ) {
-          if (picture.opaqueId !== undefined) {
-            ledger?.release(picture.opaqueId);
-            picture.opaqueId = undefined;
-          }
-          picture.opaque.target.dispose();
-          picture.opaque = undefined;
-          picture.opaqueFrame = undefined;
+          releaseSnapshot(picture);
         }
         if ((color || depth) && !picture.opaque) {
-          picture.opaque = transfer.createSnapshot(picture.linear, color, depth, !!reflection);
+          picture.opaque = transfer.createSnapshot(picture.linear, color, depth, filter);
           trackPicture(picture);
         }
         const opaque = picture.opaque;
+        if (!screenshot && !options.planes?.some((plane) => plane.settings)) releasePlanars(key);
         // Reuse a clean display snapshot, replacing one that contained viewport helpers.
         const reuse = !!replay && replay === picture.opaqueFrame && !replay.helpers;
-        const renderer = opaque && (reflection || !reuse) ? opaque : transfer.renderer;
+        const renderer = transfer.renderer;
+        const weighted = options.weighted?.size ? options.weighted : undefined;
+        if (weighted && !picture.wboit) {
+          picture.wboit = weightedTarget(Target, picture.linear, webGPU);
+          if (webGPU) {
+            // r188 initializes each target's depth on first use, even with autoClearDepth off.
+            // Do that before the opaque pass populates the shared attachment.
+            transfer.bind(picture.wboit.target);
+            renderer.clearDepth();
+            transfer.bind(picture.linear);
+          }
+          trackPicture(picture);
+        } else if (!weighted && picture.wboit) releaseWeighted(picture);
         if (softParticles)
           for (const bind of softParticles) bind(camera, opaque!.target.depthTexture!);
+        if (transmissive)
+          for (const material of transmissive)
+            transmissionInputs.get(material)!(opaque!.target.texture, opaqueMaxLod(width, height));
         if (programs)
           for (const program of programs)
             program.bind(
@@ -1488,23 +2017,42 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
               height,
               program.material.transparent ? opaque?.target : undefined,
             );
+        drawContact(picture, options.terrainContact, scene, camera, width, height);
         const lighting = options.surface || undefined;
         const canUseSurface =
           !!lighting ||
+          !!indirect ||
           !!reflection ||
           !options.view ||
           (screenshot
             ? source?.surfaceFrame === options.frame
             : scenePasses < effectLimits[tier].scenePasses);
         const edges = canUseSurface ? options.edgeShadows : undefined;
+        const ink = canUseSurface ? options.ink : undefined;
+        if (options.ink && !ink) skippedSceneInputs.push("ink");
         const multisampled = picture.linear.samples > 1;
+        const needsDepth = options.entries?.some((entry) =>
+          entry.shader.post!.reads.includes("depth"),
+        );
+        if (needsDepth && multisampled && !canUseSurface)
+          throw new Error(
+            "[render-pixi] camera " +
+              options.view?.camera +
+              ": no scene-input slot for PostShader depth",
+          );
         const focus = !!options.post?.dof && (!multisampled || canUseSurface);
         if (options.post?.dof && !focus) skippedSceneInputs.push("dof");
         const requested = options.inspectionOf ? undefined : options.outlines;
         const outlines = !multisampled || canUseSurface ? requested : undefined;
         if (requested && !outlines) skippedSceneInputs.push("outlines");
         const needSurface =
-          !!lighting || !!reflection || !!edges?.size || ((focus || !!outlines) && multisampled);
+          !!options.debug ||
+          !!indirect ||
+          !!lighting ||
+          !!reflection ||
+          !!edges?.size ||
+          !!ink ||
+          ((focus || !!outlines || needsDepth) && multisampled);
         if (picture.outlines && (!outlines || picture.outlines.flood !== outlines.jump > 1)) {
           picture.outlines.dispose(ledger);
           picture.outlines = undefined;
@@ -1513,7 +2061,8 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         if (
           picture.surface &&
           ((!needSurface && !edges) ||
-            !!picture.surface.target.textures[1] !== !!edges ||
+            picture.surface.edgeShadows !== !!edges ||
+            !!picture.surface.albedo !== !!indirect ||
             !!picture.surface.mask !== !!lighting ||
             !!picture.surface.horizons !== !!lighting?.aoStrength)
         ) {
@@ -1521,6 +2070,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
           picture.surface = undefined;
           picture.surfaceFrame = undefined;
         }
+        const diagnostic = options.view && activeDiagnostic(pixi);
         if (needSurface) {
           const surface = (picture.surface ??= new SurfaceTargets(
             Target,
@@ -1529,65 +2079,159 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
             camera.reversedDepth,
             lighting,
             !!edges,
+            !!indirect,
           ));
           trackPicture(picture);
           if (!screenshot || picture.surfaceFrame !== options.frame) {
+            const prepass = diagnostic?.timestampSlot();
             geometry ??= new SurfaceGeometry(transfer.createSurface());
             transfer.bind(surface.target);
             // An editor override belongs to the color pass, just like its helper roots.
             const override = scene.overrideMaterial;
             scene.overrideMaterial = null;
             try {
-              geometry.render(transfer.renderer, scene, camera, options.roots, edges);
+              geometry.render(transfer.renderer, scene, camera, options.roots, edges, !!indirect);
             } finally {
               scene.overrideMaterial = override;
             }
-            if (lighting) geometry.shade(surface, camera, lighting);
+            diagnostic?.recordStage("depthNormalPrepass", prepass);
+            if (lighting) {
+              const shade = diagnostic?.timestampSlot();
+              geometry.shade(surface, camera, lighting);
+              diagnostic?.recordStage("gtaoSsil", shade);
+            }
             picture.surfaceFrame = options.frame;
           }
           if (lighting) lighting.visibility = surface.mask!.texture;
           if (options.view && !screenshot) scenePasses++;
         }
-        let composite: OpaqueComposite | undefined;
+        const nearest =
+          !!reflection ||
+          (water && options.planes?.some((plane) => plane.water && plane.water.turbidity > 0));
+        const draws = !screenshot && !scene.overrideMaterial ? options.occlusionDraws : undefined;
+        if (!webGPU && !screenshot) {
+          if (draws) picture.software ??= transfer.createSoftwareOcclusion!();
+          else picture.software = undefined;
+        }
+        picture.occlusion = undefined;
+        let culling: GpuOcclusion<T> | undefined;
+        if (draws && webGPU && tier !== "low" && (width > 1 || height > 1)) {
+          const pass = (picture.culling ??= transfer.createOcclusion!());
+          pass.batches.collect(draws, camera);
+          if (pass.batches.rows.length) culling = pass;
+        }
+        if (!culling && !screenshot && picture.culling) {
+          picture.culling.dispose(ledger);
+          picture.culling = undefined;
+        }
+        const channels = picture.culling
+          ? nearest
+            ? "both"
+            : "farthest"
+          : nearest
+            ? "nearest"
+            : undefined;
+        if (picture.hiz && picture.hiz.channels !== channels) {
+          picture.hiz.dispose(ledger);
+          picture.hiz = undefined;
+        }
+        if (channels && !picture.hiz && (width > 1 || height > 1)) {
+          depthReducer ??= transfer.createDepthReducer();
+          picture.hiz = new DepthPyramid(Target, width, height, depthReducer.type, channels);
+          trackPicture(picture);
+        }
+        const pairedSurface =
+          culling && reflection ? picture.surface!.target.depthTexture! : undefined;
+        let composite: (() => void) | undefined;
         if ((typeof ENGINE_SPATIAL_SSR === "undefined" || ENGINE_SPATIAL_SSR) && reflection) {
           const pipeline = (reflections ??= transfer.createReflections!());
-          const targets = (picture.reflections ??= new ReflectionTargets(
-            Target,
-            width,
-            height,
-            pipeline.type,
-          ));
+          const targets = (picture.reflections ??= new ReflectionTargets(Target, width, height));
           trackPicture(picture);
           const surface = picture.surface!.target;
           const linear = picture.linear;
-          pipeline.uniforms.set(camera, scene, reflection, targets.depth.levels.length);
-          composite = {
-            reuse,
-            draw() {
-              if (!reuse) {
-                targets.depth.build(pipeline, surface.depthTexture!, camera.reversedDepth);
-                pipeline.trace(targets, surface, opaque!.target.texture);
-              }
-              pipeline.resolve(
-                linear,
-                surface,
-                targets.trace.texture,
-                opaque!.target.texture,
-                scene.environment,
-              );
-            },
+          const hiz = picture.hiz!;
+          pipeline.uniforms.set(camera, scene, reflection, hiz.levels.length);
+          composite = () => {
+            if (!reuse) pipeline.trace(targets.trace, hiz, surface, opaque!.target.texture);
+            pipeline.resolve(
+              linear,
+              surface,
+              targets.trace.texture,
+              opaque!.target.texture,
+              scene.environment,
+            );
           };
         }
-        if (!webGPU) lightingView(scene)?.shadows?.renderGL(transfer.renderer as WebGLRenderer);
+        const lights = lightingView(scene);
+        const shadows = lights?.shadows;
+        if (shadows) {
+          const start = diagnostic?.timestampSlot();
+          shadows.render(transfer.renderer, transfer.shadowBlit);
+          diagnostic?.recordStage("shadowAtlas", start, lights.diagnostic?.cost);
+          if (!webGPU && shadows.pcss) {
+            shadows.active.bindSamplers();
+            atlasSamplers = shadows.active;
+          }
+        }
+        if (options.scattering?.size && !scene.overrideMaterial) {
+          const start = diagnostic?.timestampSlot();
+          const targets = (picture.scattering ??= new ScatteringTargets(Target, width, height));
+          trackPicture(picture);
+          scatterPass ??= transfer.createScattering();
+          transfer.bind(targets.source);
+          scatterPass.render(renderer, scene, camera, targets, options.scattering, options.roots);
+          diagnostic?.recordStage("subsurface", start);
+        } else if (picture.scattering) {
+          picture.scattering.dispose(ledger);
+          picture.scattering = undefined;
+        }
+        if (!screenshot) {
+          if (water && tier !== "low" && options.planes?.some((plane) => plane.water?.ripples)) {
+            if (caps().halfFloatTargets) {
+              const start = diagnostic?.timestampSlot();
+              const targets = (picture.ripples ??= new RippleTargets<T>());
+              ripplePass ??= transfer.createRipples();
+              targets.update(Target, ripplePass, options.planes, camera, options.view, ledger);
+              diagnostic?.recordStage("waterRipples", start);
+            } else skippedSceneInputs.push("waterRipples");
+          } else if (picture.ripples) {
+            picture.ripples.dispose(ledger);
+            picture.ripples = undefined;
+          }
+        }
+        const waterView = water
+          ? {
+              opaque: opaque!.target,
+              multisampled,
+              hiz: picture.hiz,
+              reflection,
+              surface: picture.surface?.target.texture,
+              ripples: (source ?? picture).ripples,
+            }
+          : undefined;
+        if (options.planes) {
+          const slots = planars.get(options.inspectionOf ?? key);
+          for (const plane of options.planes) plane.bind(slots, camera, scene, waterView);
+        }
         detachSky = bindSky(scene, camera, width, height);
+        picture.resolves = 1;
+        const readers = destinationReaders(scene, camera);
+        if (readers.length && !picture.destinationResolve) {
+          picture.destinationResolve = transfer.createDestination(picture.linear);
+          trackPicture(picture);
+        } else if (!readers.length && picture.destinationResolve) releaseDestination(picture);
         transfer.bind(picture.linear);
         const reset =
-          picture.destination &&
-          bindDestination(output.readers, picture.destination, picture.linear);
+          picture.destinationResolve &&
+          bindDestination(readers, picture.destinationResolve, picture.linear);
+        const restoreApertures = options.stencil ? transfer.bindApertures?.() : undefined;
         try {
-          if (volume) transfer.volumes!.draw(scene, opaque!.target.depthTexture!);
-          transfer.particleCompute?.draw(scene, camera, options.view);
-          const diagnostic = options.view && activeDiagnostic(pixi);
+          if (volume) transfer.volumes!.draw(scene, camera, opaque!.target.depthTexture!);
+          if (compute) {
+            const start = diagnostic?.timestampSlot();
+            compute.draw(scene, camera, options.view, diagnostic);
+            diagnostic?.recordStage("particles", start);
+          }
           if (diagnostic?.lighting) {
             const capture = lightingView(scene)?.diagnostic;
             if (capture) {
@@ -1595,37 +2239,145 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
               if (options.pass === "overlay") capture.report.overlay = true;
             }
           }
+          const colorStart = diagnostic?.timestampSlot();
+          if (draws && picture.software)
+            picture.occlusion = picture.software.select(draws, camera, width, height, !!diagnostic);
+          const split = !!culling || !!weighted || !!opaque?.split;
+          const afterOpaque = () => {
+            if (split) diagnostic?.recordStage("opaque", colorStart);
+            if (opaque && !reuse) picture.resolves += opaque.copy(split);
+            if (
+              (typeof ENGINE_SPATIAL_SSIL === "undefined" ||
+                ENGINE_SPATIAL_SSIL ||
+                ENGINE_RENDER_DEBUG) &&
+              indirect
+            ) {
+              const start = diagnostic?.timestampSlot();
+              const targets = (picture.indirect ??= new IndirectTargets(Target, width, height));
+              trackPicture(picture);
+              const pipeline = (indirectPipeline ??= transfer.createIndirect!());
+              pipeline.uniforms.set(camera, indirect, opaqueMaxLod(width, height));
+              pipeline.draw(
+                targets,
+                picture.surface!,
+                opaque!.target.texture,
+                picture.linear,
+                reuse,
+              );
+              picture.resolves++;
+              diagnostic?.recordStage("gtaoSsil", start);
+            }
+            if (nearest && picture.hiz) {
+              const start = diagnostic?.timestampSlot();
+              if (!reuse && !pairedSurface) {
+                const source = reflection ? picture.surface!.target : opaque!.target;
+                picture.hiz.build(depthReducer!, source.depthTexture!, camera.reversedDepth);
+                transfer.bind(picture.linear);
+              }
+              if (composite) {
+                composite();
+                picture.resolves++;
+              }
+              diagnostic?.recordStage("hizSsr", start);
+            }
+          };
+          const draw = () => {
+            if (split) {
+              const extra = transfer.renderSplit(
+                scene,
+                camera,
+                picture.linear,
+                afterOpaque,
+                weighted && { target: picture.wboit!.target, materials: weighted },
+                culling &&
+                  (() => {
+                    picture.occlusion = culling.render(
+                      scene,
+                      camera,
+                      picture.linear,
+                      picture.hiz!,
+                      depthReducer!,
+                      ledger,
+                      diagnostic,
+                      pairedSurface,
+                    );
+                  }),
+              );
+              picture.resolves += extra;
+              return !!opaque;
+            }
+            if (opaque && (composite || indirect || !reuse))
+              return captureBeforeTransparency(
+                renderer,
+                picture.linear,
+                scene,
+                camera,
+                afterOpaque,
+                !!composite || !!indirect,
+              );
+            renderer.render(scene, camera);
+            return false;
+          };
           const captured = diagnostic
-            ? drawTracked(renderer, scene, camera, diagnostic, options.surfaces, composite)
-            : renderer.render(scene, camera, composite);
+            ? drawTracked(draw, scene, camera, diagnostic, options.surfaces)
+            : draw();
+          if (!split) diagnostic?.recordStage("opaque", colorStart);
           if (captured === true) {
             picture.opaqueFrame =
               options.frame === undefined
                 ? undefined
-                : { frame: options.frame, helpers: options.pass === "overlay", reflection };
+                : {
+                    frame: options.frame,
+                    helpers: options.pass === "overlay",
+                    reflection,
+                    indirect,
+                  };
             if (!screenshot) {
               captures++;
               if (!needSurface && options.view) scenePasses++;
             }
           }
         } finally {
-          reset?.();
-          transfer.particleCompute?.detach();
+          picture.software?.restore();
+          restoreApertures?.();
+          if (reset) picture.resolves += reset();
+          compute?.detach();
+        }
+        if (options.silhouettes?.size && !scene.overrideMaterial) {
+          geometry ??= new SurfaceGeometry(transfer.createSurface());
+          silhouettes ??= new Silhouettes(geometry.backend);
+          transfer.bind(picture.linear);
+          silhouettes.draw(renderer, camera, options.silhouettes);
+          picture.resolves += 2;
         }
         // Inspection only reads the linear image. Keep its scratch output private.
         if (options.inspectionOf) return Texture.EMPTY;
+        const postStart = diagnostic?.timestampSlot();
         const sceneDepth = multisampled
           ? picture.surface?.target.depthTexture
           : picture.linear.depthTexture;
         const post = options.post;
         const bloom = !!post?.bloom;
+        const meter = profile.linearHdr ? options.meter : undefined;
+        if (meter) {
+          picture.meter ??= (optics ??= transfer.createOptics()).meter();
+          if (!screenshot || !picture.ev)
+            picture.ev = picture.meter.update(
+              picture.linear.texture,
+              meter,
+              options.seconds ?? 0,
+              !picture.ev || !!meter.snap,
+            );
+        } else if (picture.meter) releaseMeter(picture);
         const curve = !!post?.color?.tonemap;
-        if (picture.optics && !picture.optics.matches(tier, focus, bloom, curve)) {
+        const combine = curve || !!meter;
+        const entries = options.entries;
+        if (picture.optics && !picture.optics.matches(tier, focus, bloom, combine, entries)) {
           picture.optics.dispose(ledger);
           picture.optics = undefined;
         }
         let radiance = picture.linear.texture;
-        if (post && (focus || bloom || curve)) {
+        if (post && (focus || bloom || combine || entries)) {
           const targets = (picture.optics ??= new OpticsTargets(
             Target,
             picture.linear,
@@ -1634,7 +2386,8 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
             profile,
             focus,
             bloom,
-            curve,
+            combine,
+            entries,
           ));
           trackPicture(picture);
           radiance = targets.render(
@@ -1644,6 +2397,9 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
             post,
             camera.reversedDepth,
             options.exposure,
+            picture.ev,
+            entries,
+            camera,
           );
         }
         let field: OutlineField | undefined;
@@ -1668,6 +2424,11 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         }
         const outputColor = curve ? { ...options, exposure: 1 } : options;
         const edgeTarget = edges?.size ? picture.surface?.target : undefined;
+        const lines = ink && {
+          settings: ink,
+          surface: picture.surface!.target,
+          inverse: camera.projectionMatrixInverse,
+        };
         if (options.prepareLinearOutput) {
           // WebGPU uses a different material and attachment format. Reuse the prepared scene image.
           const target = new Target(1, 1, {
@@ -1676,24 +2437,46 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
           });
           try {
             transfer.bind(target);
-            transfer.encode(radiance, { ...outputColor, linearOutput: true }, edgeTarget, field);
+            transfer.encode(
+              radiance,
+              { ...outputColor, linearOutput: true },
+              edgeTarget,
+              field,
+              lines,
+            );
           } finally {
             target.dispose();
           }
         }
         transfer.bind(picture.display);
-        transfer.encode(radiance, outputColor, edgeTarget, field);
-        if (!picture.published) {
-          picture.published = transfer.publish(picture.display);
-          trackPicture(picture);
+        transfer.encode(radiance, outputColor, edgeTarget, field, lines);
+        if (options.debug && options.view?.debugView) {
+          debugViews ??= options.debug(transfer.renderer, Target, transfer.bind);
+          debugViews.draw(
+            options.view.debugView,
+            scene,
+            camera,
+            picture.display,
+            picture.surface!.target,
+            picture.linear.texture,
+            picture.reflections?.trace.texture,
+            picture.surface?.horizons && picture.surface.mask?.texture,
+            picture.indirect?.bounce.texture,
+            ledger,
+          );
         }
-        picture.published.update();
-        return picture.published.texture;
+        picture.published ??= transfer.publish(picture.display);
+        diagnostic?.recordStage("postProcess", postStart);
+        return picture.published;
       } catch (error) {
         release(key);
         throw error;
       } finally {
+        if (options.terrainContact) options.terrainContact.target = undefined;
+        if (options.scattering)
+          for (const inputs of options.scattering.values()) inputs.value = null;
         local?.restore();
+        atlasSamplers?.unbindSamplers();
         detachSky?.();
         transfer.volumes?.detach();
         leave();
@@ -1710,6 +2493,23 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       // Pixi RenderTexture.create uses a plain TextureSource with no uploader.
       // A framed view of it is a Texture. Canvas-backed game handles are dynamic.
       const { source } = texture;
+      const chain = spatialAstc.get(source);
+      const panorama = role === "sky" || role === "environment";
+      if (chain) {
+        if (
+          texture.trim ||
+          texture.rotate ||
+          texture.frame.width !== chain.width ||
+          texture.frame.height !== chain.height
+        )
+          throw new Error(`[render-pixi] ${source.label}: spatial ASTC requires a whole image`);
+        if (panorama && chain.transfer === "srgb") return materialPanorama(source, role);
+        if (role !== (chain.transfer === "srgb" ? "color" : "data"))
+          throw new Error(
+            `[render-pixi] ${source.label}: ASTC transfer ${chain.transfer} conflicts with ${role}`,
+          );
+        return sampledTexture(materialSample(source), sampling);
+      }
       if (role === "layers" || role === "bakedShadow") {
         if (source.viewDimension !== "2d-array")
           throw new Error("[render-pixi] the layers input requires a .layers.png texture");
@@ -1717,7 +2517,20 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       }
       if (source.viewDimension === "2d-array")
         throw new Error(`[render-pixi] ${role} requires a 2D texture, received material layers`);
-      if (source.uploadMethodId === "buffer" && source.format === "rgba8unorm-srgb") {
+      if (source.uploadMethodId === "buffer" && source.format === "rgba16float") {
+        if (!panorama)
+          throw new Error(
+            `[render-pixi] ${source.label}: HDR panoramas cannot be sampled as ${role}`,
+          );
+        return materialPanorama(source, role);
+      }
+      const straight = source.uploadMethodId === "buffer" && source.format === "rgba8unorm-srgb";
+      if (role === "weights") {
+        if (!straight) throw new Error("[render-pixi] terrain weights require a .srgba.png map");
+        return sampledTexture(materialSample(source, role), sampling);
+      }
+      if (straight) {
+        if (panorama) return materialPanorama(source, role);
         if (role !== "color")
           throw new Error(
             `[render-pixi] ${role} sampling conflicts with straight sRGB and independent alpha in .srgba.png`,
@@ -1729,7 +2542,6 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       texture = regionOf(texture);
       // One sRGB attachment preserves LDR shadow detail and filters in linear
       // light. Either panorama role may arrive first, including after refresh.
-      const panorama = role === "sky" || role === "environment";
       const mipmapped =
         panorama ||
         ((!dynamic || sampling !== undefined) &&
@@ -1746,17 +2558,12 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       try {
         if (sample.state === "dirty") {
           convert(texture, sample, role);
+          if (panorama) sample.target.texture.needsPMREMUpdate = true;
           publishCoverage(sample.target.texture, dynamic);
           sample.state = "published";
         }
         if (role === "sky") return sample.target.texture;
-        if (role === "environment") {
-          if (sample.state !== "filtered") {
-            prefilter(sample);
-            sample.state = "filtered";
-          }
-          return environments.get(sample)!.texture;
-        }
+        if (role === "environment") return environments.filter(sample.target.texture);
         const binding = sampledTexture(sample, sampling);
         if (!sampling) sample.defaultBinding = true;
         return binding;
@@ -1770,7 +2577,6 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     dispose() {
       restore();
       transfer.particleCompute?.dispose();
-      transfer.volumes?.dispose();
       return transfer.dispose();
     },
   };
@@ -1778,16 +2584,15 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
 
 /** Observe Three's final color pass after layer selection, material checks and frustum culling. */
 function drawTracked(
-  renderer: SpatialDevice["renderer"] | OpaqueSnapshot,
+  draw: () => boolean,
   scene: Scene,
   camera: Camera,
   diagnostic: DiagnosticSession,
   surfaces?: ViewSurfaceCapture,
-  composite?: OpaqueComposite,
 ) {
   const { submissions } = diagnostic;
-  const shadows = diagnostic.lighting && lightingView(scene)?.shadows;
-  if (shadows) shadows.session = diagnostic;
+  const lighting = lightingView(scene);
+  if (lighting) lighting.session = diagnostic;
   const previous = new Map<Mesh, Mesh["onAfterRender"]>();
   try {
     for (const root of scene.children) {
@@ -1796,6 +2601,7 @@ function drawTracked(
       if (
         !surface &&
         !modelInstance &&
+        !(root instanceof Mesh && geometryBatches.has(root)) &&
         (!submissions || (world !== submissions.world && !particles))
       )
         continue;
@@ -1805,8 +2611,19 @@ function drawTracked(
         previous.set(mesh, after);
         mesh.onAfterRender = function (...args) {
           after.apply(this, args);
-          if (args[2] !== camera) return;
+          if (args[2] !== camera || isOcclusionReveal(args[3])) return;
+          const group = geometryBatches.get(mesh);
+          if ((group && !group.visible) || (mesh instanceof InstancedMesh && !mesh.count)) return;
           surface?.submit(mesh, args[4]);
+          if (group) {
+            for (const member of group.visibleMembers()) {
+              const source = member.draw.root.userData.modelInstance;
+              if (source) diagnostic.recordModel(source.path);
+              if (submissions && world === submissions.world)
+                submissions.entities.add(member.entity);
+            }
+            return;
+          }
           if (modelInstance) diagnostic.recordModel(modelInstance.path);
           if (!submissions || (world !== submissions.world && !particles)) return;
           if (particles) {
@@ -1818,9 +2635,9 @@ function drawTracked(
         };
       });
     }
-    return renderer.render(scene, camera, composite);
+    return draw();
   } finally {
-    if (shadows) shadows.session = undefined;
+    if (lighting) lighting.session = undefined;
     for (const [mesh, after] of previous) mesh.onAfterRender = after;
   }
 }

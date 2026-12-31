@@ -15,7 +15,7 @@ import {
   targetTexture,
   type ShaderDef,
 } from "@takten/render";
-import { addTransform } from "@takten/transform";
+import { addTransform, Transform2D } from "@takten/transform";
 import { Effect } from "effect";
 
 import { pixiParticles } from "../src/index";
@@ -552,7 +552,21 @@ async function particleMaterials() {
       ]),
       sampled,
     );
-    world.set(camera, Camera2D, { layerMask: 1 });
+    world.set(camera, Camera2D, { layerMask: 1, clearColor: 0xff00ff });
+    render.requestFrameDiagnostic();
+    s.frame();
+    const outside = render.consumeFrameDiagnostic()!.planar!.views.find((v) => v.target === scene);
+    const refreshed = (await s.pixels("display")).at(88, 80);
+    check(
+      "a particle outside the target camera samples its refreshed color on screen",
+      outside?.camera === camera &&
+        outside.refreshed &&
+        outside.particlesInView === 0 &&
+        close([refreshed], [[255, 0, 255]]),
+      { outside, refreshed },
+    );
+    world.set(camera, Transform2D, { x: 96, y: 80 });
+    app.step(); // The next frame interpolates from this pose.
     let feedback = "";
     try {
       s.frame();
@@ -561,7 +575,8 @@ async function particleMaterials() {
     }
     check(
       "a planar material cannot read the target being drawn",
-      /target cycle.*energy.*planar material.*map.*itself/.test(feedback),
+      feedback ===
+        `Error: [render-pixi] target cycle: 2d camera ${camera} (target ${scene}) via energy (planar material, map) -> itself`,
       feedback,
     );
     layered.cancel();

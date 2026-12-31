@@ -1,4 +1,5 @@
 export * from "./detMath";
+export * from "./waves";
 export {
   editHeightfield,
   heightfieldAt,

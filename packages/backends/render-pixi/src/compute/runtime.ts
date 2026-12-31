@@ -491,12 +491,17 @@ export class ParticleCompute implements ParticleComputeBackend {
     this.plays.add(play);
     return play;
   }
-  draw(scene: Scene, camera: Camera, view?: View3D) {
+  draw(
+    scene: Scene,
+    camera: Camera,
+    view?: View3D,
+    diagnostic?: import("../diagnostics").DiagnosticSession,
+  ) {
     for (const play of this.plays) {
       if (!play.visible) continue;
       for (const { state, billboard } of play.emitters) {
         if (!state.live || !billboard || (view && !showsLayer(view, billboard.layer))) continue;
-        billboard.prepare(scene, camera, state.live);
+        billboard.prepare(scene, camera, state.live, diagnostic?.computeDescriptor());
         state.drawn = true;
       }
     }

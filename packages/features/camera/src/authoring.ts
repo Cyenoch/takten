@@ -155,8 +155,25 @@ export const authoring = defineBuiltinAuthoring({
       Camera3D,
       {
         title: { en: "3D camera", "zh-CN": "3D 相机" },
+        version: 3,
+        migrations: { 1: (fields) => fields, 2: (fields) => fields },
         fields: {
           ...cameraFields,
+          occlusionCulling: {
+            title: { en: "Occlusion culling", "zh-CN": "遮挡剔除" },
+            enumTitles: {
+              off: { en: "Off", "zh-CN": "关闭" },
+              auto: { en: "Automatic", "zh-CN": "自动" },
+            },
+            advanced: true,
+          },
+          transparency: {
+            title: { en: "Transparency", "zh-CN": "透明混合" },
+            enumTitles: {
+              sorted: { en: "Back to front", "zh-CN": "从后向前" },
+              wboit: { en: "Weighted blending", "zh-CN": "加权混合" },
+            },
+          },
           projection: {
             title: { "zh-CN": "投影方式" },
             enumTitles: {

@@ -274,7 +274,7 @@ export function formatResolution(width: number, height: number): string {
   return `${finiteNonNegativeInt(width)} × ${finiteNonNegativeInt(height)}`;
 }
 
-/** Formats optional timing values (`gpuMs` is `undefined` on WebGL2, rendered as `-`). */
+/** Formats optional timing values (missing measurements are rendered as `-`). */
 export function formatOptionalMs(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value)) return "-";
   return formatMs(value > 0 ? value : 0);

@@ -68,8 +68,25 @@ export class ServiceClient {
   }
 
   /** The same with the bytes of a file. */
-  upload(path: string, file: Blob): Promise<unknown> {
-    return this.send(path, file, "application/octet-stream");
+  upload(path: string, file: Blob, signal?: AbortSignal): Promise<unknown> {
+    return this.send(path, file, "application/octet-stream", signal);
+  }
+
+  async lightBake(input: typeof import("../lightBake").lightBakeRequest.Type, signal: AbortSignal) {
+    const response = await this.editorFetch("/api/models/lighting", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + this.token, "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+      signal,
+    });
+    if (!response.ok) {
+      if (response.headers.get("Content-Type")?.includes("application/json")) {
+        const problem: { message?: string } = await response.json();
+        throw new Error(problem.message ?? response.statusText);
+      }
+      throw new Error((await response.text()) || response.statusText);
+    }
+    return response.formData();
   }
 
   async exportMovie(

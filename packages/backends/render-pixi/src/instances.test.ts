@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Geometry, Shader, WebGLRenderer } from "pixi.js";
 
-import { bindQuadsAt, destroyQuads, quadInstances } from "./instances";
+import { bindQuadsAt, destroyQuads, quadInstances, uploadGeometry } from "./instances";
 import { withHeadlessDomAdapter } from "./renderTestHarness";
 
 /** A renderer that says which geometry a draw would use, and counts what it costs to say where it starts. */
@@ -35,6 +35,25 @@ const firstOf = (geometry: Geometry | undefined): number => {
   const { offset = 0, stride = 1 } = geometry?.attributes["aRect"] ?? {};
   return offset / stride;
 };
+
+test("packed colours retain all bits and unchanged NaN patterns do not trigger uploads", () => {
+  withHeadlessDomAdapter(() => {
+    const quads = quadInstances({ aColor: "unorm8x4" });
+    const { buffer } = quads;
+    const colors = new Uint32Array([0, 0xffffffff, 0]);
+    const batch = new Float32Array(colors.buffer, 4, 2);
+    uploadGeometry(buffer, batch, 2);
+    let updates = 0;
+    buffer.on("update", () => updates++);
+    uploadGeometry(buffer, batch, 2);
+    expect(updates).toBe(0);
+    colors[2] = 0x80000000;
+    uploadGeometry(buffer, batch, 2);
+    expect(updates).toBe(1);
+    expect(new Uint32Array(buffer.data.buffer)).toEqual(colors.subarray(1));
+    destroyQuads(quads);
+  });
+});
 
 test("a draw that starts at another quad binds a geometry that begins there, the same one every frame, and points nothing anew", () => {
   withHeadlessDomAdapter(() => {

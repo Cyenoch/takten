@@ -91,7 +91,7 @@ const verify = Effect.gen(function* () {
   const camera = world.spawn();
   addTransform3D(world, camera);
   world.add(camera, Camera3D);
-  world.add(camera, Environment3D, { shadows: false });
+  world.add(camera, Environment3D, { shadows: false, toneMapping: "linear" });
   const viewport = { x: 0, y: 0, width, height };
   const view = view3D({
     camera,
@@ -324,6 +324,20 @@ const verify = Effect.gen(function* () {
   world.restore(reset);
   render.setViews([view]);
   const hot = plane(0, -2, 0.4, 0);
+  world.set(hot, Surface3D, { emissive: 0xff3800, emissiveIntensity: 12 });
+  const highlights: Record<string, number[]> = {};
+  for (const [toneMapping, expected] of [
+    ["neutral", [254, 209, 206]],
+    ["agx", [255, 218, 196]],
+    ["aces", [255, 233, 180]],
+    ["linear", [255, 183, 0]],
+  ] as const) {
+    world.setField(camera, Environment3D, "toneMapping", toneMapping);
+    draw();
+    const output = rgb(read());
+    highlights[toneMapping] = output;
+    match(output, [...expected], toneMapping + " HDR highlight");
+  }
   world.set(hot, Surface3D, { emissive: 0xffffff, emissiveIntensity: 4 });
   world.setField(camera, Environment3D, "exposure", 0.125);
   world.add(camera, Bloom, { threshold: 5, knee: 0.01, spread: 0.5, intensity: 0.8 });
@@ -423,9 +437,17 @@ const verify = Effect.gen(function* () {
   const base = (clearColor: number) =>
     view2D({ viewport, x: 0, y: 0, rotation: 0, zoom: 1, clearColor });
   for (const alpha of [0, 0.25, 1]) {
-    const image = { view: painted, texture: monitor, clearAlpha: alpha, everyFrames: 1 };
+    const image = {
+      view: painted,
+      texture: monitor,
+      clearAlpha: alpha,
+      everyFrames: 1,
+      samples: 2,
+    };
     render.setViews([base(0)], [image]);
     const live = inspect();
+    assert.equal(live.costs[0]?.samples, 1);
+    assert.deepEqual(live.costs[0]?.reasons, ["samplesReduced"]);
     const black = read();
     match(
       rgb(black),
@@ -442,6 +464,7 @@ const verify = Effect.gen(function* () {
     );
     assert.equal(held.views[0]?.refreshed, false);
     assert.equal(held.views[0]?.quality, undefined);
+    assert.equal(held.costs.length, 0);
     assert(live.targetBytes > 0);
     assert.equal(held.targetBytes, 0);
     if (alpha === 0.25) yield* save("fractional-coverage", white);
@@ -472,6 +495,7 @@ const verify = Effect.gen(function* () {
     height,
     timing,
     motion,
+    highlights,
     farChange,
     first,
     low,

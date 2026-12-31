@@ -32,6 +32,7 @@ export class ParticleBudget {
   constructor(
     private readonly budgets: ParticleBudgets,
     private readonly quality: () => QualityTier = () => "high",
+    private readonly spatial: { instances: number } = { instances: 0 },
   ) {
     this.limit = budgets.high;
   }
@@ -111,6 +112,20 @@ export class ParticleBudget {
   /** Counts one particle, or says there is no room for it. */
   take(priority: ParticlePriority): boolean {
     return this.reserve(priority, 1) === 1;
+  }
+
+  get spatialRemaining() {
+    return Math.max(0, effectLimits[this.quality()].instances - this.spatial.instances);
+  }
+
+  takeSpatial(priority: ParticlePriority) {
+    if (!this.spatialRemaining || !this.take(priority)) return false;
+    this.spatial.instances++;
+    return true;
+  }
+
+  releaseSpatial(count: number) {
+    this.spatial.instances -= count;
   }
 
   /** A death can fund its child or a later birth in the same frame. */

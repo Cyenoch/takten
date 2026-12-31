@@ -1,4 +1,4 @@
-import { defineComponent, f32, u32 } from "@takten/ecs";
+import { defineComponent, f32, u32, u8 } from "@takten/ecs";
 import type { AssetsApi } from "@takten/assets";
 
 import type { View } from "./view";
@@ -19,6 +19,8 @@ export const RenderTarget2D = defineComponent(
     clearAlpha: f32(1),
     /** 1 redraws every frame, 4 every fourth, 0 keeps the last picture. */
     everyFrames: u32(1),
+    /** Requested geometry samples per spatial pixel: 1, 2 or 4. */
+    samples: u8(1),
   },
   { storage: "sparse", capacity: 16 },
 );
@@ -38,4 +40,5 @@ export interface TargetView {
   readonly texture: number;
   readonly clearAlpha: number;
   readonly everyFrames: number;
+  readonly samples?: number;
 }

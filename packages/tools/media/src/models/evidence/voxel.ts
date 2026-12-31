@@ -3,6 +3,7 @@ import {
   pickVoxel,
   voxelBounds,
   voxelIndex,
+  voxelColor,
   voxelCrease,
   voxelCreases,
   type VoxelGrid,
@@ -46,7 +47,7 @@ function camera(
       const axis = hit.normal.findIndex((n) => n !== 0);
       const code = sample(voxelIndex(grid.doc.size, hit.cell), axis, hit.normal[axis]!);
       hit.swatch = grid.swatches[code - 1]!;
-      hit.color = grid.doc.palette[hit.swatch]!;
+      hit.color = voxelColor(grid.doc.palette[hit.swatch]!);
     }
     return hit;
   }

@@ -145,12 +145,22 @@ A spatial composition SHALL place rigid mesh copies, textured planes and camera-
 
 ### Requirement: Spatial effect resources and limits
 
-Spatial playback SHALL bound the number of live drawables and submitted geometry under the selected quality policy. It SHALL share immutable sources, retire per-play state on cancellation or expiry and recover the current sample after device replacement.
+Spatial playback SHALL bound live instances, compatible batches and geometry independently under the selected quality policy. It SHALL share immutable sources, retire per-play state on cancellation or expiry and recover the current sample after device replacement. A recipe's outputs SHALL share particle rows across views while preserving view-local ordering, depth and picking.
 
 #### Scenario: Limit copies and restore the display
 
 - **WHEN** a quality limit reduces decorative geometry, one of two plays ends and the device is restored during the survivor's unfolding motion
 - **THEN** the cost report names the affected layer and limit, the surviving effect resumes at its current age with valid textures and closing the last play releases its owned resources
+
+#### Scenario: Orbit and replace the device
+
+- **WHEN** opposite views observe a mesh, billboard, plane, beam and ribbon from the same emitter before and after device loss
+- **THEN** the particle clock advances once per tick, each view agrees with its own transparent reference and displayed pick, and the recovered frame resumes the current sample with valid resources
+
+#### Scenario: Play two bursts through the example
+
+- **WHEN** a player triggers two compatible 25-copy effects together in the standalone 3D example at low quality with other budgets available
+- **THEN** all 50 copies appear, the report records fewer batches than instances, and resetting during a tail releases it before a repeat
 
 ### Requirement: Emission from posed surfaces
 
@@ -983,3 +993,1110 @@ Each view SHALL accept one set of independent foci and cut only marked groups be
 
 - **WHEN** an authored stencil cutaway runs on a target without stencil
 - **THEN** only a declared dither alternative may replace it, otherwise preparation reports the view, group and unavailable feature
+
+### Requirement: Full-Resolution Sky Background Role
+
+The 3D renderer MUST sample `Sky3D.image` through a dedicated unprefiltered sky texture role preserving source resolution, equirectangular mapping, yaw rotation, and linear intensity without passing the visible background through `PMREMGenerator`.
+
+#### Scenario: Sky3D renders sharp horizon and clouds without PMREM blur
+
+- **WHEN** a camera defines `Sky3D` with an equirectangular image and `Environment3D` with an IBL image
+- **THEN** `scene.background` receives the full-resolution equirectangular texture without PMREM downsampling
+- **AND** `PMREMGenerator` runs only for `Environment3D` IBL prefiltering, with zero redundant PMREM allocation for `Sky3D`
+
+#### Scenario: Shared Environment3D and Sky3D image reuses decoded source
+
+- **WHEN** `Sky3D.image` and `Environment3D.image` reference the same texture handle
+- **THEN** the renderer decodes the source image once, uses the full-resolution texture for `scene.background`, and prefilters it into a PMREM cubemap only for `scene.environment`
+
+### Requirement: Procedural Physical Sky and Aerial Perspective
+
+`Sky3D` MUST support an opt-in physical atmosphere mode that synthesizes sky radiance and distant aerial perspective from atmospheric scattering lookup tables driven by sun direction, ground altitude, Rayleigh/Mie scattering coefficients, ozone absorption, and turbidity.
+
+#### Scenario: Dynamic time-of-day sky updates without pre-authored HDRIs
+
+- **WHEN** a view enables `Sky3D` physical mode and rotates the primary directional light from zenith toward the horizon
+- **THEN** the renderer updates compact transmittance, multi-scattering, and horizon-concentrated sky-view LUTs and renders continuous twilight color transitions with solar limb darkening
+
+#### Scenario: Physical sky drives synchronized IBL updates on parameter change
+
+- **WHEN** `Environment3D` binds its IBL source to the active physical sky and sun elevation changes beyond a configured angular threshold
+- **THEN** the renderer updates the environment PMREM from the sky-view LUT without stalling per-frame rendering when parameters are unchanged
+
+#### Scenario: Aerial perspective applies atmospheric in-scattering over distant geometry
+
+- **WHEN** physical aerial perspective is enabled on `medium` or `high` quality tiers
+- **THEN** distant opaque and transparent surfaces accumulate in-scattering radiance and optical transmittance sampled from the camera-aligned aerial-perspective volume LUT
+
+### Requirement: Localized Reflection Probes with Parallax Correction
+
+`@takten/graphics3d` MUST provide a `ReflectionProbe3D` component that supplies localized specular cubemap reflections and spherical-harmonics (L2) diffuse irradiance within an oriented box or sphere influence volume, supporting optional parallax-corrected box projection and smooth blend margins.
+
+#### Scenario: Indoor mesh reflects local probe instead of outdoor sky
+
+- **WHEN** a reflective metallic entity sits inside a `ReflectionProbe3D` box volume with higher priority than the global `Environment3D`
+- **THEN** its specular IBL samples the local probe's parallax-corrected reflection cubemap and L2 diffuse irradiance instead of leaking the outdoor skybox
+
+#### Scenario: Entity traversing a probe boundary blends smoothly
+
+- **WHEN** a receiver moves across a `ReflectionProbe3D` blend margin toward an adjacent probe or exterior volume
+- **THEN** the renderer interpolates specular and diffuse IBL weights smoothly by normalized signed distance inside the margin without hard reflection popping
+
+#### Scenario: Probe budget degrades cleanly by quality tier
+
+- **WHEN** a scene places more active `ReflectionProbe3D` volumes than the active quality tier permits per view
+- **THEN** the renderer deterministically selects the highest-priority, nearest in-frustum probes within tier budget and falls back to global `Environment3D` beyond that cap
+
+### Requirement: Physically based rectangular area lights
+
+On WebGL2 and WebGPU, `Light3D` SHALL support `kind: "rectArea"` with positive finite `width` and `height` in metres. Standard and physical surfaces SHALL receive cosine-weighted diffuse light and GGX specular reflections from the local −Z face. Dimensions default to one metre. A rectangular emitter SHALL use its sampled orientation, including roll, and contribute no shadow maps.
+
+#### Scenario: Glossy and matte receivers
+
+- **WHEN** a long rectangular panel faces a glossy and a matte receiver
+- **THEN** the glossy highlight follows the panel's width and roll, greater roughness broadens the highlight and the diffuse response falls off gradually away from the panel
+- **AND** turning the emitting face away removes the direct contribution
+
+#### Scenario: Invalid rectangular light dimensions
+
+- **WHEN** an authored or runtime dimension is non-positive or non-finite at stored precision
+- **THEN** validation identifies the owning entity and the invalid field
+- **AND** a corrected emitter participates in the next valid view
+
+### Requirement: Independent per-view area light admission
+
+A view SHALL admit at most 0, 4 or 8 rectangular emitters on low, medium or high quality, independently of local light and shadow budgets. Apply layer, intensity and oriented frustum tests before ranking by priority, projected contribution, world domain and entity. Report each admission or rejection. A native wgpu view SHALL identify panels outside its device capabilities and preserve its other lights.
+
+#### Scenario: Mixed view at the local light limit
+
+- **WHEN** a high quality clustered view contains eight visible panels and 256 eligible point and spot lights
+- **THEN** all 264 lights remain eligible, each shadowed light contributes once and a ninth, lower priority panel is omitted
+
+#### Scenario: Camera or tier changes
+
+- **WHEN** a panel crosses a frustum edge or its layer is hidden in a second view
+- **THEN** the first view considers the whole oriented panel and the second excludes it
+- **AND** low quality omits all panels while retaining the four highest-ranked eligible local lights
+
+#### Scenario: Native renderer receives a rectangular light
+
+- **WHEN** native wgpu receives an active panel on a visible layer at medium or high quality
+- **THEN** lighting diagnostics identify the panel as `unsupported` and the native light list contains only supported emitters
+
+### Requirement: Single 2D Shadow Atlas Packing Within Sampler Limits
+
+The 3D renderer MUST pack all active directional shadow cascades, `SpotLight` shadows, and `PointLight` shadow faces for a view into a single 2D depth atlas allocated by a deterministic quadtree allocator with per-tile guard bands, consuming exactly one depth texture sampler in fragment shaders.
+
+#### Scenario: Four cascades plus four local shadow lights bind one shadow sampler
+
+- **WHEN** a view renders 4 directional shadow cascades and 4 local shadow-casting spot lights on a WebGL2 device with `MAX_TEXTURE_IMAGE_UNITS == 16`
+- **THEN** all 8 shadow projections reside in disjoint tiles of a single 2D depth atlas and PBR materials bind only one shadow atlas sampler without exceeding hardware texture unit limits
+
+#### Scenario: Atlas capacity overflow degrades deterministically by priority and distance
+
+- **WHEN** requested shadow tiles exceed the active quality tier's shadow atlas resolution
+- **THEN** the allocator steps down lower-priority distant local light tile sizes or omits excess shadow tiles deterministically and records exact atlas utilization in render diagnostics
+
+### Requirement: Static and Dynamic Shadow Tile Caching
+
+The shadow renderer MUST support separating static shadow casters from dynamic casters so stationary lights and unchanged static tiles reuse a cached static depth atlas via GPU depth copy and re-rasterize only dynamic casters each frame.
+
+#### Scenario: Stationary spot light skips static geometry rasterization across idle frames
+
+- **WHEN** a stationary shadow-casting `SpotLight` illuminates static walls and one moving character
+- **THEN** static walls render into the cached static atlas tile once and subsequent frames copy that static depth tile and rasterize only the moving character
+
+#### Scenario: Moving light or mutated static caster invalidates only affected tiles
+
+- **WHEN** a static caster moves, toggles visibility, or a light transform changes
+- **THEN** only atlas tiles whose frustum intersects the changed entity or light are marked dirty and re-baked without invalidating unrelated cached tiles
+
+### Requirement: Contact-Hardening PCSS Soft Shadows
+
+On `high` quality tier, `Light3D` MUST support opt-in Percentage-Closer Soft Shadows (PCSS) parameterized by physical light angular radius / source size so shadow edges stay sharp near contact points and soften smoothly with blocker-to-receiver distance.
+
+#### Scenario: Shadow edge sharpens near caster base and widens toward tip
+
+- **WHEN** a tall pole casts a PCSS directional shadow across a ground plane
+- **THEN** the shadow penumbra width increases monotonically with distance from the pole base while remaining crisp where the pole meets the ground
+
+#### Scenario: Low and medium tiers fall back to single-pass Vogel PCF
+
+- **WHEN** a light enables PCSS on `low` or `medium` quality tiers
+- **THEN** the renderer degrades cleanly to fixed-radius IGN-rotated Vogel PCF without executing the blocker-search pass
+
+### Requirement: Physically based spatial tone mapping options
+
+`Environment3D.toneMapping` SHALL support `"linear"`, `"neutral"` (Khronos PBR Neutral), `"agx"` and `"aces"` across both WebGL2 and WebGPU. `"neutral"` SHALL preserve low-to-mid luminance hues without hard-clipping bright highlights, `"agx"` SHALL smoothly compress high-energy lights without hue inversion, and `"linear"` SHALL provide unmapped linear transfer for reference scenes.
+
+#### Scenario: High-intensity emissive and sunlight across tone mappers
+
+- **WHEN** a lit scene with saturated diffuse swatches and a bright emissive sphere (`radiance > 8.0`) renders under `"linear"`, `"neutral"`, `"agx"` and `"aces"` on WebGL2 and WebGPU
+- **THEN** `"neutral"` matches authored sRGB swatch colors while compressing the bright sphere smoothly, `"agx"` desaturates extreme highlights cleanly without clipping or neon hue shift, and WebGL2 and WebGPU agree within tolerance for every mode
+
+#### Scenario: Migrate the previous neutral setting
+
+- **WHEN** a version 1 document loads a complete environment with an omitted or explicit `"neutral"` curve, or an override explicitly sets `"neutral"`
+- **THEN** the migrated setting is `"linear"`, old `"aces"` values survive, and sparse overrides without a curve continue to inherit it
+- **AND** a new environment defaults to Khronos PBR Neutral, while a camera without an environment uses linear output
+
+### Requirement: Specular ambient occlusion and half-resolution GTAO
+
+Lit materials SHALL apply roughness- and view-dependent specular occlusion to indirect reflections. At medium and high quality, `Environment3D` SHALL support half-resolution Ground-Truth Ambient Occlusion (GTAO) with depth-aware cross-bilateral upsampling. The renderer SHALL combine ambient visibility from the material and view once before evaluating indirect lighting. Direct illumination SHALL retain its full intensity.
+
+#### Scenario: Set the radius and strength of ambient shadows
+
+- **WHEN** a view opts into GTAO by setting `aoStrength` above its default of zero
+- **THEN** the strength scales occlusion over [0, 1] and the world-space radius `aoRadius` defaults to 0.75 metres
+
+#### Scenario: A view uses ambient occlusion without a sun
+
+- **WHEN** a medium or high quality view enables GTAO with ambient lighting and no active shadow-casting directional light
+- **THEN** the renderer applies ambient visibility at opaque contacts with a shared depth prepass and two half-resolution targets rounded up on odd dimensions, preserving eight-bit normalized visibility in each target alongside the bent normal when present
+- **AND** switching the feature off releases its attachments and preserves any remaining reader of the shared prepass
+
+#### Scenario: Crevice grounding and indirect specular suppression
+
+- **WHEN** a glossy metallic-roughness prop with an `aoMap` rests inside a shadowed architectural corner with GTAO enabled at medium and high quality
+- **THEN** contact creases darken smoothly in indirect diffuse and specular lighting without halo bleeding across foreground depth discontinuities, direct sunlit areas keep full direct radiance, and low quality disables GTAO with zero extra passes
+
+### Requirement: Physically based jittered volumetric raymarching
+
+Volumetric fields SHALL integrate participating media using deterministic screen-space IGN ray-start jittering, energy-conserving analytical step integration (`(S - S * T) / sigma_t`) and configurable Henyey-Greenstein directional phase scattering (`g`). Static or CPU-supplied 3D volume textures SHALL also support a WebGL2 `sampler3D` raymarch presentation path.
+
+#### Scenario: Low-sample backlit smoke plume on WebGL2 and WebGPU
+
+- **WHEN** a bounded smoke and fire volume with 16 raymarch steps and positive forward-scattering asymmetry (`g = 0.6`) is viewed backlit by a directional light
+- **THEN** slice banding is suppressed compared to unjittered stepping, optical density remains energy-conserving across step-count changes, backlit edges show forward-scattering brightening, and WebGL2 `sampler3D` renders matching transmittance within tolerance
+
+#### Scenario: Restore a supplied volume after device replacement
+
+- **WHEN** an application supplies or updates a linear RGBA8 grid through `bindVolumeTexture`, then replaces the device or switches from WebGPU to WebGL2
+- **THEN** the same handle retains the last complete grid, reads heat from green and density from blue, and draws through the camera's current opaque depth
+- **AND** a malformed update preserves the committed grid, and releasing the handle retires its texture and any unshared capture on the next frame
+
+### Requirement: MSAA Preservation Across Destination-Reading Blends
+
+The 3D renderer MUST preserve multisampling on `picture.linear` when `Multiply` or `Subtract` blend readers are visible, resolving the multisampled linear target into a single-sample destination snapshot at reader barriers instead of disabling MSAA globally.
+
+#### Scenario: Opaque geometry edges stay antialiased when a Multiply mesh enters the view
+
+- **WHEN** a camera has MSAA enabled (`samples > 0`) and a transparent mesh using `BlendMode.Multiply` or `BlendMode.Subtract` enters the frustum
+- **THEN** `picture.linear` retains its configured MSAA sample count without reallocating to `samples = 0`
+- **AND** the destination reader receives a resolved single-sample snapshot matching prior opaque and preceding transparent draws
+
+#### Scenario: Destination snapshot updates cleanly across multiple barrier readers
+
+- **WHEN** two overlapping `Multiply` or `Subtract` meshes draw in sorted order on a multisampled view
+- **THEN** each reader observes the resolved result including the earlier reader without framebuffer feedback errors on WebGL2 or WebGPU
+
+### Requirement: Roughness-Mipmapped Opaque Scene Pyramid for Transmission
+
+When any visible `MeshPhysicalMaterial` with `transmission > 0` or refracting `@spatial` shader samples the opaque background, the renderer MUST generate a roughness-filtered mip pyramid from the single-pass opaque capture without re-rendering opaque geometry.
+
+#### Scenario: Frosted transmissive glass blurs background proportionally to roughness
+
+- **WHEN** a physical material defines `transmission > 0`, `ior`, `thickness`, `attenuationColor`, and non-zero `roughness`
+- **THEN** the renderer samples the mip level of the opaque scene pyramid matching surface roughness and applies Beer-Lambert volume attenuation across WebGL2 and WebGPU
+
+#### Scenario: Opaque pyramid avoids redundant scene draws and frees memory when unused
+
+- **WHEN** no visible material or shader requests roughness-filtered transmission or blurred opaque background
+- **THEN** the renderer skips mip-pyramid generation and releases pyramid targets once idle, recording exact target bytes in `PhysicalResourceLedger`
+
+### Requirement: Opt-In Weighted Blended Order-Independent Transparency
+
+The 3D renderer MUST support opt-in Weighted Blended Order-Independent Transparency (WBOIT) on views and standard normal-blended transparent materials so overlapping translucent surfaces composite without camera-orbit popping or interpenetration sorting seams.
+
+#### Scenario: Overlapping translucent shells render without orbit popping under WBOIT
+
+- **WHEN** a view enables WBOIT and renders intersecting or nested `NormalBlending` translucent meshes
+- **THEN** qualifying transparent draws render into dual accumulation and revealage MRT targets and resolve smoothly over the opaque color buffer regardless of draw order
+
+#### Scenario: Non-qualifying blend modes and transmissive materials bypass WBOIT cleanly
+
+- **WHEN** a WBOIT-enabled view also contains transmissive materials or `Multiply`/`Subtract` destination readers
+- **THEN** only qualifying `NormalBlending` transparent materials enter the WBOIT pass, while transmissive and destination-reading materials execute in their ordered barrier pass without corruption
+
+#### Scenario: Low tier or hosts without float MRT fall back deterministically
+
+- **WHEN** a host lacks `halfFloatTargets` or multiple render target support required by WBOIT
+- **THEN** the renderer falls back cleanly to sorted transparent rendering and reports the fallback in view diagnostics
+
+### Requirement: Multi-Bounce GTAO and Bent-Normal IBL Occlusion
+
+The GTAO pass MUST support albedo-modulated multi-bounce occlusion recovery and output a normalized view-space Bent Normal alongside scalar AO so diffuse and specular IBL lookups bend toward unoccluded directions instead of leaking sky reflections into crevices.
+
+#### Scenario: Bright white corner avoids muddy gray over-darkening
+
+- **WHEN** a high-albedo white interior corner renders with multi-bounce GTAO enabled
+- **THEN** multi-bounce recovery lifts crevice luminance smoothly proportionally to surface albedo while keeping dark materials deeply shaded
+
+#### Scenario: Occluded corner eliminates sky specular leak via bent normal
+
+- **WHEN** a glossy object sits beneath an opaque overhang illuminated by bright sky IBL
+- **THEN** the bent normal redirects specular and diffuse IBL sampling away from the overhang and attenuates blocked specular cones cleanly
+
+### Requirement: Visibility-Bitmask Screen-Space Indirect Lighting (SSIL)
+
+On `high` quality tier (opt-in per camera), the renderer MUST evaluate single-frame Screen-Space Indirect Lighting using hemisphere-slice visibility bitmasks with finite occluder thickness, gathering colored diffuse bounce radiance from the opaque color pyramid and filtering it with a depth-normal cross-bilateral pass.
+
+#### Scenario: Brightly lit colored wall bounces colored indirect light onto adjacent white floor
+
+- **WHEN** a sunlit saturated red wall stands perpendicular to a white floor in a view with SSIL enabled
+- **THEN** pixels on the white floor near the wall receive soft red indirect diffuse radiance proportional to wall luminance and visibility without temporal ghosting
+
+#### Scenario: Thin pillar or railing allows background bounce light to pass behind it
+
+- **WHEN** a thin occluder sits in front of a bright surface along an SSIL slice
+- **THEN** finite-thickness sector bitmasks mark only the thin solid angular span occluded instead of blocking the entire horizon behind it
+
+### Requirement: Thin-Surface Translucency and Separable Screen-Space SSS
+
+`Surface3D` MUST support opt-in subsurface scattering profiles (`"thin"` backlit translucency across all tiers and `"separable"` screen-space diffuse scattering on `high` tier) using `subsurfaceColor`, `subsurfaceRadius`, and optional `thicknessMap`, keeping specular highlights crisp and unblurred.
+
+#### Scenario: Backlit foliage leaf transmits warm directional sunlight
+
+- **WHEN** a double-sided leaf with `subsurfaceMode: "thin"` faces away from a directional light toward the camera
+- **THEN** the leaf transmits attenuated directional radiance modulated by `subsurfaceColor` and `thicknessMap` on both WebGL2 and WebGPU
+
+#### Scenario: Separable SSS softens skin terminator without blurring specular highlights
+
+- **WHEN** a character face with `subsurfaceMode: "separable"` renders on `high` tier
+- **THEN** horizontal and vertical depth-aware scattering blurs diffuse irradiance across the shadow terminator while specular highlights remain razor-sharp and background silhouettes do not bleed onto the face
+
+### Requirement: Pooled Instancing for Blended 3D Particle Outputs
+
+`ParticleDraws` (`packages/backends/render-pixi/src/three/particleOutputs.ts`) MUST render standard blended `billboard`, `quad`, and `mesh` particle bindings through pooled `InstancedMesh` buffers carrying per-instance color, opacity, and sub-UV attributes. Each binding owns its row data and can share a continuous submission with compatible bindings in a camera's transparent order.
+
+#### Scenario: 200 translucent smoke billboards draw in a single instanced batch
+
+- **WHEN** an emitter renders 200 visible blended billboards of the same winding with varying per-particle color, opacity, size, and rotation, with no intervening transparent surface
+- **THEN** `ParticleDraws` writes all 200 particles into one pooled `InstancedMesh` sorted deterministically back-to-front per camera (or unsorted under WBOIT) and submits a single draw call with zero per-particle `Mesh` allocations
+
+#### Scenario: Compatible emitters interleave in depth
+
+- **WHEN** two emitters each contribute 200 translucent billboards with compatible material, geometry, layer and winding and opposite cameras see the rows in reverse order
+- **THEN** each camera submits one draw containing all 400 rows in its own depth order and retains the tint, opacity, velocity and sheet frame of each row
+- **AND** after the initial buffer upload only the active instance range is uploaded per view
+- **AND** submission diagnostics include every source that contributes visible rows and exclude sources hidden by all cameras or retired before drawing
+
+#### Scenario: A binding retires while another draw uses the same shape
+
+- **WHEN** a billboard binding is cancelled while another binding and an ordinary plane still use the same shape
+- **THEN** the retiring binding releases its private buffers and the shared vertex buffer remains live for the other draws
+
+#### Scenario: Glass splits the same emitter differently in two views
+
+- **WHEN** particles lie on both sides of a transparent pickable plane and only one camera includes the plane's layer
+- **THEN** that camera submits particle runs on opposite sides of the plane with the plane still pickable
+- **AND** the other camera draws one uninterrupted run with its own depth order
+- **AND** cancellation or timeline replacement releases all instance buffers belonging to that binding
+
+#### Scenario: Additive bursts intersect transparent surfaces
+
+- **WHEN** two additive bindings overlap in depth on both sides of glass
+- **THEN** compatible rows from both bindings can share a draw on each side independently while preserving the glass contribution
+
+#### Scenario: Reflected meshes retain their visible faces
+
+- **WHEN** normal and mirrored mesh particles intersect an opaque plane
+- **THEN** each visible near face contributes to the image from either side of the plane
+
+#### Scenario: Instanced particles obey quality-tier admission budgets and coverage diagnostics
+
+- **WHEN** a burst exceeds the active quality tier's available triangle budget
+- **THEN** `ParticleDraws` admits the deterministic age-stratified subset into the instanced buffer and reports exact admitted counts and limiting reasons in `ParticleOutputDiagnostic`
+
+#### Scenario: One remaining drawable admits one complete instanced output
+
+- **WHEN** the active quality tier has one drawable left and enough triangles for all requested rows
+- **THEN** one standard instanced binding admits all its rows and consumes one drawable before per-camera ordering
+
+### Requirement: Velocity-Stretched Billboards and Camera-Facing Ribbons
+
+3D particle outputs MUST support velocity-stretched billboards (`stretchScale`, `minLength`) and camera-facing centerline ribbons that automatically orient quad width perpendicular to both the camera view direction and local segment tangent.
+
+#### Scenario: Sparks stretch along world velocity without collapsing head-on
+
+- **WHEN** a particle binding sets `billboardMode: "velocityStretched"` with `stretchScale > 0`
+- **THEN** each billboard elongates along its projected screen-space velocity vector while clamping to `minLength` when moving directly toward or away from the camera
+
+#### Scenario: Centerline ribbon expands cleanly toward each camera independently
+
+- **WHEN** a `ribbon` or `strip` binding provides centerline points and `width` without explicit `edge` vectors across two active views
+- **THEN** each view renders the ribbon facing its own camera with finite normals at sharp bends and break distances
+
+### Requirement: Runtime Meshopt Decoding and Extension Validation
+
+`packages/backends/render-pixi/src/three/modelLoader.ts` MUST register the bundled Meshopt decoder on `GLTFLoader`, permit validated `EXT_meshopt_compression` metadata on `bufferViews`, and enforce strict color-vs-data texture role checks across all supported glTF PBR extensions.
+
+#### Scenario: Meshopt-compressed model loads cleanly without network fetches
+
+- **WHEN** `loadModel` loads a compiled model declaring `EXT_meshopt_compression` and `KHR_mesh_quantization`
+- **THEN** `GLTFLoader` decodes compressed buffer views locally through the bundled Meshopt decoder using `PlatformApi.fetchBytes` without opening external URLs
+
+#### Scenario: Conflicting texture color-space binding in an extension fails explicitly
+
+- **WHEN** a compiled model descriptor binds the same texture index to both an sRGB extension slot and a linear data slot
+- **THEN** `checkBindings` rejects the descriptor with the offending texture index and path before GPU upload
+
+### Requirement: Expanded PBR Material Maps on Surface3D
+
+`Surface3D` in `@takten/graphics3d` and `Surfaces` in `render-pixi` MUST support `roughnessMap`, `metalnessMap`, `aoMap`, `aoMapIntensity`, `lightMap`, and `lightMapIntensity` texture bindings on `standard` and `physical` surfaces with linear data decoding for roughness, metalness, and AO maps.
+
+#### Scenario: Surface3D binds linear roughness, metalness, and AO maps on primitives and slot overrides
+
+- **WHEN** an entity configures `Surface3D` with `roughnessMap`, `metalnessMap`, and `aoMap`
+- **THEN** `Surfaces.bind` samples all three maps in linear `"data"` role and attaches them to the Three.js `MeshStandardMaterial` or `MeshPhysicalMaterial` across WebGL2 and WebGPU
+
+#### Scenario: Surface3D lightMap binds on UV1 without altering base albedo color space
+
+- **WHEN** a mesh with `TEXCOORD_1` (`uv1`) defines `Surface3D.lightMap` and `lightMapIntensity`
+- **THEN** the renderer samples the lightmap in linear/sRGB-decoded color space on `uv1` and modulates indirect diffuse irradiance without corrupting `uv0` albedo coordinates
+
+### Requirement: Low-allocation pick staging and instanced GPU picking
+
+Picking SHALL use the first displayed frame by default. Staging SHALL reuse unreferenced matrix, joint and instance buffers of sufficient capacity. Disabling picking SHALL skip display snapshots and implicit selection warmup. Picking an `InstancedMesh` batch SHALL render all instances in one instanced draw call using a per-instance ID attribute and shared ID material, and SHALL honor custom `@spatial` shader alpha-cutoff masks.
+
+#### Scenario: A game disables displayed picking
+
+- **WHEN** the renderer disables spatial picking and draws a 3D scene with masked surfaces
+- **THEN** the color view is published without retaining pick coverage and a pick reports unavailable
+
+#### Scenario: A display advances while a reader waits
+
+- **WHEN** a camera presents new frames while a pick waits for an earlier read and a separate portrait is held
+- **THEN** the waiting pick uses the picture at request time and the portrait keeps its last successful publication
+- **AND** a discarded canvas composite or a screenshot cannot replace the displayed canvas sample
+
+#### Scenario: Picking inside a 500-instance batch and custom masked surface
+
+- **WHEN** a 3D view draws a 500-instance rigid prop batch and a custom `@spatial` masked surface for 120 frames with no picks, then issues picks hitting an instanced prop and a cutout hole in the custom surface
+- **THEN** pick-free frames record zero per-frame picking buffer allocations, the instanced pick submits one instanced ID draw call identifying the exact hit entity, and picking through the custom shader's discarded hole resolves the object behind it
+
+### Requirement: Opaque textured wall interior occlusion
+
+`Interior3D` conservative occlusion culling SHALL accept opaque `Surface3D` box walls that carry `texture`, `normalMap` or `emissiveMap` bindings whenever `alphaMode` is `"opaque"`, facing is valid, and neither `Cutaway3D` nor a transparent/discard custom shader is attached, while reusing scratch math storage across frames.
+
+#### Scenario: Textured opaque building hides interior props until doorway opens
+
+- **WHEN** an `Interior3D` room enclosed by six textured opaque `Surface3D` walls contains props and a doorway `Opening3D` facing away from the camera, then the camera orbits around to look through the doorway
+- **THEN** interior props are culled while the camera sees only the textured exterior walls, appear immediately when the doorway enters view, and changing a wall to `alphaMode: "mask"` conservatively admits the room
+
+### Requirement: Analytic terrain tangents and continuous LOD vertex morphing
+
+`heightfieldMesh` SHALL provide analytic tangents. `Terrain3D` SHALL morph interior heights and normals continuously with fixed edges and unchanged collision geometry. Zero morph band SHALL keep a fixed stride. Each view SHALL use its projection, raster size, minimum distance and pixel tolerance. Managed terrain SHALL retain frustum and range culling.
+
+#### Scenario: Camera glides across terrain LOD morph band
+
+- **WHEN** a perspective camera moves continuously across a normal-mapped `Terrain3D` tile's LOD transition range from `stride = 1` to `stride = 2` on WebGL2 and WebGPU
+- **THEN** interior vertices morph smoothly without sudden silhouette popping or perimeter cracks between neighboring tiles, normal-mapped lighting remains free of triangle faceting, a simultaneous zoomed view retains the detail required by its pixel tolerance, and physical heightfield collision queries stay identical to the exact source grid
+
+### Requirement: Shading-normal specular anti-aliasing
+
+Lit 3D surfaces SHALL filter specular microfacet roughness using rotation-invariant screen-space derivatives of the final shading normal in `highp`, expanding GGX roughness variance (`alpha^2`) bounded by a configurable maximum threshold so both curved geometry and high-frequency normal maps remain temporally stable without firefly shimmering. Quality tiers SHALL control activation and bounds.
+
+#### Scenario: Normal-mapped metallic surface under camera orbit and roll
+
+- **WHEN** a low-roughness normal-mapped sphere and receding tiled metallic floor orbit and roll 45 degrees under directional and environment lighting at medium and high quality
+- **THEN** specular energy remains free of single-pixel shimmering spikes, rolling the camera 45 degrees produces consistent roughness expansion, and disabling specular anti-aliasing restores unfiltered baseline highlights
+
+### Requirement: Horizon specular occlusion for normal-mapped lighting
+
+Normal-mapped lit 3D surfaces illuminated by image-based environment lighting SHALL attenuate indirect specular reflections smoothly when the perturbed reflection vector dips below the geometric surface horizon, eliminating sub-horizon rim light leakage while leaving flat unperturbed surfaces unaffected.
+
+#### Scenario: Grazing normal-mapped silhouette under bright environment
+
+- **WHEN** a rough-to-glossy cylinder with a steep normal map is lit by a bright environment map at grazing view angles
+- **THEN** texels whose perturbed reflection direction points below the geometric normal horizon attenuate smoothly toward zero indirect specular contribution, while texels facing into the upper hemisphere retain full environment reflection
+
+### Requirement: Hashed alpha testing for spatial cutouts
+
+`Surface3D.alphaMode` SHALL support `"hash"`, enabling order-independent, distance-stable spatial hashed alpha testing with depth writes across opaque rendering, shadow casting and displayed frame picking on both WebGL2 and WebGPU without requiring back-to-front polygon sorting.
+
+#### Scenario: Intersecting foliage cards across distance and displayed picking
+
+- **WHEN** intersecting semi-transparent cutout cards with `alphaMode: "hash"` are viewed from opposing camera angles, recede across multiple mip levels, cast directional shadows and receive a displayed-frame pick query
+- **THEN** overlapping cards maintain stable visual density without popping or sorting flips, cast matching hashed shadows, and resolve picks strictly on surviving covered fragments with zero transparent sort splits
+
+### Requirement: Spatial display-transfer debanding
+
+Encoding linear 3D render targets into 8-bit display targets SHALL apply deterministic screen-space triangular-PDF debanding dither clamped to `[0, alpha]` so premultiplied alpha invariants hold and smooth sky, fog and lighting gradients avoid visible 8-bit banding. Diagnostic and exact-reference captures SHALL be able to disable debanding explicitly.
+
+#### Scenario: Smooth fog and sky gradient on 8-bit output
+
+- **WHEN** a 3D view with exponential height fog and a low-contrast sky gradient encodes into an 8-bit display target with debanding enabled and then with debanding disabled for reference comparison
+- **THEN** enabled output keeps every premultiplied pixel within `0 <= rgb <= alpha` and eliminates stair-step banding across shallow gradients, while disabled output reproduces exact deterministic un-dithered values on both WebGL2 and WebGPU
+
+### Requirement: Opt-In Screen-Space Contact Shadows
+
+On `medium` and `high` quality tiers, the 3D renderer MUST support opt-in screen-space contact shadows that perform a bounded short-range raymarch in shared opaque prepass depth along the primary directional light vector, composing conservatively with directional shadow maps. The primary light MUST be selected by descending priority, then game before presentation and ascending entity ID. The renderer MUST preserve the ambient, other direct lights, emissive and unlit contributions.
+
+#### Scenario: Grounded props and feet keep tight contact shadows despite shadow bias
+
+- **WHEN** a camera enables contact shadows with `maxDistance` and `thickness` on a scene lit by a shadow-casting directional light
+- **THEN** fine geometry touching opaque surfaces receives crisp local contact shadowing that eliminates shadow-map detachment without darkening distant unrelated geometry
+
+#### Scenario: Contact shadows deactivate cleanly when no directional light or depth buffer is active
+
+- **WHEN** a view lacks an active directional light, runs on `low` tier, or lacks a scene-input slot for a shared prepass
+- **THEN** the renderer skips contact-shadow evaluation without allocating any targets for that effect
+
+#### Scenario: One geometry prepass serves multiple readers
+
+- **WHEN** a view requests contact shadows and GTAO, with or without reflections, transparency or MSAA
+- **THEN** the renderer uses one single-sample surface with covered opaque depth, view-space normal, roughness, metalness and shadow-caster membership
+- **AND** the renderer accounts for every attachment in its physical ledger and view cost, reuses the clean surface for same-frame screenshots and retires it when the view has no remaining reader
+
+### Requirement: Hierarchical-Z Depth Pyramid and Roughness-Aware SSR
+
+The renderer MUST support opt-in `ssr` settings per camera and named destination on `high` quality HDR views. It MUST build a conservative hierarchical Z (Hi-Z) pyramid from the same opaque depth used for contact shadows and GTAO. The bounded reflection pass MUST sample roughness-filtered linear opaque radiance and fade to the existing image-based lighting (IBL).
+
+#### Scenario: Glossy floor reflects nearby opaque geometry and fades cleanly at screen edges
+
+- **WHEN** a view enables Hi-Z SSR over a glossy low-roughness floor beneath colorful meshes
+- **THEN** reflected rays intersect on-screen depth via the Hi-Z pyramid, sample roughness-matched mip levels of the opaque color pyramid, and attenuate smoothly toward the existing environment lighting near viewport borders and grazing angles
+
+#### Scenario: High-roughness matte surfaces early-out of SSR tracing
+
+- **WHEN** a pixel's surface roughness exceeds the configured `maxRoughness` threshold
+- **THEN** the SSR pass skips ray traversal immediately and retains IBL-only specular lighting
+
+#### Scenario: Transparent objects and empty transparent lists
+
+- **WHEN** an admitted reflective view renders opaque geometry with or without transparent objects
+- **THEN** it captures opaque color once, composites reflections before transparency, preserves depth and alpha and leaves sky, unlit and emissive receivers untouched
+- **AND** rays leaving the view or failing thickness validation preserve the lit result
+
+#### Scenario: Optional view inputs and ownership
+
+- **WHEN** a view also requests contact shadows, GTAO or transparent scene inputs
+- **THEN** all consumers share one input budget slot and at most one surface prepass, including on replay of an admitted display frame
+- **AND** physical target accounting includes opaque mips, the depth hierarchy and half-resolution trace at the current pixel extent and releases them on disable, resize, retirement or device loss
+
+#### Scenario: Unselected or unavailable reflections
+
+- **WHEN** SSR is absent, the selector returns false, the tier lacks HDR or high quality, or the camera exceeds its scene-input budget
+- **THEN** the view retains its normal lighting with zero SSR passes or targets
+- **AND** web releases without an SSR configuration omit its shaders
+
+### Requirement: Single-Frame Deterministic Post-Process Edge Anti-Aliasing
+
+The renderer MUST support an opt-in, presentation-only `aa` policy on spatial views. It MAY be fixed or selected per camera and destination. A selector MUST return the same mode for preparation, display and capture of the same view state. Filters MUST use only the current view's display color after camera effects, before `afterPost` and screen UI.
+
+#### Scenario: A single-sample view smooths edges identically across repeated captures
+
+- **WHEN** a single-sample view selects `"auto"`
+- **THEN** the renderer applies three-pass SMAA 1x on `medium` and `high`, and single-pass FXAA 3.11 on `low`
+- **AND** repeated renders of the same state on the same device produce bit-identical output without temporal history
+
+#### Scenario: A change in effective MSAA applies to the current frame
+
+- **WHEN** a view selects `"auto"` and uses hardware MSAA
+- **THEN** it skips the filter
+- **AND** a destination reader that forces single sampling enables the filter immediately for that view and removing the reader restores the direct path on that frame
+- **AND** selecting `"fxaa"` or `"smaa"` explicitly applies that filter regardless of sample count
+
+#### Scenario: The web build and renderer omit unused filters
+
+- **WHEN** a game uses only 2D rendering, omits `aa`, or sets it to `"off"`
+- **THEN** the web release omits both filter implementations, shader sources and lookup tables, and the renderer allocates no AA programs, targets or tables
+- **AND** a fixed FXAA configuration omits the SMAA shaders and lookup tables
+
+#### Scenario: A named camera target is the only spatial output
+
+- **WHEN** a 64 by 64 named camera target selects automatic AA at startup or after device recovery
+- **THEN** preparation matches the target's output format and sample count, including a declared target that finishes loading before the first draw
+- **AND** the first prepared frame runs the selected filter without synchronous filter pipeline creation
+
+#### Scenario: A loading screen keeps drawing during asynchronous preparation
+
+- **WHEN** the loading screen presents more than 60 frames during camera effect or spatial AA preparation
+- **THEN** targets referenced by pending pipelines remain valid through compilation
+- **AND** unrelated idle targets expire normally and each preparation releases its targets on completion, interruption or failure
+- **AND** late compiler results from cancelled requests or lost devices cannot access released targets
+
+#### Scenario: Independent camera outputs keep UI sharp
+
+- **WHEN** a selector enables AA on a named spatial target or a single viewport
+- **THEN** the filter samples only that view and leaves neighboring views, 2D cameras and screen UI sharp
+- **AND** device recovery prepares the active filter for the replacement device before the first prepared frame
+
+#### Scenario: View diagnostics include the active filter's intermediate targets
+
+- **WHEN** a 129 by 97 view with no camera effects changes from disabled AA to SMAA 1x
+- **THEN** its intermediate byte count increases by 125,130 bytes for display color, edges and weights
+- **AND** each active graph attachment counts once per physical slot alongside the spatial attachments, even when post effects reuse a slot
+- **AND** shared lookup textures, preparation targets and idle pool storage count only in device totals
+
+#### Scenario: A prepared screen view can acquire a UI backdrop
+
+- **WHEN** a registered UI backdrop becomes visible on a prepared spatial view with antialiasing enabled
+- **THEN** the filter writes to the new scene target before the UI samples it
+- **AND** the view uses prepared filter pipelines on the first frame with the backdrop
+
+### Requirement: Physical Camera Optics in the Linear HDR Post Pipeline
+
+The linear spatial post-processing chain MUST support opt-in presentation-only camera optics: log-luminance auto-exposure with bright/dark adaptation rates, depth-guided Bokeh Depth-of-Field with near/far separation, and 3D LUT color grading (`.cube` / `Data3DTexture`).
+
+#### Scenario: Auto-exposure adapts smoothly across bright-to-dark luminance transitions
+
+- **WHEN** a camera enables auto-exposure with `minEv`, `maxEv`, `speedUp`, and `speedDown` and moves from a bright exterior (`> 4.0` linear luminance) into a dim interior (`< 0.2`)
+- **THEN** the log-luminance average drives view exposure smoothly within `[minEv, maxEv]` before tone mapping without altering simulation state
+
+#### Scenario: Depth-guided Bokeh DoF blurs foreground and background without sharp-edge bleed
+
+- **WHEN** a camera enables Bokeh Depth-of-Field with `focusDistance`, `aperture`, and `maxBlurRadius`
+- **THEN** out-of-focus background objects blur proportionally to Circle of Confusion without leaking across in-focus foreground silhouettes, while out-of-focus foreground spreads softly over sharper backgrounds
+
+#### Scenario: 3D LUT color grading applies trilinear color transforms deterministically
+
+- **WHEN** a view attaches a validated 3D color-grading LUT asset (`16^3` to `32^3`) with intensity in `[0, 1]`
+- **THEN** both WebGL2 (`sampler3D`) and WebGPU (`Lut3DNode`) apply identical half-texel-aligned trilinear LUT lookup after tone mapping
+
+### Requirement: Spatial mipmapping and hardware anisotropic filtering
+
+Static linear-filtered 3D surfaces and default glTF samplers SHALL generate or consume mipmaps. Explicit glTF filters SHALL be preserved. Live render targets and dynamic canvases SHALL default to one level and generate mips for non-default linear sampling. Only linear magnification, minification and mip interpolation together SHALL allow anisotropy above one on WebGL2 and WebGPU.
+
+#### Scenario: Grazing floor and voxel prop in one view
+
+- **WHEN** a perspective camera views a receding linear-filtered terrain plane alongside a nearest-filtered voxel model at high quality
+- **THEN** the terrain plane samples with the tier-bounded hardware anisotropy and remains sharp at shallow grazing angles while the voxel model retains crisp texel edges with anisotropy disabled
+
+#### Scenario: Shared model texture with distinct samplers
+
+- **WHEN** two glTF materials share one image with one using linear mipmap filtering and another using nearest filtering on WebGL2 and WebGPU
+- **THEN** only the linear trilinear binding enables anisotropy above one, both backends agree within tolerance, and zero graphics validation errors occur
+
+#### Scenario: A live target returns to default sampling
+
+- **WHEN** a linear camera target loses its last transformed reader and the default binding remains active
+- **THEN** the renderer retires the optional mip chain and keeps the single-level conversion
+
+### Requirement: Spatial sampler limits and storage
+
+The renderer SHALL cap anisotropy by the device and active tier (low 1, medium 4, high 8). `Surface3D.anisotropy` SHALL accept integers from 0 to 16. Zero selects the tier default and a positive value caps the request. WebGL2 without the extension SHALL use one. WebGPU SHALL allow the driver to clamp requests further. Compatible sampler views SHALL share physical storage.
+
+#### Scenario: Material migration and live quality changes
+
+- **WHEN** an older surface with no anisotropy field migrates to version 3 and a second material caps the same image at two
+- **THEN** the first follows quality changes, the second respects its ceiling, and compatible image regions share one charged mip chain across distinct wrapping, UV transforms and limits
+
+#### Scenario: Frozen coverage outlives its producer
+
+- **WHEN** a retained selection reads an old transformed sampler while its source or filter changes
+- **THEN** the old conversion remains available and counted once until its last reader releases it, and idle transformed-only views release their storage
+
+#### Scenario: A frozen masked model survives a quality change
+
+- **WHEN** a frozen target and a live view display a masked glTF model and the quality tier changes
+- **THEN** live materials and their `SurfaceOverride3D` clones use the new tier, frozen picks retain the original image and sampler, and both share the same physical mip chain until their readers release it
+
+### Requirement: Independent detail texture binding
+
+A managed spatial writer SHALL accept an optional `detail` texture handle. A shader reading it SHALL require a valid handle before publishing its first sample. It SHALL repeat on both axes, use the individual source's mip and filter policy and respect the surface anisotropy limit. The renderer SHALL track both inputs for target ordering, visibility, conversion storage and release.
+
+#### Scenario: Independent map and detail updates
+
+- **WHEN** a writer commits both images, later changes only one and then attempts to replace a required image with zero
+- **THEN** the first change retains the other image, the invalid update preserves the complete previous sample, and a time-only commit preserves both images
+
+#### Scenario: Bound detail lifetime and feedback
+
+- **WHEN** a surface reads one image through clamped map and repeated detail views
+- **THEN** the views share compatible physical storage, an unavailable image suppresses the draw, the detail-only view retires after its last use and a read of a writing or later target identifies the offending shader and input
+
+### Requirement: Perspective sky filtering
+
+Perspective views SHALL select the visible sky's linear mip level from its equirectangular resolution and projection in physical pixels. Longitude SHALL wrap continuously and latitude SHALL clamp at the poles.
+
+#### Scenario: Small perspective view minifies the sky
+
+- **WHEN** a perspective view minifies the sky image
+- **THEN** the sky and WebGL2 horizon blend sample the same panorama level across the longitude seam, magnified and orthographic views use level zero, and lighting retains its own roughness selection
+
+### Requirement: Native GPU compressed textures in spatial scenes
+
+When a graphics device supports ASTC and a standalone 3D texture or 3D model image ships a pre-baked multi-mip ASTC variant, the renderer SHALL upload the compressed mip chain directly to the GPU without decoding it into an uncompressed RGBA render target. Devices lacking ASTC support SHALL load the declared uncompressed fallback transparently.
+
+#### Scenario: Direct compressed upload on ASTC-capable hosts
+
+- **WHEN** a 3D surface and a glTF model reference assets with pre-baked multi-mip ASTC variants on an ASTC-capable device
+- **THEN** both upload compressed mip levels directly, GPU texture memory metrics report compressed mip-chain bytes rather than RGBA8 bytes, and disabling ASTC capability falls back to the uncompressed image with matching visual orientation and color space
+
+### Requirement: Mipmap- and anisotropy-aware block-edge deblocking
+
+Spatial surfaces using large-block ASTC textures (`6x6` through `12x12`) SHALL support opt-in GPU block-edge deblocking across both trilinear-only and hardware anisotropic modes. The filter SHALL use `highp` 2×2 UV Jacobian singular values, exact NPOT mip dimensions, explicit-gradient neighbor taps and interior early-out skipping, and SHALL bypass fallback images, numeric data maps and single-block coarse mips.
+
+#### Scenario: Synthetic per-mip checkerboard under trilinear and grazing anisotropic views
+
+- **WHEN** a non-power-of-two multi-mip surface carries a synthetic `12x12` block-aligned checkerboard in every mip level and is rendered face-on through trilinear transitions, at an 8:1 grazing angle with 8x anisotropy, and rotated 45 degrees diagonally
+- **THEN** block interiors show near-zero change between deblocking on and off, while block seams at every sampled mip level show aligned smoothing with zero derivative spikes across mip transitions on both WebGL2 and WebGPU
+
+#### Scenario: Uncompressed fallback and data-map guard
+
+- **WHEN** a surface enables deblocking on a texture whose host falls back to PNG, or on a normal or metallic-roughness map, or on a low quality tier with deblocking disabled
+- **THEN** the deblocking filter is bypassed and sampling incurs zero extra neighbor fetches
+
+### Requirement: Observable lifetime of managed shader inputs
+
+A spatial surface or post-processing writer SHALL expose a read-only `isCurrent()` query for its ownership of the target. This query SHALL reflect the same lifetime check as a write. Invalidated writers SHALL still reject writes.
+
+#### Scenario: Rebind a surface after a context loss or timeline replacement
+
+- **WHEN** the rendering device or the owning timeline changes, the component is removed, or a newer writer takes its place
+- **THEN** the old writer reports false and the new writer can publish its current inputs without interference from releasing the old one
+
+#### Scenario: Reject an invalid value while retaining ownership
+
+- **WHEN** a writer receives invalid input for one sample
+- **THEN** the last valid sample is retained and the writer still reports true until released or invalidated
+
+### Requirement: Deblocking diagnostic inspection and difference visualization
+
+The spatial renderer SHALL expose a presentation-only diagnostic mode for deblocking verification that supports toggling deblocking on or off, split-screen comparison, and amplified absolute-difference output (`abs(on - off) * gain`, defaulting to `8`) without mutating simulation state.
+
+#### Scenario: Visualize active block-edge filter footprint
+
+- **WHEN** diagnostic inspection renders a `12x12` synthetic checkerboard texture in amplified difference mode with gain `8`
+- **THEN** interior block pixels render black, active block-boundary pixels highlight the exact mip-level block lattice, and toggling deblocking off reduces the difference image to zero without changing simulation hashes
+
+### Requirement: Real-Time 3D Render Debug Visualization Modes
+
+The 3D renderer MUST support opt-in per-view diagnostic visualization modes (`"none"`, `"albedo"`, `"normal"`, `"roughness"`, `"metalness"`, `"linearDepth"`, `"shadowCascades"`, `"lightClusters"`, `"overdraw"`, `"mipDensity"`, `"aoBentNormal"`, `"ssil"`, `"ssr"`, `"wireframe"`) across WebGL2 and WebGPU, stripping unused debug shaders from production builds when disabled.
+
+#### Scenario: Shadow cascade and light-cluster heatmaps visualize live spatial partitioning
+
+- **WHEN** a developer switches a camera view to `"shadowCascades"` or `"lightClusters"` debug mode
+- **THEN** the viewport overlays false-color cascade split bands or per-cluster active local light density heatmaps matching the live shadow and cluster assignments
+
+#### Scenario: Overdraw and mip-texel density overlays reveal fill-rate and texture-resolution waste
+
+- **WHEN** a view selects `"overdraw"` or `"mipDensity"` debug mode
+- **THEN** `"overdraw"` accumulates additive per-pixel shaded-fragment counts into a readable heatmap and `"mipDensity"` colors surfaces by computed hardware mip level relative to texel density
+
+#### Scenario: Debug mode `"none"` incurs zero runtime shader or target overhead
+
+- **WHEN** debug visualization mode is `"none"`
+- **THEN** the renderer executes the unmodified production render graph with zero extra debug passes or render-target allocations
+
+### Requirement: Complete 3D Memory and Sampler Telemetry in measureScene
+
+`measureScene` (`packages/backends/render-pixi/src/three/measure.ts`) MUST account for all active 3D GPU allocations — including single 2D shadow atlases, local spot/point shadow maps, `BatchedMesh` pools, Hi-Z/SSR/SSIL/WBOIT targets, reflection probes, and peak fragment texture-unit bindings per view.
+
+#### Scenario: Scene measurement reports complete shadow atlas and BatchedMesh bytes
+
+- **WHEN** diagnostics run on a view containing a 2D shadow atlas, `BatchedMesh` groups, and local reflection probes
+- **THEN** `measureScene` includes all atlas, batch, and probe GPU byte sizes plus peak sampler count against `gpuCaps.maxTextureImageUnits`
+
+### Requirement: Multi-Layer Height-Blended Terrain Splatting and Triplanar Cliffs
+
+`@takten/graphics3d` MUST provide `TerrainSurface3D` supporting 4 to 8 PBR terrain layers driven by splat weight maps, height-map-modulated sharp crevice transitions, and automatic slope-triggered triplanar projection so steep cliffs never stretch UVs.
+
+#### Scenario: Grass and cobblestone layers blend crisply along height crevices
+
+- **WHEN** a `Terrain3D` entity binds `TerrainSurface3D` with grass and cobblestone layers using height-weighted blending
+- **THEN** grass fills recessed mortar gaps while raised stone faces remain sharp rather than washing into a soft alpha gradient
+
+#### Scenario: Steep terrain cliff switches smoothly to triplanar projection
+
+- **WHEN** terrain surface normal slope exceeds the configured `triplanarSlopeThreshold`
+- **THEN** world-space triplanar blending replaces planar XZ UVs smoothly without visible horizontal stretching or world-normal inversion
+
+### Requirement: Stochastic Hex-Tiling Anti-Repetition and Micro-Detail Maps
+
+`Surface3D` and `TerrainSurface3D` MUST support opt-in 3-tap hexagonal stochastic tiling (`hexTiling: bool`, `hexScale`, `hexContrast`) and distance-faded micro-detail albedo/normal maps to eliminate visible texture grid repetition across large surfaces.
+
+#### Scenario: Expansive ground plane removes macro tiling artifacts with continuous mipmaps
+
+- **WHEN** a repeating ground texture enables `hexTiling` on a large plane viewed at a grazing angle
+- **THEN** hexagonal cell randomization breaks grid periodicity while preserving crisp mipmap selection via explicit UV gradients and rotated normal-map shading
+
+### Requirement: Parallax Occlusion Mapping with Optional Self-Shadowing
+
+`Surface3D` MUST support opt-in Parallax Occlusion Mapping (`heightMap`, `parallaxScale`, `parallaxSteps`, `parallaxSelfShadow`) on `medium` and `high` quality tiers, degrading cleanly to normal mapping on `low` tier.
+
+#### Scenario: Cobblestone wall exhibits view-dependent depth parallax and self-shadowing
+
+- **WHEN** a surface binds a linear height map with `parallaxScale > 0` on `high` tier
+- **THEN** the fragment shader displaces albedo, normal, roughness, and AO UVs along the tangent view ray with binary hit refinement and optional directional self-shadowing
+
+### Requirement: Deterministic Instanced Foliage with GPU Wind and Actor Bending
+
+`@takten/procgen` SHALL provide seeded `scatterSurface` placements. `@takten/graphics3d` SHALL animate `Foliage3D` model slots using the shared weather `WindField3D` and bend them away from displayed `FoliageBender3D` actors. The same presentation sample SHALL drive every occurrence of a species without advancing simulation state.
+
+#### Scenario: Identical seed and heightfield yield bit-identical foliage placements
+
+- **WHEN** two runs build an instanced vegetation patch from the same seed, density, slope/altitude mask, and `Terrain3D` heightfield
+- **THEN** every instance transform and scale is bit-identical across runs and each compatible mesh and material batch uses one instanced draw per pass
+
+#### Scenario: A distant grass patch recedes
+
+- **WHEN** a short grass batch has an authored fade interval and the active camera moves from its start to its end
+- **THEN** the grass tips recede continuously toward the ground, including in still air, while their roots stay in place
+
+#### Scenario: Moving character bends nearby grass cleanly and recovers after passing
+
+- **WHEN** an entity tagged as a foliage bender walks through a `Foliage3D` grass field
+- **THEN** blades within the actor's radius tilt radially outward via the rolling world-space bend map and relax smoothly back upright after the actor moves on
+
+### Requirement: Continuous terrain paint and landscape detail
+
+A terrain material SHALL preserve authored paint and blend soil, stone and vegetation by altitude, inclination and local relief. Scattering SHALL use an explicit seed, a density mask and the exact support surface. Both authored and scattered plants SHALL participate in instance rendering and distance-based detail selection.
+
+#### Scenario: Split a hillside into chunks
+
+- **WHEN** the same hillside is populated as a single rectangle and as adjoining rectangles in reverse order
+- **THEN** each accepted point has the same transform, elevation and species in both results, with no duplicates at shared edges
+- **AND** removing density in one patch leaves surviving plants in place
+
+#### Scenario: Paint and change detail
+
+- **WHEN** a brush modifies the ground and the view switches between geometric levels
+- **THEN** the painted tint remains visible and surface features stay anchored in local metres
+- **AND** a zero weight mask has a defined base material and finite lighting
+
+### Requirement: View-specific continuous rigid model levels
+
+A positive `VisibilityRange3D.transition` SHALL request exact detail before the hard error or distance boundary. The renderer SHALL render a full base during loading and complementary coverage while both levels are active. A zero band SHALL retain discrete selection and its hysteresis.
+
+#### Scenario: Zoom and return
+
+- **WHEN** an orthographic view crosses the transition twice and another view continues to show the same model close up
+- **THEN** the first view shows the same coverage for the same projected error in either direction, and the second retains its own level
+- **AND** transparent parts draw once, displayed picks identify the original entity and a missing fine asset never leaves holes
+
+### Requirement: Authored roots in merged vegetation
+
+A primitive MAY carry `_TAKTEN_FOLIAGE`, one non-normalized FLOAT SCALAR per vertex. Each value SHALL be a finite, nonnegative height above that plant's root in local metres. Zero SHALL pin the vertex. Without the attribute, use local Y relative to `Foliage3D.rootY`. Import, generated levels and native packing SHALL preserve the heights independently of UV and color.
+
+#### Scenario: Two plants share a draw on a hillside
+
+- **WHEN** a merged mesh contains plants with distinct ground heights, a rigid prop and a painted cutout
+- **THEN** both feet and the prop stay fixed while the two tips move according to their own authored heights and the cutout retains its original shape
+- **AND** geometry without this attribute pays no extra vertex storage
+
+#### Scenario: Invalid root stream
+
+- **WHEN** a height stream contains a negative or non-finite value, a different count or an invalid type
+- **THEN** import rejects the candidate with its primitive and attribute location before publication
+
+### Requirement: Planar Reflection Cameras with Oblique Near-Plane Clipping
+
+`@takten/graphics3d` MUST provide a `PlanarReflection3D` component that renders a mirrored virtual view using an oblique near-plane projection aligned to the reflector plane (eliminating behind-plane geometry in hardware) into a pooled target tracked by `PhysicalResourceLedger`, preventing recursive self-reflection.
+
+#### Scenario: Mirror or calm water reflects overhead scene without behind-plane artifacts
+
+- **WHEN** an entity with `PlanarReflection3D` lies between a ceiling light above and submerged geometry below
+- **THEN** the planar reflection target captures the mirrored ceiling light cleanly while hardware oblique near-plane clipping discards all geometry below the reflector plane under both standard-Z and reversed-Z
+
+#### Scenario: Two facing mirrors never trigger infinite reflection recursion
+
+- **WHEN** two `PlanarReflection3D` mirrors face each other in the same view
+- **THEN** each planar reflection pass masks out planar reflector receivers (falling back cleanly to IBL inside secondary reflections) and respects the per-view planar reflection budget
+
+### Requirement: Physical Water3D Pipeline with Gerstner Waves, Refraction, Caustics, and Foam
+
+`@takten/graphics3d` MUST provide a `Water3D` component delivering deterministic Gerstner wave displacement, depth-based Beer-Lambert absorption, foreground-rejected screen-space refraction, depth-reconstructed underwater caustics, Fresnel reflections, and depth-gap shoreline foam across WebGL2 and WebGPU.
+
+#### Scenario: Foreground character standing in front of water does not smear into refraction
+
+- **WHEN** an opaque character stands between the camera and a refracting `Water3D` surface
+- **THEN** refracted UV offsets whose sampled opaque depth is closer to the camera than the water fragment fall back to the unperturbed water pixel depth so the character never bleeds into the water interior
+
+#### Scenario: Shallow water shows clear seabed caustics and shoreline foam while deep water absorbs light
+
+- **WHEN** a sloped seabed descends beneath a `Water3D` plane
+- **THEN** shallow depths reveal Beer-Lambert-tinted seabed pixels with animated caustics and shoreline contact foam while deeper water transitions smoothly to deep absorption color and Fresnel sky/planar reflections
+
+#### Scenario: Deterministic Gerstner evaluation aligns GPU waves with CPU queries
+
+- **WHEN** gameplay queries water surface height at `(x, z, t)` via the shared `@takten/math` Gerstner evaluator
+- **THEN** the returned elevation matches the rendered `Water3D` vertex displacement within float32 tolerance across runs
+
+### Requirement: Interactive World-Space Water Ripples
+
+`Water3D` MUST support an optional camera-centered 2D wave-equation ripple heightfield driven by moving `WaterDisturber3D` entities that perturbs water normals and crest foam around wakes and splashes.
+
+#### Scenario: Moving boat or actor leaves expanding wake ripples on water
+
+- **WHEN** a `WaterDisturber3D` entity moves across a `Water3D` surface on `medium` or `high` tier
+- **THEN** concentric wake ripples propagate across the ripple target, perturb specular reflection normals smoothly, and damp back to calm water after the disturber exits
+
+### Requirement: Two-Phase Zero-Popping Hi-Z Occlusion Culling on WebGPU
+
+On WebGPU views with occlusion culling enabled, the 3D renderer MUST execute a two-phase Hi-Z GPU occlusion pass using `drawIndexedIndirect`: Phase 1 renders previously visible opaque batches and builds the current-frame Hi-Z pyramid, and Phase 2 tests remaining in-frustum AABBs against the fresh Hi-Z pyramid and draws newly revealed geometry in the same frame.
+
+#### Scenario: Occluded buildings behind a hill are skipped without CPU readback stalls
+
+- **WHEN** 500 static props sit completely behind an opaque ridge in a WebGPU view with Hi-Z occlusion culling enabled
+- **THEN** Phase 1 and Phase 2 compute culling skip occluded AABBs entirely on the GPU without calling `mapAsync`, while reporting occluded batch counts in frame diagnostics
+
+#### Scenario: Instant camera cut reveals hidden objects with zero 1-frame popping
+
+- **WHEN** the camera teleports or cuts instantly behind a wall that occluded geometry on the previous frame
+- **THEN** Phase 2 evaluates all previously hidden in-frustum objects against the current frame's Hi-Z pyramid and renders every newly visible mesh on the exact cut frame
+
+### Requirement: Zero-Stall Conservative Occlusion Culling on WebGL2
+
+On WebGL2 views with occlusion culling enabled, the renderer MUST cull occluded large chunks and static volumes conservatively without blocking the main thread on GPU query readbacks, automatically bypassing stale occlusion tests across camera cuts or rapid teleports.
+
+#### Scenario: WebGL2 never stalls waiting for synchronous occlusion query results
+
+- **WHEN** a WebGL2 view enables occlusion culling on dense static geometry
+- **THEN** occlusion visibility uses either coarse software Hi-Z evaluation of major occluders or strictly non-blocking asynchronous query availability checks, never blocking on pending results
+
+### Requirement: Shadow-Caster Receiver-Intersection Culling
+
+Before rasterizing directional or local shadow maps, the renderer MUST cull shadow casters whose bounding volumes lie outside the intersection of the light frustum and the visible camera receiver volume extruded toward the light.
+
+#### Scenario: Behind-camera casters unable to cast shadows into the viewport are skipped
+
+- **WHEN** a directional shadow caster stands outside the camera view such that its projected shadow falls completely behind the camera frustum
+- **THEN** the shadow pass excludes that caster while retaining off-screen casters positioned between the sun and visible receivers
+
+### Requirement: Thin exterior shadow for visible characters
+
+An opted-in model or primitive SHALL darken only the immediate exterior of its visible silhouette, within two physical pixels. The effect SHALL respect alpha cutouts, camera clipping and opaque foreground depth. Adjacent marked parts SHALL form a single mask. A view without participants SHALL avoid the extra mask storage and filter work.
+
+#### Scenario: A character aims from cover
+
+- **WHEN** a marked character and weapon overlap in front of the sky and partly behind a solid wall
+- **THEN** the visible exterior has a soft dark edge and the interior of the weapon and character stays unchanged
+- **AND** the wall and HUD retain their colors and a wholly hidden character contributes no outline
+
+#### Scenario: Marked and unmarked instances
+
+- **WHEN** two instances share an opaque mesh and material but only one requests the shadow
+- **THEN** only the marked instance darkens its surroundings and the effect follows its displayed pose
+
+### Requirement: True Depth-Stencil Attachment for Stencil Cutaway and X-Ray Silhouettes
+
+When a view contains any active `Cutaway3D` with `mode: "stencil"` or any occluded `Silhouette3D` entity, `SpatialDevice` MUST allocate a depth-stencil attachment (`DEPTH24_STENCIL8` / `depth24plus-stencil8`) and execute true hardware stencil masking without throwing or falling back to dither.
+
+#### Scenario: Stencil Cutaway3D masks foreground occluders cleanly without throwing
+
+- **WHEN** a camera sets a cutaway focus over a wall tagged with `Cutaway3D.mode: "stencil"` and `fallback: "require"`
+- **THEN** the renderer writes the cutaway mask into the hardware stencil buffer and masks the wall crisply across WebGL2 and WebGPU without error
+
+#### Scenario: Occluded character renders an X-ray silhouette without double-drawing visible parts
+
+- **WHEN** a character with `Silhouette3D` stands partially behind an opaque wall
+- **THEN** only the depth-occluded portion behind the wall renders the silhouette tint/rim while visible parts render normally with zero self-overlap artifacts
+
+### Requirement: Depth-Normal Ink Edges
+
+A view SHALL support optional stylized ink edges along depth and normal discontinuities.
+
+#### Scenario: A hard crease crosses a smooth floor
+
+- **WHEN** a view enables ink edges around a hard crease on an otherwise smooth surface
+- **THEN** the crease receives an ink edge and the continuous floor keeps its shading
+
+### Requirement: Stylized Toon PBR Shading Mode
+
+`Surface3D.kind` MUST support `"toon"` providing stepped or 1D ramp diffuse shading, cool/warm shadow tinting, crisp stylized specular bands (including optional Kajiya-Kay anisotropic hair highlight), and Fresnel rim illumination while remaining compatible with Takten shadows, decals, and post-processing.
+
+#### Scenario: Toon character receives CSM shadows and stepped ramp lighting cleanly
+
+- **WHEN** a character uses `Surface3D.kind: "toon"` with a 3-band shading ramp and directional shadow reception
+- **THEN** lit, midtone, and shadowed regions map crisply to the ramp bands and shift toward `shadowTint` without breaking HDR tone mapping or Bloom
+
+### Requirement: Global Dynamic Surface Weather Modulation
+
+`@takten/graphics3d` MUST provide `WeatherSurface3D` enabling view-level dynamic wetness (porosity-aware albedo darkening, roughness flattening, animated upward-facing raindrop ripples) and world-up/occlusion-masked snow or dust accumulation across lit opaque surfaces.
+
+#### Scenario: Increasing wetness darkens porous stone and increases specular sheen
+
+- **WHEN** `WeatherSurface3D.wetness` ramps from `0.0` to `1.0` on a porous stone floor and a metallic pillar
+- **THEN** porous stone (`metalness == 0`) darkens albedo proportionally to porosity while dropping roughness to reflect sky/SSR highlights, whereas metallic surfaces keep accurate metal reflectance without dark over-absorption
+
+#### Scenario: Snow accumulates on upward-facing exposed surfaces while avoiding sheltered undersides
+
+- **WHEN** `WeatherSurface3D.snow` increases above `0.0`
+- **THEN** upward-facing roofs and ground slopes blend smoothly toward snow albedo and roughness while vertical walls and undersides remain clear
+
+### Requirement: Sample painted terrain density for display scatter
+
+An authored terrain MAY carry a single normalized density value per terrain vertex. Its density sampler SHALL interpolate on the same full-resolution triangles as height, with zero density outside the terrain or where the optional mask is absent. Using the mask for presentation SHALL preserve height queries, tint, simulation inputs and replay compatibility.
+
+#### Scenario: Thin one side of a path
+
+- **WHEN** a project uses the mask to scatter the same seed and spacing before and after lowering density in part of a slope
+- **THEN** surviving candidates keep their positions, rotations and scales, and candidates outside triangles touched by changed samples keep their previous acceptance
+- **AND** switching display detail or generating adjacent tiles separately produces the same set of poses as a single full-resolution query
+
+#### Scenario: Load and inspect a mask
+
+- **WHEN** an existing terrain has no mask and a project already supplies its own scatter rule
+- **THEN** painting is available from an empty mask and the existing rule still controls placement until the project chooses the mask
+- **AND** a malformed mask reports the terrain file and invalid count or sample at import
+
+### Requirement: Per-Submesh Rigid Instancing for Multipart Models
+
+The 3D instancing pipeline MUST decompose rigid (unposed or rest-posed) multipart `Model3D` instances into per-primitive world-baked submissions grouped by compatible geometry, material, layer, shadow, and cutaway state instead of falling back to individual draws.
+
+#### Scenario: Identical multi-material models collapse into one instanced draw per submesh
+
+- **WHEN** a scene places 100 unposed copies of a 3-part rigid GLB model with distinct transforms
+- **THEN** the renderer emits 3 `InstancedMesh` draws (one per unique submesh) instead of 300 separate draws, preserving exact child transforms, `SurfaceOverride3D`, shadows, and GPU pick identity
+
+#### Scenario: Animated or sheared multipart hierarchies fall back cleanly per affected part
+
+- **WHEN** one instance of a multipart model has active node animation or shear transform
+- **THEN** only incompatible parts fall back to individual submission while unaffected rigid instances remain batched
+
+#### Scenario: A cutaway group applies only to its own view
+
+- **WHEN** otherwise compatible non-casting ranged placements in different cutaway groups appear in a clear view and a focused view on a layer outside all visible decal receiver masks
+- **THEN** the clear view shall batch those placements together and the focused view shall preserve the marked opening, independent of view order
+- **AND** held picks shall retain the displayed opening and owner, while shadow coverage and interior visibility continue to respect their authored groups
+
+#### Scenario: Decal receivers retain independent projection bounds
+
+- **WHEN** a visible projector targets a layer containing ranged placements in different inactive cutaway groups
+- **THEN** each group shall retain its own receiver bounds, normal-map requirements and sampler budget even when the placements otherwise qualify for the same batch
+
+### Requirement: Heterogeneous Multi-Geometry Batching via BatchedMesh
+
+The 3D renderer MUST support grouping static opaque drawables that share a compatible material and vertex attribute layout across distinct geometries into Three.js `BatchedMesh` containers with per-object frustum culling, physical ledger accounting, and `BatchStats` diagnostics.
+
+#### Scenario: Distinct static props sharing one material draw in a single BatchedMesh
+
+- **WHEN** a view renders multiple distinct static geometries (such as modular tiles or `.voxel` parts sharing an atlas material) eligible for `BatchedMesh` batching
+- **THEN** the renderer packs their vertex/index buffers into a shared `BatchedMesh`, submits them in one multi-draw call, and culls off-screen instances individually
+
+#### Scenario: Exceeding geometry or vertex pool capacity splits deterministically without losing draws
+
+- **WHEN** the total vertex, index, or instance count exceeds a single `BatchedMesh` pool limit
+- **THEN** the batcher opens an overflow `BatchedMesh` deterministically and reports accurate instance, draw, reallocation, and upload metrics in `BatchStats`
+
+### Requirement: Instanced Skinned Crowds via Shared Bone-Palette Texture
+
+The 3D renderer MUST batch compatible `SkinnedMesh` actors sharing geometry, material, and joint count into a single instanced draw reading per-instance skinning matrices from a shared bone-palette texture, with optional offline Vertex Animation Texture (VAT) playback for distant crowds.
+
+#### Scenario: Animated character crowd collapses into one instanced skinned draw
+
+- **WHEN** 32 animated `SkinnedMesh` entities share the same model geometry, material, and skeleton joint count
+- **THEN** the renderer packs all 32 live joint palettes into rows of a shared float bone-palette texture and renders the crowd in one instanced draw call across color, shadow, and pick passes
+
+#### Scenario: Actors exceeding maximum bone-palette texture height split cleanly across batches
+
+- **WHEN** the active skinned crowd count exceeds the device's `maxTextureSize` row capacity
+- **THEN** the renderer splits the crowd deterministically across multiple instanced batches without corrupting bone rows
+
+### Requirement: Tight Bone-Envelope and Morph-Delta Frustum Bounds
+
+The 3D renderer MUST compute conservative bind-space per-joint bounding spheres and maximum morph displacement bounds at model load time and update live world-space bounding spheres per frame for `SkinnedMesh` and morph-target meshes instead of disabling `frustumCulled` unconditionally.
+
+#### Scenario: Off-screen animated character is frustum-culled accurately
+
+- **WHEN** a `SkinnedMesh` character walks completely outside the camera frustum
+- **THEN** its bone-envelope bounding sphere fails the frustum test and the renderer skips submitting it to the main color pass
+
+#### Scenario: Character with extended limbs near frustum edge does not pop out
+
+- **WHEN** a `SkinnedMesh` root pivot lies just outside the frustum while an animated arm or weapon extends inside the viewport
+- **THEN** the union of live bone-envelope spheres intersects the frustum and keeps the mesh visible without popping
+
+### Requirement: View-specific geometric detail with stable instance identity
+
+Each view SHALL choose the coarsest eligible authored mesh by physical screen error and distance with hysteresis. It SHALL report requested and displayed levels and any fallback. Only compatible occurrences at the selected level SHALL share a submission. Displayed picks SHALL use that picture's geometry, coverage and occurrence identity. Authors SHALL retain access to exact source geometry.
+
+#### Scenario: Cross either detail threshold
+
+- **WHEN** a perspective view retreats and approaches, then an orthographic view changes span at fixed distance, with samples oscillating inside the configured hysteresis band
+- **THEN** either hard error or distance violation requests finer geometry, coarsening waits for both margins, oscillation causes no repeated switch and a change to physical pixel height affects error in the correct view alone
+
+#### Scenario: Inspect two levels of the same occurrence
+
+- **WHEN** a close view selects exact geometry while a distant view batches simplified copies with one incompatible slot override and a held target retains an earlier level
+- **THEN** each view matches individual draws at its selected level, a pick through a silhouette difference follows the displayed mesh and both hits resolve the correct source occurrence
+- **AND** exact inspection recovers the original surface, eligible copies take fewer submissions and a recycled entity cannot inherit a pending hit
+
+#### Scenario: Maintain a placement across display passes
+
+- **WHEN** a model survives startup, changes its range, layer, transform, attachment, surface or resource generation, and the World is restored or its slot reused
+- **THEN** every camera sees the current occurrence with the same level, draw order, target dependencies and displayed picks as a fresh selection at the same sample
+- **AND** an unchanged group retains its bounds while changed and removed members affect the next selection
+
+#### Scenario: Edit placements sharing a model generation
+
+- **WHEN** a pass fails while other members have pending column edits, then the selector is corrected and the shared model is replaced
+- **THEN** the next successful pass uses every edited placement and the published generation, including occurrences that entered the view after the edit
+- **AND** a layer with an offscreen edge shadow caster keeps its attachment layout as the camera moves
+
+#### Scenario: Select different parts of a retained model
+
+- **WHEN** cameras see different parts of repeated rigid models and a cutaway, projector, shadow pass or transform changes which parts can batch
+- **THEN** each view sees the same ordered occurrences, instance transforms, fallback reasons and displayed picks as fresh selection, including offscreen parts needed by shadows
+- **AND** a change to a cutaway field between views takes effect in the next selection, and an unchanged instance at the same batch offset requires no new upload
+
+### Requirement: Continuous terrain across streamed levels
+
+Terrain SHALL share the source height samples, axes, origin and triangle splits of the exact surface. Adjacent levels SHALL preserve continuous positions and normals at shared boundaries, including corners and delayed transitions. Authors SHALL be able to blend repeatable surface layers by normalized weights with a defined zero-weight choice.
+
+#### Scenario: Sample a rectangular heightfield
+
+- **WHEN** exact terrain with unequal row and column counts, an asymmetric slope and a nonplanar cell is compared with physical probes at vertices, interiors, diagonals and chunk boundaries
+- **THEN** heights agree within one millimeter, orientation matches and the same visual surface also renders without a physics provider
+
+#### Scenario: Hold back one neighbor
+
+- **WHEN** four chunks meet, one level is delayed and another changes twice while the camera crosses their shared edge
+- **THEN** color, depth, picks and shadows show continuous coverage with matching boundary shading on every refresh, and all-zero material weights select the first layer
+
+### Requirement: Conservative interior and opening visibility
+
+Each view SHALL reject enclosed geometry and local lights only when their contribution is excluded for that view. Visibility SHALL traverse connected openings in both directions, preserve exterior views and account for multiple paths, moving boundaries and cutaways. Ambiguous coverage SHALL retain candidates. This culling SHALL have no effect on geometric visibility notifications or simulation queries.
+
+#### Scenario: Look inward and outward through connected zones
+
+- **WHEN** opposite cameras look through two aligned openings, one from outside and one from inside, then change order while an opening closes
+- **THEN** the visible interior, the exterior beyond it and a light reaching through the opening match uncapped rendering in each direction, and the sealed zone contributes zero hidden color draws or isolated light work
+
+#### Scenario: Expose a second path
+
+- **WHEN** an opening crosses the near plane, a second opening reaches the same zone through a cycle and a cutaway exposes a part outside both projected openings
+- **THEN** every exposed part remains visible and selectable once, including at the zone boundary, and exhausting the traversal allowance reports conservative fallback without losing visible pixels
+
+#### Scenario: Compare a high view with a concurrent interior view
+
+- **WHEN** one camera rises above verified opaque enclosures while a second remains inside, a refinement is delayed and the device is restored
+- **THEN** the high view submits zero enclosed color instances and isolated interior lights, the interior view retains its visible content and exterior sightlines, and both match uncapped color, depth and picks at their displayed levels before and after recovery
+
+### Requirement: Independent shadow reach and bounded lighting
+
+Each view SHALL select shadow casters and shadow detail independently of color visibility. Offscreen casters reaching a visible receiver SHALL remain eligible. Shadows SHALL fade over the declared distance interval and cease beyond it. Directional shadows SHALL support stable texel alignment, bias, filtering and split coverage. Hemisphere and bounded local lighting SHALL respect layers, per-view limits and effect light costs.
+
+#### Scenario: Keep a shadow from a hidden source
+
+- **WHEN** an offscreen caster reaches a visible surface through an opening, a second caster exceeds its color cutoff and the view crosses the shadow fade interval
+- **THEN** eligible shadows agree with an uncapped caster reference under the chosen shadow levels and cutaway policy, fade monotonically to zero and incur no caster submission beyond their last contribution
+- **AND** a second camera with shadows disabled incurs zero shadow work and keeps its independent color selection
+
+#### Scenario: Reject a group beyond both reaches
+
+- **WHEN** shadows are enabled and a bounded group lies outside the color frustum or beyond all its color cutoffs
+- **THEN** the view skips the group once every caster has reached its cutoff, preserves eligible offscreen casters including those with unlimited reach and keeps color at the exact color cutoff
+
+#### Scenario: Stabilize directional coverage
+
+- **WHEN** a camera moves within a light-space texel, crosses a cascade overlap and then reverses with a second view using different bias and filtering
+- **THEN** the snapped center stays fixed within its quantization interval, overlap samples blend without uncovered receivers and each view matches its isolated shadow output
+
+#### Scenario: Bound local lights deterministically
+
+- **WHEN** fifty eligible local lights including effect lights compete for four slots, two contributions tie and view order reverses
+- **THEN** each view selects the same four identities as in isolation, reports its omissions and preserves the independent ground and sky colors of hemisphere lighting
+
+### Requirement: Atmospheric horizon and sky per spatial view
+
+A camera SHALL independently select a display sky and lighting environment. Distance, height and combined fog SHALL attenuate surfaces at their own depths in linear light before post-processing. A selected horizon fade SHALL meet the sky at the effective far plane. Fog SHALL preserve coverage, held pictures and screen overlays.
+
+#### Scenario: Compare horizon samples
+
+- **WHEN** two views with distinct far planes look horizontally, upward and downward through translucent layers toward the sky, including zero height falloff and a moving fog start
+- **THEN** samples stay finite and match the specified optical depths, each layer fades at its own distance, and the horizon converges to its configured sky without an exposed clip edge
+- **AND** changing only the display sky preserves image-based lighting, transparent clear pixels stay transparent and the overlay retains its original color

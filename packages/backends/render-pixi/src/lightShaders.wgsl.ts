@@ -58,16 +58,21 @@ struct SurfaceOut {
   @location(0) vWorld: vec2<f32>,
   @location(1) vUv: vec4<f32>,
   @location(2) @interpolate(flat) vSurface: vec4<f32>,
+  @location(4) @interpolate(flat) vAxes: vec4<f32>,
 };
 @vertex fn mainVertex(
   @location(0) aPosition: vec2<f32>,
   @location(1) aUv: vec4<f32>,
   @location(2) aSurface: vec4<f32>,
+  @location(3) aAxes: vec4<f32>,
 ) -> SurfaceOut {
   var out: SurfaceOut;
   out.vWorld = aPosition;
   out.vUv = aUv;
   out.vSurface = aSurface;
+  if (any(aAxes.xy != vec2<f32>(0.0)) && any(aAxes.zw != vec2<f32>(0.0))) {
+    out.vAxes = vec4<f32>(normalize(aAxes.xy), normalize(aAxes.zw));
+  }
   let mvp = globalUniforms.uProjectionMatrix * globalUniforms.uWorldTransformMatrix;
   out.position = vec4<f32>((mvp * vec3<f32>(aPosition, 1.0)).xy, 0.0, 1.0);
   out.vScreenUv = vec2<f32>(out.position.x, out.position.y * sign(globalUniforms.uProjectionMatrix[1][1])) * 0.5 + 0.5;
@@ -82,9 +87,13 @@ fn unit(v: vec2<f32>) -> vec2<f32> { return v / max(length(v), 1e-9); }
   let worldY = dpdy(in.vWorld);
   let uvX = dpdx(in.vUv.xy);
   let uvY = dpdy(in.vUv.xy);
-  let side = sign(uvX.x * uvY.y - uvY.x * uvX.y);
-  var right = unit(worldX * uvY.y - worldY * uvX.y) * side;
-  var down = unit(worldY * uvX.x - worldX * uvY.x) * side;
+  var right = in.vAxes.xy;
+  var down = in.vAxes.zw;
+  if (all(in.vAxes == vec4<f32>(0.0))) {
+    let side = sign(uvX.x * uvY.y - uvY.x * uvX.y);
+    right = unit(worldX * uvY.y - worldY * uvX.y) * side;
+    down = unit(worldY * uvX.x - worldX * uvY.x) * side;
+  }
   ${
     repeated
       ? `let uv = wrapped(in.vUv.xy, ${wrap});

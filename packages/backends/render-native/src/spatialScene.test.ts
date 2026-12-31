@@ -238,6 +238,33 @@ function setup(
   });
 }
 
+test("closing the renderer releases each live feature once, including after re-registration", async () => {
+  let disposals = 0;
+  const remove = await runTest(
+    Effect.gen(function* () {
+      const { render } = yield* setup();
+      const feature = {
+        id: "overlay",
+        hook: "afterUI" as const,
+        isActive: () => true,
+        record() {},
+        dispose() {
+          disposals++;
+        },
+      };
+      const first = render.addFeature(feature);
+      expect(render.removeFeature(feature.id)).toBe(true);
+      const last = render.addFeature(feature);
+      first();
+      expect(disposals).toBe(1);
+      return last;
+    }),
+  );
+  expect(disposals).toBe(2);
+  remove();
+  expect(disposals).toBe(2);
+});
+
 test("native camera optics follow their actual destination, lens, coverage and tier", () =>
   runTest(
     Effect.gen(function* () {
@@ -258,7 +285,10 @@ test("native camera optics follow their actual destination, lens, coverage and t
         viewport: { x: 0, y: 0, width: 127, height: 65 },
         projection: { kind: "orthographic", height: 8, near: 1, far: 100 },
       });
-      render.setViews([canvas], [{ view: portrait, texture, clearAlpha: 0.25, everyFrames: 0 }]);
+      render.setViews(
+        [canvas],
+        [{ view: portrait, texture, clearAlpha: 0.25, everyFrames: 0, samples: 4 }],
+      );
       const inspect = () => {
         render.requestFrameDiagnostic();
         draw();
@@ -284,10 +314,16 @@ test("native camera optics follow their actual destination, lens, coverage and t
         "vignette",
         "color",
       ]);
+      expect(first.resources!.views[0]).toMatchObject({
+        view: { destination: texture },
+        samples: 1,
+        reasons: ["samplesReduced"],
+      });
       expect(first.resources!.views[1]).toMatchObject({
         passes: 17,
         draws: 17,
         physicalWidth: 640,
+        reasons: [],
       });
       render.setQuality("low");
       const low = inspect();
@@ -299,6 +335,7 @@ test("native camera optics follow their actual destination, lens, coverage and t
       });
       expect(low.spatial!.views[1]).toMatchObject({ refreshed: false, draws: 0 });
       expect(low.spatial!.views[1]!.quality).toBeUndefined();
+      expect(low.resources!.views.map((view) => view.reasons)).toEqual([[]]);
       world.add(camera, Environment3D, { toneMapping: "aces" });
       expect(draw).toThrow(/Environment3D.toneMapping.*ColorAdjust.tonemap/);
       world.setField(camera, ColorAdjust, "tonemap", Tonemap.None);
@@ -531,6 +568,22 @@ test("rigid detail transitions keep full loading coverage and batch both levels 
       render.setViews([lens(16)]);
       for (const id of actors) world.add(id, Surface3D, { alphaMode: "blend" });
       expect(draw().draws.map((d) => [d[1], d[3]])).toEqual([[coarse, 2]]);
+      for (const id of actors) {
+        world.remove(id, Surface3D);
+        world.setField(id, VisibilityRange3D, "shadowTolerance", 1);
+      }
+      const passes = () => draw().draws.map((d) => [d[1], d[3], d[5]! & (CAST_SUN | SHADOW_ONLY)]);
+      render.setViews([lens(10)]);
+      expect(passes()).toEqual([
+        [fine, 2, 0],
+        [coarse, 2, CAST_SUN | SHADOW_ONLY],
+      ]);
+      render.setViews([lens(32)]);
+      for (const id of actors) world.setField(id, VisibilityRange3D, "shadowTolerance", 0.1);
+      expect(passes()).toEqual([
+        [coarse, 2, 0],
+        [fine, 2, CAST_SUN | SHADOW_ONLY],
+      ]);
     }),
   );
 });
@@ -724,6 +777,11 @@ test("both native terrain levels follow source paint, undo and deletion across v
       expect(old).toHaveLength(3);
       expect(old[0]).not.toBe(old[1]);
       expect(ids()).toEqual(old);
+      replaceTerrainSource(app, "hill", {
+        ...initial,
+        density: new Float32Array(initial.heights.length).fill(0.75),
+      });
+      expect(ids()).toEqual(old);
       const heights = Array.from(initial.heights);
       heights[0] = 0.25;
       replaceTerrainSource(app, "hill", {
@@ -776,6 +834,17 @@ test("switching a near roof to shadow-only keeps its own shadow reach", () =>
       expect(passes()).toEqual([CAST_SUN]);
       world.setField(roof, VisibilityRange3D, "shadowOnly", true);
       expect(passes()).toEqual([CAST_SUN | SHADOW_ONLY]);
+      world.set(roof, Transform3D, { z: -2 });
+      world.setField(roof, VisibilityRange3D, "shadowFade", 1);
+      const fading = draw();
+      expect(fading.draws).toHaveLength(1);
+      const material = fading.draws[0]![4]! / 4;
+      const origin = fading.words[material + 44]! * 4;
+      expect(origin).toBeGreaterThan(0);
+      expect(fading.floats[origin + 3]).toBeCloseTo(0.5);
+      world.setField(roof, VisibilityRange3D, "shadowOnly", false);
+      expect(passes()).toEqual([0, CAST_SUN | SHADOW_ONLY]);
+      world.setField(roof, VisibilityRange3D, "shadowOnly", true);
       world.setField(roof, Transform3D, "z", -4);
       expect(passes()).toEqual([]);
       world.setField(roof, VisibilityRange3D, "shadowOnly", false);
@@ -1314,6 +1383,32 @@ test("a pixel on a spotlight's outer edge is outside at the uploaded precision",
       world.setField(spot, Light3D, "angle", 1e-25);
       expect(at(0)).toBe("inside");
       expect(at(2e-25)).toBe("outside");
+    }),
+  ));
+
+test("native views identify rectangular emitters without submitting a substitute spot", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { render, world, spawn, draw } = yield* setup();
+      const panel = spawn(-2);
+      world.add(panel, Light3D, { kind: "rectArea", layer: 1 });
+      world.add(spawn(-3), Light3D, { kind: "point" });
+      render.setViews([view3D({ ...main, layerMask: 1 }), view3D({ ...main, layerMask: 3 })]);
+      const inspect = () => {
+        render.requestFrameDiagnostic(undefined, {});
+        const frame = draw();
+        for (const view of frame.views) expect(frame.words[view[1]! / 4 + 43]).toBe(1);
+        const views = render.consumeFrameDiagnostic()!.spatial!.views;
+        return views.map((view) => view.lighting!.lights.find((l) => l.entity === panel)?.decision);
+      };
+      render.setQuality("high");
+      expect(inspect()).toEqual(["layer", "unsupported"]);
+      render.setQuality("low");
+      expect(inspect()).toEqual(["layer", "budget"]);
+      world.setField(panel, Light3D, "intensity", 0);
+      expect(inspect()).toEqual(["disabled", "disabled"]);
+      world.set(panel, Light3D, { intensity: 1, width: 0 });
+      expect(draw).toThrow("entity " + panel + " Light3D.width");
     }),
   ));
 
@@ -2416,16 +2511,22 @@ test("soft depth is shared per camera and the tier limit leaves regular particle
       const sample = () => {
         const request = render.requestFrameDiagnostic();
         draw();
-        return request.consume()!.spatial!.views;
+        return request.consume()!;
       };
-      const low = sample();
+      const frame = sample();
+      const low = frame.spatial!.views;
       expect(low.map((v) => v.captures)).toEqual([1, 1, 0]);
       expect(low.map((v) => v.surfaces?.particles)).toEqual([8, 8, 8]);
       expect(low[2]!.skippedSceneInputs).toEqual(["softParticles"]);
+      expect(frame.resources!.views.map((view) => view.reasons)).toEqual([
+        [],
+        [],
+        ["softParticles"],
+      ]);
       render.setQuality("high");
-      expect(sample().map((v) => v.captures)).toEqual([1, 1, 1]);
+      expect(sample().spatial!.views.map((v) => v.captures)).toEqual([1, 1, 1]);
       cancel();
-      expect(sample().map((v) => v.captures)).toEqual([0, 0, 0]);
+      expect(sample().spatial!.views.map((v) => v.captures)).toEqual([0, 0, 0]);
     }),
   ));
 
@@ -2433,12 +2534,12 @@ test("per-particle mesh tint and atlas cells respect the remaining drawable budg
   runTest(
     Effect.gen(function* () {
       const { app, render, draw, assets } = yield* setup();
-      render.effectUsage.drawables = effectLimits.high.drawables - 2;
+      render.effectUsage.batches = effectLimits.high.batches - 2;
       const release = bindParticles3D(app, rows, [{ kind: "mesh", color: "color" }]);
       const request = render.requestFrameDiagnostic();
       expect(draw().draws).toHaveLength(2);
       expect(request.consume()!.spatial!.particleOutputs?.layers).toEqual([
-        { kind: "mesh", layer: 0, requested: 4, admitted: 2, reason: "drawables" },
+        { kind: "mesh", layer: 0, requested: 4, admitted: 2, reason: "batches" },
       ]);
       release();
       const texture = targetTexture(assets, "sheet");

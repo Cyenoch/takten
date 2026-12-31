@@ -5,7 +5,7 @@ import {
   BuildServiceKey,
   bundleCode,
   bundledPreloads,
-  capturedCameras,
+  collectDisplayedFrame,
   type DisplayedFrame,
   PlayedGame,
   looseAssets,
@@ -536,10 +536,24 @@ export function formatRenderAuditReport(report: RenderAuditReport): readonly str
       if (report.diagnostic.gpuUnavailable)
         lines.push(`  GPU timing unavailable: ${report.diagnostic.gpuUnavailable}`);
     }
-    for (const view of views) {
+    for (const [index, view] of views.entries()) {
       lines.push(
         `    ${view.world} camera=${view.camera} seat=${view.seat ?? 0} target=${view.target ?? "canvas"} refreshed=${view.refreshed} instances=${view.instances} draws=${view.draws}`,
       );
+      const ranked = summary.spatialGroups?.[index];
+      if (ranked) {
+        const leaders = new Set([
+          ...ranked.byDraws.slice(0, 3),
+          ...ranked.byUploadedBytes.slice(0, 3),
+        ]);
+        for (const group of leaders) {
+          lines.push(
+            `      group=${group.key} instances=${group.instances} draws=${group.draws} uploadBytes=${group.uploadedBytes}` +
+              (group.model ? " model=" + group.model : "") +
+              (group.fallback ? " fallback=" + group.fallback : ""),
+          );
+        }
+      }
       if (view.lighting && report.evidence.lighting === "measured")
         lines.push(...formatLighting(view.lighting));
     }
@@ -743,29 +757,21 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
             for (let i = 0; i < frames; i++) {
               if (i > 0) app.step();
               const capture = render.requestFrameDiagnostic(undefined, lighting);
-              app.frame(i === 0 ? 0 : app.stepDt);
-              const diagnostic = capture.consume();
-              capture.cancel();
-              if (!diagnostic) {
-                throw new Error(
-                  `[audit-render] active Render service (${render.backend}) did not produce a frame diagnostic at step ${steps + i}`,
+              try {
+                app.frame(i === 0 ? 0 : app.stepDt);
+                samples.push(
+                  auditSample(
+                    {
+                      ...collectDisplayedFrame(app, render, capture),
+                      hash: app.world.stateHash().toString(16).padStart(8, "0"),
+                    },
+                    validatedBudgets,
+                    lighting,
+                  ),
                 );
+              } finally {
+                capture.cancel();
               }
-              samples.push(
-                auditSample(
-                  {
-                    step: app.stepIndex,
-                    hash: app.world.stateHash().toString(16).padStart(8, "0"),
-                    cameras: capturedCameras(render, app.world),
-                    backend: "none",
-                    deviceGeneration: render.deviceGeneration,
-                    pending: render.pending,
-                    diagnostic,
-                  },
-                  validatedBudgets,
-                  lighting,
-                ),
-              );
             }
           } finally {
             app.setStepper(undefined);

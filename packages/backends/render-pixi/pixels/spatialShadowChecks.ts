@@ -9,6 +9,8 @@ import {
 } from "@takten/graphics3d";
 import { surfaceHandle, type SurfaceProgram } from "@takten/render";
 import { addTransform3D, Transform3D } from "@takten/transform";
+import type { Renderer } from "three/webgpu";
+import type { PixiRender } from "../src/index";
 import { check, close, shots } from "./report";
 import { BACKEND, makeApp, type Scene } from "./scene";
 
@@ -16,23 +18,45 @@ declare const TEST_SHADOW_RECEIVER: SurfaceProgram;
 
 // A retired depth attachment can require a new pipeline object. Its shader
 // source should match the one the driver compiled for the original view.
-function frameShaders(s: Scene) {
+export function frameShaders(s: Scene) {
   const shaders = new Set<string>();
-  const device = s.devices.at(-1);
-  if (!device) {
+  if (BACKEND !== "webgpu") {
     s.frame();
     return shaders;
   }
-  const create = device.createShaderModule;
-  device.createShaderModule = function (descriptor) {
-    shaders.add(descriptor.code);
-    return create.call(this, descriptor);
-  };
+  // Observe the actual r188 shader builders through its public debug callback.
+  // Three types scene callbacks as WebGL on both renderers.
+  const builders: { vertexShader?: string; fragmentShader?: string }[] = [];
+  const detach = (s.render as PixiRender).addSpatialOverlay((scene) => {
+    const previous = scene.onBeforeRender;
+    let reset: (() => void) | undefined;
+    scene.onBeforeRender = function (...args) {
+      previous.apply(this, args);
+      if (reset) return;
+      const { debug } = args[0] as unknown as Renderer;
+      const before = debug.onNodeBuilderCreated;
+      debug.onNodeBuilderCreated = (builder, object) => {
+        before?.(builder, object);
+        builders.push(builder as { vertexShader?: string; fragmentShader?: string });
+      };
+      reset = () => {
+        debug.onNodeBuilderCreated = before;
+      };
+    };
+    return () => {
+      reset?.();
+      scene.onBeforeRender = previous;
+    };
+  });
   try {
     s.frame();
+    for (const { vertexShader, fragmentShader } of builders) {
+      if (vertexShader) shaders.add(vertexShader);
+      if (fragmentShader) shaders.add(fragmentShader);
+    }
     return shaders;
   } finally {
-    device.createShaderModule = create;
+    detach();
   }
 }
 
@@ -45,7 +69,7 @@ export async function cascadedShadows() {
     const eye = world.spawn();
     addTransform3D(world, eye);
     world.add(eye, Camera3D, { near: 1, far: 160, fovY: Math.PI / 2 });
-    world.add(eye, Environment3D, { aoStrength: 0.8 });
+    world.add(eye, Environment3D, { aoStrength: 0.8, toneMapping: "linear" });
     const range = {
       far: 160,
       horizonStart: 140,
@@ -146,10 +170,9 @@ export async function cascadedShadows() {
         clipped.values[1]! < 12,
       { shaded, pan, clipped },
     );
-    const bpp = BACKEND === "webgl2" ? 8 : 4;
     check(
-      "four cascades fit the high-tier single map pixel budget and retire when disabled",
-      shaded.targetBytes - off.targetBytes === 4 * 1024 * 1024 * bpp,
+      "four cascades share one high-tier depth atlas and retire when disabled",
+      shaded.targetBytes - off.targetBytes === 4096 * 4096 * 4,
       { shaded, off },
     );
     world.set(eye, Environment3D, { shadows: true });
@@ -292,7 +315,7 @@ export async function cascadedShadows() {
       { mixed, moved },
     );
 
-    // Both seats share one shadow map, but only the left seat sees the first caster.
+    // Both seats share the light, but only the left seat sees the first caster.
     world.destroyImmediate(sun);
     world.set(single, Transform3D, { x: -39 });
     visuals.set(boxes[0]!, Primitive3D, { layer: 1 });
@@ -308,7 +331,7 @@ export async function cascadedShadows() {
       const display = await readSeats("display");
       const screenshot = await readSeats("screenshot");
       check(
-        `a single shadow map preserves each view's caster layers on replay with the ${first} camera first`,
+        `a single directional light preserves each view's caster layers on replay with the ${first} camera first`,
         display[0]![0]! < 12 && display[1]![0]! > 150 && close(display, screenshot),
         { display, screenshot },
       );
@@ -327,7 +350,7 @@ export async function localShadows() {
     const camera = world.spawn();
     addTransform3D(world, camera, { z: 4 });
     world.add(camera, Camera3D, { projection: "orthographic", height: 2 });
-    world.add(camera, Environment3D);
+    world.add(camera, Environment3D, { toneMapping: "linear" });
     const wall = world.spawn();
     addTransform3D(world, wall, { scaleX: 10, scaleY: 2 });
     world.add(wall, Primitive3D, { kind: "plane", receiveShadow: true });
@@ -389,7 +412,6 @@ export async function localShadows() {
     render.setQuality("high");
     const highDisabled = await sample("spots-high-off");
     render.setQuality("medium");
-    const bpp = BACKEND === "webgl2" ? 8 : 4;
     check(
       "only two prioritized spots shade the PBR wall while the other pools stay lit",
       first.values.every((value, i) => (i === 1 || i === 3 ? value < 10 : value > 150)) &&
@@ -400,15 +422,15 @@ export async function localShadows() {
     check(
       "switching quality resizes existing spot maps and retires surplus casters",
       enlarged.values.filter((value) => value < 10).length === 4 &&
-        enlarged.targetBytes - highDisabled.targetBytes === 4 * 1024 * 1024 * bpp &&
+        enlarged.targetBytes - highDisabled.targetBytes === 4096 * 4096 * 4 &&
         reduced.values.every((value, i) => (i === 1 || i === 4 ? value < 10 : value > 150)) &&
         reduced.targetBytes === first.targetBytes,
       { enlarged, reduced, highDisabled },
     );
     check(
-      "reassigning and disabling spots charges only admitted shadow attachments",
+      "reassigning and disabling spots charges exactly one medium-tier depth atlas",
       first.targetBytes === moved.targetBytes &&
-        first.targetBytes - disabled.targetBytes === 2 * 512 * 512 * bpp,
+        first.targetBytes - disabled.targetBytes === 2048 * 2048 * 4,
       { first, moved, disabled },
     );
     world.set(camera, Environment3D, { shadows: true });
@@ -452,8 +474,8 @@ export async function localShadows() {
       { medium, high, restored, uncovered, direct },
     );
     check(
-      "a point shadow accounts for the six color and depth faces",
-      restored.targetBytes - direct.targetBytes === 6 * 512 * 512 * 8,
+      "six point-light faces share one high-tier depth atlas",
+      restored.targetBytes - direct.targetBytes === 4096 * 4096 * 4,
       { restored, direct },
     );
 
@@ -495,7 +517,7 @@ export async function localShadows() {
       viewportX: 0.5,
       viewportWidth: 0.5,
     });
-    world.add(second, Environment3D, { shadows: false });
+    world.add(second, Environment3D, { shadows: false, toneMapping: "linear" });
     world.set(point, Transform3D, { x: -6 });
     world.set(point, Light3D, { castShadow: true, intensity: 2000, range: 10 });
     const occluder = lamps[2]!.box;
@@ -542,7 +564,7 @@ export async function localShadows() {
     );
     check(
       "the last view cannot retire a map used by an earlier view in the same frame",
-      splitView.targetBytes - off.targetBytes === 6 * 512 * 512 * 8,
+      splitView.targetBytes - off.targetBytes === 4096 * 4096 * 4,
       { splitView, off },
     );
   } finally {

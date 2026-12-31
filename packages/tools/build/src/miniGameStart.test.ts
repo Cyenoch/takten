@@ -8,6 +8,8 @@ import { brotliDecompressSync } from "node:zlib";
 import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { createHostEffect } from "@takten/tools-host";
 import { Effect } from "effect";
+import { DataTexture, FloatType, RGBAFormat } from "three";
+import { EXRExporter } from "three/addons/exporters/EXRExporter.js";
 
 import { BuildServiceKey, buildTools, captureBuildInputs, hashCode } from "./index";
 import { decodeDeviceTrace } from "./runtime/deviceProtocol";
@@ -67,7 +69,7 @@ export const scenes = [defineScene({
 }
 ${
   mode === "spatial"
-    ? `import { graphics3D, Primitive3D } from "@takten/graphics3d";
+    ? `import { Environment3D, graphics3D, Primitive3D } from "@takten/graphics3d";
 import { Camera3D } from "@takten/camera";`
     : ""
 }
@@ -81,7 +83,20 @@ const spawn = (app) => {
   world.add(eye, Camera3D, {});
   const box = world.spawn();
   addTransform3D(world, box);
-  world.add(box, Primitive3D, {});`
+  world.add(box, Primitive3D, {});
+  ${
+    split && !solver
+      ? `globalThis.loadPanoramas = () => Effect.runPromise(Effect.gen(function* () {
+    const assets = app.get(Assets);
+    const before = assets.retainedBytes();
+    const sun = assets.texture("sun.hdr");
+    const hall = assets.texture("hall.exr");
+    yield* assets.whenLoaded([sun, hall]);
+    world.add(eye, Environment3D, { image: hall });
+    return assets.retainedBytes() - before;
+  }));`
+      : ""
+  }`
       : ""
   }
   ${
@@ -295,15 +310,16 @@ async function play(code: string, name: "wx" | "tt", dir: string) {
     getFileSystemManager: () => ({
       readFile({
         filePath,
+        encoding,
         success,
       }: {
         filePath: string;
-        success(result: { data: string }): void;
+        encoding?: "utf8";
+        success(result: { data: string | ArrayBuffer }): void;
       }) {
         loaded.push(filePath);
-        void Bun.file(join(dir, filePath))
-          .text()
-          .then((data) => success({ data }));
+        const file = Bun.file(join(dir, filePath));
+        void (encoding ? file.text() : file.arrayBuffer()).then((data) => success({ data }));
       },
     }),
     loadSubpackage({ name, success }: { name: string; success(): void }) {
@@ -363,6 +379,7 @@ test.each([
     const spatial = mode === "spatial";
     const transformOnly = mode === "transform-only";
     const effects = !transformOnly && !solver && !split;
+    const panoramas = spatial && split && !solver;
     const projectName = mode + (split ? "-split" : "") + (solver ? "-solver" : "");
     const root = join(temp, projectName);
     const files = {
@@ -371,6 +388,7 @@ test.each([
         plugins:
           split || solver
             ? [
+                ...(panoramas ? [{ use: "@takten/media/models" }] : []),
                 {
                   use: "@takten/build/subpackages",
                   config: {
@@ -447,6 +465,16 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
       "assets/egg.png": PNG,
     };
     for (const [path, data] of Object.entries(files)) await Bun.write(join(root, path), data);
+    if (panoramas) {
+      const header = new TextEncoder().encode("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n");
+      await Bun.write(join(root, "assets/sun.hdr"), new Uint8Array([...header, 128, 64, 32, 131]));
+      const image = new DataTexture(new Float32Array([1, 2, 4, 1]), 1, 1, RGBAFormat, FloatType);
+      try {
+        await Bun.write(join(root, "assets/hall.exr"), await new EXRExporter().parse(image));
+      } finally {
+        image.dispose();
+      }
+    }
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -458,10 +486,13 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
             ["wechat", "wx"],
             ["douyin", "tt"],
           ] as const) {
-            const { dir, problems, modules, buildId } = yield* build.stage(
-              target,
-              join(temp, projectName + "-" + target),
-            );
+            const {
+              dir,
+              problems,
+              modules,
+              buildId,
+              files: output,
+            } = yield* build.stage(target, join(temp, projectName + "-" + target));
             expect(problems).toEqual([]);
             expect(modules.some((path) => path.endsWith("/rapier_wasm3d_bg.js"))).toBe(solver);
             expect(modules.some((path) => path.endsWith("/rapier_wasm3d_bg.wasm"))).toBe(solver);
@@ -501,6 +532,27 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
                     env: { PLATFORM: target, BUILD_ID: buildId },
                   });
                   expect(loaded.at(-1)).toBe("extra");
+                }
+                if (panoramas) {
+                  const before = loaded.length;
+                  expect(await globals.loadPanoramas()).toBe(16);
+                  const paths = output
+                    .filter((f) => f.asset === "sun.hdr" || f.asset === "hall.exr")
+                    .map((f) => f.path);
+                  expect(paths).toHaveLength(2);
+                  expect(paths.every((path) => path.endsWith(".bin"))).toBe(true);
+                  expect(loaded.slice(before).sort()).toEqual(paths.sort());
+                  advance();
+                  // This host advertises no float color attachment. Its EXR pixel
+                  // [1, 2, 4] reaches the upload as [1, 2, 4] / 5 in linear RGBA8.
+                  const pixels = gpu.images
+                    .filter(ArrayBuffer.isView)
+                    .filter((view) => view.byteLength === 4);
+                  expect(
+                    pixels.map((view) =>
+                      Array.from(new Uint8Array(view.buffer, view.byteOffset, 4)),
+                    ),
+                  ).toContainEqual([51, 102, 204, 255]);
                 }
                 if (effects) {
                   const visible = draws();
@@ -550,6 +602,8 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
 test("WeChat and Douyin replay the same 900 game snapshots with a visual forest and with its art stripped", async () => {
   type Sample = { bytes: Uint8Array; hash: number; input: Uint8Array; ids: number[] };
   const baseline: Sample[] = [];
+  const { grove } = await import("../../media/tests/levelFixture");
+  const model = await grove();
   for (const art of [true, false]) {
     const root = join(temp, art ? "forest" : "clearing");
     const scene = "scenes/main.scene";
@@ -557,9 +611,12 @@ test("WeChat and Douyin replay the same 900 game snapshots with a visual forest 
       "takten.json": JSON.stringify({
         name: "bindings",
         startScene: scene,
+        plugins: [{ use: "@takten/media/models" }],
         subpackages: { art: ["egg.png"] },
       }),
       "assets/egg.png": PNG,
+      "assets/panel.glb": model,
+      "assets/panel.lod": JSON.stringify({ source: "panel.glb", ratio: 0.5, error: 0.01 }),
       [scene]: JSON.stringify({
         entities: {
           camera: { Camera2D: {}, Transform2D: {} },
@@ -633,9 +690,16 @@ test("WeChat and Douyin replay the same 900 game snapshots with a visual forest 
             ["wechat", "wx"],
             ["douyin", "tt"],
           ] as const) {
-            const { dir, problems } = yield* build.stage(target, join(temp, target + "-" + art));
+            const { dir, problems, files, modules } = yield* build.stage(
+              target,
+              join(temp, target + "-" + art),
+            );
             expect(problems).toEqual([]);
-            const { globals, loaded } = yield* Effect.promise(async () =>
+            expect(files.filter((f) => f.asset === "panel.glb" || f.asset === "panel.lod")).toEqual(
+              [],
+            );
+            expect(modules.filter((path) => path.includes("/render-pixi/src/three/"))).toEqual([]);
+            const { globals, loaded, gpu } = yield* Effect.promise(async () =>
               play(await Bun.file(join(dir, "game.js")).text(), name, dir),
             );
             expect(loaded.filter((name) => name === "art")).toEqual(["art"]);
@@ -647,6 +711,10 @@ test("WeChat and Douyin replay the same 900 game snapshots with a visual forest 
             expect(visible).toBe(art);
             expect(Boolean(revision)).toBe(art);
             expect(samples.length).toBe(900);
+            expect(loaded.some((file) => file.includes("panel."))).toBe(false);
+            expect(
+              gpu.shaders.some((source) => source.includes("uniform mat4 modelViewMatrix")),
+            ).toBe(false);
             if (!baseline.length) baseline.push(...samples);
             else for (const [i, sample] of samples.entries()) expect(sample).toEqual(baseline[i]!);
           }

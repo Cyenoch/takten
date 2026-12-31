@@ -9,6 +9,7 @@ import {
   zero,
   type Vector,
 } from "./geometry";
+import { voxelColor } from "./palette";
 import type { VoxelAxis, VoxelBox, VoxelGrid, VoxelPoint } from "./schema";
 
 export function voxelCell(grid: VoxelGrid, cell: VoxelPoint) {
@@ -19,7 +20,7 @@ export function voxelCell(grid: VoxelGrid, cell: VoxelPoint) {
   return {
     cell,
     swatch,
-    color: grid.doc.palette[swatch]!,
+    color: voxelColor(grid.doc.palette[swatch]!),
     owner: grid.operations[grid.owners[i]! - 1]!,
     writer: grid.operations[grid.writers[i]! - 1]!,
   };

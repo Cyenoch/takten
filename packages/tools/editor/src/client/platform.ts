@@ -15,6 +15,7 @@ export interface EditorPlatformOptions {
   /** Keep an embedded game from consuming the author’s keyboard and pointer input. */
   readonly inputEnabled?: () => boolean;
   readonly models?: Pick<import("./viewport/editModels").EditModels, "text" | "url">;
+  readonly previewTexture?: (path: string) => Uint8Array<ArrayBuffer> | undefined;
   /** Select the imported WASM from the same generation as the game script. */
   readonly codeHash?: string;
   /** Versioned asset URLs of a captured Play run. */
@@ -143,6 +144,8 @@ export function withEditorDataFiles<P extends PlatformApi>(
       return options.models?.text(path) ?? assetPlatform.fetchText(path);
     },
     fetchBytes: (path: string) => {
+      const texture = options.previewTexture?.(path);
+      if (texture) return Effect.succeed(texture);
       const url = options.models?.url(path);
       return url ? base.fetchBytes(url) : assetPlatform.fetchBytes(path);
     },

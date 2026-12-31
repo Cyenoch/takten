@@ -4,6 +4,7 @@ import {
   FloatType,
   NearestFilter,
   RedFormat,
+  RGFormat,
   RenderTarget,
   Vector2,
   WebGLRenderer,
@@ -11,8 +12,8 @@ import {
 } from "three";
 import { WebGPURenderer } from "three/webgpu";
 import { DepthPyramid } from "../src/three/hiz";
-import { reflectionsGL } from "../src/three/reflectionsGL";
-import { reflectionsGPU } from "../src/three/reflectionsGPU";
+import { depthReducerGL } from "../src/three/hizGL";
+import { depthReducerGPU } from "../src/three/hizGPU";
 import { check } from "./report";
 import { BACKEND } from "./scene";
 
@@ -20,8 +21,14 @@ import { BACKEND } from "./scene";
 export async function spatialHiz() {
   const webgl = BACKEND === "webgl2" ? new WebGLRenderer() : undefined;
   const gpu = webgl ? undefined : new WebGPURenderer();
-  if (gpu) await gpu.init();
-  const reduction = webgl ? reflectionsGL(webgl) : reflectionsGPU(gpu!);
+  if (gpu) {
+    await gpu.init();
+    if (!("isWebGPUBackend" in gpu.backend)) {
+      await gpu.dispose();
+      throw new Error("Hi-Z verification requires a WebGPU adapter");
+    }
+  }
+  const reduction = webgl ? depthReducerGL(webgl) : depthReducerGPU(gpu!);
   const scratch = new RenderTarget(1, 1, {
     type: FloatType,
     format: RedFormat,
@@ -29,26 +36,29 @@ export async function spatialHiz() {
     minFilter: NearestFilter,
     magFilter: NearestFilter,
   });
+  const pair = new RenderTarget(1, 1, { type: FloatType, format: RGFormat, depthBuffer: false });
   gpu?.initRenderTarget(scratch);
+  gpu?.initRenderTarget(pair);
   async function read(level: { target: RenderTarget; lod: number }, x = 0, y = 0) {
     const { target, lod } = level;
     if (gpu) {
+      const copy = target.texture.format === RGFormat ? pair : scratch;
       gpu.copyTextureToTexture(
         target.texture,
-        scratch.texture,
+        copy.texture,
         new Box2(new Vector2(x, y), new Vector2(x + 1, y + 1)),
         null,
         lod,
         0,
       );
-      return (await gpu.readRenderTargetPixelsAsync(scratch, 0, 0, 1, 1))[0]!;
+      return gpu.readRenderTargetPixelsAsync(copy, 0, 0, 1, 1);
     }
     webgl!.setRenderTarget(target as WebGLRenderTarget, 0, lod);
     const gl = webgl!.getContext() as WebGL2RenderingContext;
     const result = new Uint32Array(4);
     gl.readPixels(x, y, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, result);
     if (gl.getError() !== gl.NO_ERROR) throw new Error("Hi-Z readback failed");
-    return new Float32Array(result.buffer)[0]!;
+    return new Float32Array(result.buffer);
   }
   try {
     for (const [width, height] of [
@@ -67,6 +77,7 @@ export async function spatialHiz() {
         width,
         height,
         reduction.type,
+        "nearest",
       );
       try {
         const samples: number[][] = [];
@@ -87,12 +98,12 @@ export async function spatialHiz() {
             );
             break;
           }
-          const seen = [await read(root)];
+          const seen = [(await read(root))[0]!];
           if (width === 5) {
             // A central texel belongs to all four overlapping 3x3 footprints.
             const middle = hierarchy.levels[0]!;
             for (let y = 0; y < 2; y++)
-              for (let x = 0; x < 2; x++) seen.push(await read(middle, x, y));
+              for (let x = 0; x < 2; x++) seen.push((await read(middle, x, y))[0]!);
           }
           samples.push(seen);
         }
@@ -104,10 +115,38 @@ export async function spatialHiz() {
           );
       } finally {
         hierarchy.dispose();
-        input.dispose();
       }
+      for (const mode of ["farthest", "both"] as const) {
+        if (width * height === 1) continue;
+        const full = new DepthPyramid(
+          webgl ? WebGLRenderTarget : RenderTarget,
+          width,
+          height,
+          reduction.type,
+          mode,
+        );
+        try {
+          for (const reversed of [false, true]) {
+            const far = reversed ? 0 : 1;
+            values.fill(0.5);
+            values[values.length - 1] = far;
+            input.needsUpdate = true;
+            full.build(reduction, input, reversed);
+            const result = await read(full.levels.at(-1)!);
+            check(
+              `Hi-Z ${mode} keeps a single uncovered edge sample at ${width}x${height}, reverse=${reversed}`,
+              mode === "both" ? result[0] === 0.5 && result[1] === far : result[0] === far,
+              Array.from(result),
+            );
+          }
+        } finally {
+          full.dispose();
+        }
+      }
+      input.dispose();
     }
   } finally {
+    pair.dispose();
     scratch.dispose();
     reduction.dispose();
     webgl?.dispose();

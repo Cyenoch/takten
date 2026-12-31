@@ -1,6 +1,9 @@
 import {
   bool,
   defineComponent,
+  eid,
+  enumField,
+  Read,
   f32,
   fixedArray,
   i32,
@@ -15,6 +18,7 @@ import {
   type World,
 } from "@takten/ecs";
 
+import { ChildOf } from "@takten/transform";
 import { MAX_SHADER_PARAMS } from "./material";
 import { qualityLevel, type QualityTier } from "./quality";
 
@@ -50,6 +54,10 @@ export const Bloom = defineComponent(
     ...common(20),
     /** Brightness where the glow starts. Above 1 only lights and additive effects get there. */
     threshold: f32(0.8),
+    /** Alternate spatial threshold in [0, 1) when highlights clip. -1 skips the effect. */
+    ldrThreshold: f32(-1),
+    /** Fail preparation on a spatial profile that cannot retain highlights. */
+    requireHdr: bool(false),
     /** Width of the soft transition around the threshold. */
     knee: f32(0.2),
     intensity: f32(1.2),
@@ -123,6 +131,12 @@ export const PostShader = defineComponent(
   "PostShader",
   {
     ...common(60),
+    /** A camera ancestor in this World. Leave empty on the camera itself. */
+    camera: eid(),
+    /** Scene programs run before Bloom. Display programs run after tone mapping. */
+    stage: enumField(["scene", "display"], "display"),
+    /** Fraction of the spatial view dimensions rendered by this program. */
+    scale: f32(1),
     shader: u32(0),
     map: u32(0),
     params: fixedArray(f32(0), MAX_SHADER_PARAMS),
@@ -147,7 +161,9 @@ type Settings<S extends ComponentSchema> = ComponentSnapshot<S>;
 
 /** One effect of a chain with the values of its component. */
 export type PostPass<K extends PostKind = PostKind> = {
-  readonly [P in K]: { readonly kind: P } & Readonly<Settings<Effects[P]["schema"]>>;
+  readonly [P in K]: { readonly kind: P; readonly owner?: EntityId } & Readonly<
+    Settings<Effects[P]["schema"]>
+  >;
 }[K];
 
 export interface MutablePostStage {
@@ -167,7 +183,7 @@ export function hasColorAdjustment(pass: PostPass<"color">): boolean {
 
 /** Spatial Bloom, exposure and tone mapping already ran on the linear scene. */
 export function isSpatialDisplayPass(pass: PostPass): boolean {
-  if (pass.kind === "bloom") return false;
+  if (pass.kind === "bloom" || (pass.kind === "shader" && pass.stage === "scene")) return false;
   if (pass.kind !== "color") return true;
   return (
     pass.contrast !== 1 ||
@@ -199,6 +215,67 @@ export function isIdle(pass: PostPass): boolean {
 
 const KINDS = Object.keys(POST_EFFECTS) as PostKind[];
 
+const postEntries = (world: World) => world.query(Read(PostShader));
+const entriesByWorld = new WeakMap<World, ReturnType<typeof postEntries>>();
+
+/** A camera can own several independent instances of the same shader. */
+function appendShaders(
+  world: World,
+  camera: EntityId,
+  passes: PostPass[],
+  level?: number,
+  pool?: PostPassScratchPool,
+) {
+  if (!world.componentCount(PostShader)) return;
+  let entries = entriesByWorld.get(world);
+  if (!entries) entriesByWorld.set(world, (entries = postEntries(world)));
+  const [entry] = entries.cursors;
+  let next = 0;
+  for (let i = 0, count = entries.count(); i < count; i++) {
+    const owner = entries.seek(i);
+    if (isNullEntity(entry.camera)) {
+      if (owner !== camera) continue;
+    } else {
+      if (entry.camera !== camera) continue;
+      let ancestor = world.getTarget(owner, ChildOf);
+      while (!isNullEntity(ancestor) && ancestor !== camera)
+        ancestor = world.getTarget(ancestor, ChildOf);
+      if (ancestor !== camera)
+        throw new Error(
+          `[render] PostShader.camera on ${owner}: ${camera} must be an ancestor in the same World`,
+        );
+    }
+    if (level !== undefined && (!entry.enabled || entry.minQuality > level || !entry.shader))
+      continue;
+    if (!(entry.scale > 0 && entry.scale <= 1))
+      throw new Error("[render] PostShader.scale on " + owner + " must be in (0, 1]");
+    if (!pool) {
+      passes.push({ kind: "shader", owner, ...world.get(owner, PostShader) });
+      continue;
+    }
+    const slots = (pool.shaders ??= []);
+    const slot = (slots[next] ??= {});
+    next++;
+    slot.kind = "shader";
+    slot.owner = owner;
+    slot.stage = entry.stage;
+    slot.scale = entry.scale;
+    slot.camera = entry.camera;
+    slot.order = entry.order;
+    slot.minQuality = entry.minQuality;
+    slot.enabled = entry.enabled;
+    slot.shader = entry.shader;
+    slot.map = entry.map;
+    const params = (slot.params ??= new Float32Array(MAX_SHADER_PARAMS)) as Float32Array;
+    for (let j = 0; j < params.length; j++) params[j] = entry.params.get(j);
+    passes.push(slot as PostPass<"shader">);
+  }
+}
+
+function comparePost(a: PostPass, b: PostPass) {
+  return a.order - b.order || (a.owner ?? 0) - (b.owner ?? 0);
+}
+
 /** The effects of a camera that do something on this tier, in the order they run. */
 export function postChain(world: World, camera: EntityId, tier: QualityTier): PostPass[] {
   const level = qualityLevel(tier);
@@ -212,10 +289,11 @@ export function postEffects(world: World, camera: EntityId): PostPass[] {
   if (isNullEntity(camera)) return [];
   const passes = KINDS.flatMap((kind) => {
     const def = POST_EFFECTS[kind];
-    if (!world.has(camera, def)) return [];
+    if (kind === "shader" || !world.has(camera, def)) return [];
     return [{ kind, ...world.get<ComponentSchema>(camera, def) } as unknown as PostPass];
   });
-  return passes.sort((a, b) => a.order - b.order);
+  appendShaders(world, camera, passes);
+  return passes.sort(comparePost);
 }
 
 /** Effects that only change the colour of a pixel they already have. */
@@ -243,7 +321,11 @@ export function planPost(passes: readonly PostPass[]): PostStage[] {
 }
 
 /** Caller-owned per-kind scratch slots avoiding module-global mutable state and cross-kind field leaks. */
-export type PostPassScratchPool = Partial<Record<PostKind, Record<string, unknown>>>;
+export type PostPassScratchPool = Partial<
+  Record<Exclude<PostKind, "shader">, Record<string, unknown>>
+> & {
+  shaders?: Record<string, unknown>[];
+};
 
 /**
  * Zero-allocation variant of `planPost(postChain(world, camera, tier))` for hot frame loops.
@@ -267,7 +349,7 @@ export function planPostInto(
   for (let i = 0; i < KINDS.length; i++) {
     const kind = KINDS[i]!;
     const def = POST_EFFECTS[kind];
-    if (!world.has(camera, def)) continue;
+    if (kind === "shader" || !world.has(camera, def)) continue;
     const slot = passPool[kind] ?? (passPool[kind] = {});
     world.read(camera, def as AnyDataComponentDef<ComponentSchema>, (cursor) => {
       const enabled = Boolean(cursor.enabled);
@@ -286,6 +368,8 @@ export function planPostInto(
           break;
         case "bloom":
           slot["threshold"] = cursor.threshold as number;
+          slot["ldrThreshold"] = cursor.ldrThreshold as number;
+          slot["requireHdr"] = cursor.requireHdr as boolean;
           slot["knee"] = cursor.knee as number;
           slot["intensity"] = cursor.intensity as number;
           slot["spread"] = cursor.spread as number;
@@ -311,19 +395,15 @@ export function planPostInto(
           slot["lineSize"] = cursor.lineSize as number;
           slot["mask"] = cursor.mask as number;
           break;
-        case "shader":
-          slot["shader"] = cursor.shader as number;
-          slot["map"] = cursor.map as number;
-          slot["params"] = cursor.params;
-          break;
       }
       if (!isIdle(slot as unknown as PostPass)) {
         passScratch.push(slot as unknown as PostPass);
       }
     });
   }
+  appendShaders(world, camera, passScratch, level, passPool);
   if (passScratch.length === 0) return;
-  passScratch.sort((a, b) => a.order - b.order);
+  passScratch.sort(comparePost);
   let stageCount = 0;
   for (let i = 0; i < passScratch.length; i++) {
     const pass = passScratch[i]!;

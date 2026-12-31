@@ -186,7 +186,6 @@ export function evaluateVoxel(doc: VoxelDocument): VoxelGrid {
 }
 const regionsPerAxis = maxVoxelAxis / 16;
 const regionGrid: VoxelPoint = [regionsPerAxis, regionsPerAxis, regionsPerAxis];
-const regionStride = [1, regionsPerAxis, regionsPerAxis ** 2];
 function region(x: number, y: number, z: number) {
   return (x >> 4) + regionsPerAxis * ((y >> 4) + regionsPerAxis * (z >> 4));
 }
@@ -216,6 +215,8 @@ export function replayVoxel(
   if (
     full ||
     JSON.stringify(previous.doc.palette) !== JSON.stringify(doc.palette) ||
+    JSON.stringify(previous.doc.delivery.ambientOcclusion) !==
+      JSON.stringify(doc.delivery.ambientOcclusion) ||
     previous.doc.cellSize !== doc.cellSize ||
     String(previous.doc.pivot) !== String(doc.pivot)
   )
@@ -231,17 +232,16 @@ export function replayVoxel(
         JSON.stringify(old[i]) === JSON.stringify(steps[i])
       )
         continue;
-      for (const step of [old[i], steps[i]])
-        if (step)
-          for (const key of regionsOf(step.bounds)) {
-            changed.add(key);
-            render.add(key);
-            const p = voxelPoint(regionGrid, key);
-            for (const a of axes)
-              for (const sign of [-1, 1])
-                if (p[a] + sign >= 0 && (p[a] + sign) * 16 < doc.size[a])
-                  render.add(key + sign * regionStride[a]!);
-          }
+      for (const step of [old[i], steps[i]]) {
+        if (!step) continue;
+        for (const key of regionsOf(step.bounds)) changed.add(key);
+        // A corner sample can reach a diagonally adjacent region across all three axes.
+        const neighbors = {
+          min: vector((a) => Math.max(0, step.bounds.min[a] - 1)),
+          max: vector((a) => Math.min(doc.size[a], step.bounds.max[a] + 1)),
+        };
+        for (const key of regionsOf(neighbors)) render.add(key);
+      }
     }
   }
   const grid = full

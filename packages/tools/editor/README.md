@@ -330,6 +330,31 @@ Register `graphics3D()` before the renderer and include the authoring definition
 - Click a surface or a marker for an empty transform, camera or light. Use **Q** to select, **W** to move, **E** to rotate and **R** to scale. Choose **Local** or **World**. Snap compares the handle with the nearest candidate within five logical pixels. Hold Command or Control to bypass it. A drag commits one undo step. Escape, lost capture, a competing revision or a transform that requires shear discards the preview.
 - Drag a GLB or voxel model from Assets onto the XZ plane at Y = 0. Drops outside the camera's clip range or beyond the horizon create nothing. Open the GLB to choose a scene, scrub two clips and blend their poses without starting the game. The Inspector offers clips and material slots for the selected model scene. Set the environment image on the camera's Environment 3D component.
 
+#### Terrain brush
+
+Register `terrainKind` from `@takten/graphics3d/authoring` in the project’s `dataKinds`. For terrain that fixed steps read, register `simulationTerrainKind()` instead. Select one editable `Terrain3D` tile with a `.terrain.json` source and choose **Terrain brush**. Set **Radius** in local meters and choose a round or square footprint. **Raise**, **Lower**, **Level** and **Smooth** change heights. **Paint** changes the vertex tint.
+
+Choose **Foliage** to see seeded placements on each visible use of this source. **Density** sets the target probability. **Strength** sets how far the brush moves each sample toward it, with less influence near the edge. Toggle **Erase foliage** to target zero and toggle it again to restore the previous value. Hold Alt and drag to orbit. Leaving the tile breaks the line. Escape cancels the stroke. Release to record a single [terrain.stroke](../../../docs/commands/terrain.stroke.md) edit, then save the shared source.
+
+The preview uses seed 430, 0.5 m spacing and scales from 0.8 to 1.2 on the full-resolution triangles. On larger tiles the preview follows the brush over a patch up to 64 m across. Heights, tint and collision stay independent of density. Use the [scatter example](../../features/graphics3d/README.md#scatter-from-painted-density) in Play to place the project’s own models.
+
+#### Reviewing collision recipes
+
+Enable [collision baking](../media/README.md#review-and-refresh) and open the scene or prefab that owns the colliders. Select a rigid body and choose **Review collision**. Check the recipes to refresh together. Each row shows the destination body. Click a selected row to inspect its geometry and cost. Choose **Destination** for a new placement. If a renamed part needs to preserve an override, select the part and choose its previous entity under **Keep child**.
+
+Close the panel to discard the preview. **Accept** applies the entire selection in one edit. Undo restores all affected children and their accepted geometry. In 2D, select a local transform to review one mask and adjust its pivot in untrimmed pixels.
+
+#### Bake and compare lighting
+
+In a 3D scene, select a directional `Light3D` or a `LightProbeVolume3D`. Choose **Bake shadow** or **Bake probes** in the viewport. Check the fixed occurrences to include. The review uses their current placements and prefab overrides, including unsaved edits. Solo, camera visibility and display LOD do not change this selection.
+
+- For shadows, enable **Cast shadow** on opaque casters. Aim the light downwards and check its texel size and height step. Choose a page side and a new `.layers.png` path. Enable **Receive shadow** on surfaces where you want to see the result.
+- For probes, set **Size (m)** and the grid counts along X, Y and Z. The volume can rotate and scale uniformly. If a parent introduces nonuniform scale or shear, place the volume under an unscaled parent and adjust the box dimensions. Select the fixed surfaces and stationary point, spot or directional lights. Choose a new `.probes` path. Editing only the lights reuses the surface capture.
+
+Choose **Bake**, then switch between **Current** and **Baked**. Closing the panel restores the current view. A changed input expires the review. Check the named source and bake again. **Save field** adds the reviewed bytes to Assets. To inspect an existing file, choose it in the **New field** menu and click **Open field**.
+
+For shadows, **Assign to light** sets `Light3D.bakedShadow` as a separate edit. Undoing that edit restores the old binding and keeps the saved asset. Save the scene to include the assignment in a disk build. For probes, use the displayed file and source name with the project's [probe registration](../../features/graphics3d/README.md#indirect-diffuse-lighting). See the [bake coordinates](../media/README.md#bake-a-diffuse-probe-field) for matching an offline bake.
+
 #### Terrain attachments
 
 An editor plugin can ground static display branches with the same local feet as the game. Register the synchronous viewport callback inside the plugin scope.

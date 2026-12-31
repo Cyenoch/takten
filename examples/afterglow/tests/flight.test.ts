@@ -4,7 +4,7 @@ import { Assets } from "@takten/assets";
 import { Camera2D, Camera3D } from "@takten/camera";
 import { buildApp } from "@takten/core";
 import { runTest } from "@takten/core/testing";
-import { Primitive3D } from "@takten/graphics3d";
+import { particleBindings3D, Primitive3D } from "@takten/graphics3d";
 import { mat2d } from "@takten/math";
 import { Particles, particleLook } from "@takten/particles";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
@@ -142,6 +142,36 @@ test("an eleven-second lap clears the trace through tick 601 and restarts at the
         app.frame(0);
         expect(particles.views.reduce((sum, v) => sum + v.count, 0)).toBe(steps === 12 ? 39 : 0);
       }
+    }),
+    platform,
+  ));
+
+test("low-tier paired bursts release both tails before replay without touching flight state", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { app, render } = yield* launch;
+      const input = (yield* Headless).input;
+      render.setQuality("low");
+      const start = app.world.snapshot();
+      const rows = () =>
+        [...particleBindings3D(app)].flatMap((binding) =>
+          "particles" in binding && binding.particles.emitter === "embers"
+            ? [binding.particles]
+            : [],
+        );
+      for (let cycle = 0; cycle < 2; cycle++) {
+        input.emit({ type: "keydown", code: "KeyB" });
+        app.frame(0.25);
+        expect(rows().map((row) => row.count)).toEqual([25, 25]);
+        input.emit({ type: "keydown", code: "KeyR" });
+        app.frame(0);
+        expect(rows()).toEqual([]);
+      }
+      const hash = app.world.stateHash();
+      const steps = app.stepIndex;
+      app.world.restore(start);
+      app.stepN(steps);
+      expect(app.world.stateHash()).toBe(hash);
     }),
     platform,
   ));

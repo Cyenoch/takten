@@ -65,11 +65,16 @@ export function validateVfxBudget(
       for (const { def } of plan.emitters) {
         programCapacity += copies * def.capacity;
         if (programCapacity > 65_536) fail("expanded program capacity exceeds 65536");
-        births += copies * Math.ceil((def.rate ?? 0) * layer.duration);
+        const scale = def.outputs ? (overrides?.[layer.id]?.countScale ?? 1) : 1;
+        if (!Number.isFinite(scale) || scale < 0) fail("expected a finite non-negative countScale");
+        const rate = (def.rate ?? 0) * scale;
+        if (rate > MAX_BIRTHS * 60)
+          fail(`scaled emission exceeds ${MAX_BIRTHS} particles per tick`);
+        births += copies * Math.ceil(rate * layer.duration);
         if (births > MAX_BIRTHS) fail(`expanded emission exceeds ${MAX_BIRTHS} particles`);
         for (const burst of def.bursts ?? []) {
           bursts += copies;
-          births += copies * burst.count;
+          births += copies * Math.round(burst.count * scale);
           if (bursts > MAX_BURSTS || births > MAX_BIRTHS) fail("expanded burst budget exceeded");
         }
       }

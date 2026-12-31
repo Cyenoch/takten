@@ -218,7 +218,7 @@ async function surfaces() {
       ]),
       dark,
     );
-    world.add(camera, Environment3D, { exposure: 2 });
+    world.add(camera, Environment3D, { exposure: 2, toneMapping: "linear" });
     s.frame();
     p = await s.pixels();
     const exposed = [p.at(16, 32), p.at(8, 8)];
@@ -446,7 +446,7 @@ async function localLightChanges() {
       sky.rgb[0]! > 120 && sky.rgb[1] === 0 && sky.rgb[2]! > 120,
       sky,
     );
-    world.add(camera, Environment3D, { aoStrength: 1 });
+    world.add(camera, Environment3D, { aoStrength: 1, toneMapping: "linear" });
     const lit = await sample(1);
     const blue = await sample(2);
     const unlit = await sample(0);
@@ -657,7 +657,7 @@ async function edgeShadow() {
       reveal,
     );
     world.remove(cover, Cutaway3D);
-    world.add(camera, Environment3D, { aoStrength: 0.3, aoRadius: 0.6 });
+    world.add(camera, Environment3D, { aoStrength: 0.3, aoRadius: 0.6, toneMapping: "linear" });
     await sample();
     world.set(actor, Transform3D, { x: -5 });
     world.set(weapon, Transform3D, { x: -4.375 });
@@ -709,7 +709,7 @@ async function shadows() {
     const camera = world.spawn();
     addTransform3D(world, camera, { z: 4 });
     world.add(camera, Camera3D, { projection: "orthographic", height: 2 });
-    world.add(camera, Environment3D);
+    world.add(camera, Environment3D, { toneMapping: "linear" });
     const light = world.spawn();
     addTransform3D(world, light, {
       x: -3,
@@ -763,7 +763,7 @@ async function shadows() {
     const released = await sample();
     check(
       "the target budget counts the directional shadow attachments once until their light retires",
-      high.targetBytes - released.targetBytes === 2048 * 2048 * (BACKEND === "webgl2" ? 8 : 4) &&
+      high.targetBytes - released.targetBytes === 4096 * 4096 * 4 &&
         high.textureBytes === released.textureBytes,
       { high, released },
     );
@@ -917,7 +917,7 @@ async function renderReflections(phase?: Interruption) {
         viewportX: index / 2,
         viewportWidth: 0.5,
       });
-      world.add(camera, Environment3D, { image: assets.texture(image) });
+      world.add(camera, Environment3D, { image: assets.texture(image), toneMapping: "linear" });
       world.add(camera, Sky3D, { image: assets.texture("green"), intensity: index ? 1 : 0.5 });
     }
     for (const x of [-0.5, 0.5]) {
@@ -2037,7 +2037,7 @@ async function hdrPost() {
     const camera = world.spawn();
     addTransform3D(world, camera, { z: 5 });
     world.add(camera, Camera3D, { projection: "orthographic", height: 2, clearColor: 0 });
-    world.add(camera, Environment3D, { toneMapping: "neutral", exposure: 1 });
+    world.add(camera, Environment3D, { toneMapping: "linear", exposure: 1 });
     world.add(camera, Bloom, { threshold: 0.92, knee: 0.05, intensity: 0.5, spread: 0.6 });
     world.add(camera, ColorAdjust, {
       tonemap: Tonemap.AgX,
@@ -2113,6 +2113,7 @@ export const SPATIAL_SCENE_SUITES = {
   "spatial-scene-shadows": shadows,
   "spatial-shadows-local": localShadows,
   "spatial-shadows-cascades": cascadedShadows,
+  "spatial-shadows-atlas": async () => (await import("./shadowAtlas")).shadowAtlas(),
   "spatial-scene-environment": reflections,
   "spatial-scene-atmosphere": atmosphere,
   "spatial-scene-instances": repeatedProps,

@@ -18,7 +18,9 @@ export async function bakeDirectionalShadow(
   casters: Iterable<ShadowCaster3D>,
   towardLight: Readonly<Vec3>,
   { bakedTexelSize = 0.16, bakedHeightUnit = 0.01, side = 512 } = {},
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   if (!(side >= tile && side <= 2048 && side % tile === 0))
     throw new Error("baked shadow: side must be a multiple of 32 in [32, 2048]");
   const dx = towardLight.x / towardLight.y;
@@ -70,6 +72,7 @@ export async function bakeDirectionalShadow(
 
   const point = { x: 0, y: 0, z: 0 };
   let index = 0;
+  let triangles = 0;
   for (const { world, positions, indices } of casters) {
     const label = "baked shadow: caster " + index++;
     if (positions.length % 3 || indices.length % 3) throw new Error(label + " needs XYZ triangles");
@@ -89,6 +92,10 @@ export async function bakeDirectionalShadow(
       points[k + 2] = y;
     }
     for (let k = 0; k < indices.length; k += 3) {
+      if (signal && ++triangles % 8192 === 0) {
+        await Bun.sleep(1);
+        signal.throwIfAborted();
+      }
       const a = indices[k]!,
         b = indices[k + 1]!,
         c = indices[k + 2]!;
@@ -119,6 +126,7 @@ export async function bakeDirectionalShadow(
       for (let u = 0; u < tile; u++) data.writeUInt16LE(page[v * tile + u]!, start + u * 2);
     }
   }
+  signal?.throwIfAborted();
   return sharp(data, { raw: { width: side, height: side * layers, channels: 4 } })
     .png({ compressionLevel: 9, adaptiveFiltering: true })
     .toBuffer();

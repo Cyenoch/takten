@@ -5,13 +5,20 @@ import { authoring as cameraAuthoring } from "@takten/camera/authoring";
 import { EditSession, projectCommands } from "@takten/commands";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { graphics3D, sampleDrawable3D, Terrain3D, terrainSource } from "@takten/graphics3d";
+import {
+  graphics3D,
+  sampleDrawable3D,
+  Terrain3D,
+  terrainDensity,
+  terrainSource,
+} from "@takten/graphics3d";
 import {
   authoring as spatialAuthoring,
   terrainKind,
   terrainOf,
 } from "@takten/graphics3d/authoring";
 import { affine3D, heightfieldAt, heightfieldMesh } from "@takten/math";
+import { scatterSurface } from "@takten/procgen";
 import { headlessRender, project3D, view3D, type View3D } from "@takten/render";
 import { ComponentRegistry, decodeDocument, resolveDocument } from "@takten/scene";
 import { spritePlugin } from "@takten/sprite";
@@ -22,6 +29,8 @@ import {
   BufferGeometry,
   DoubleSide,
   Group,
+  InstancedMesh,
+  Matrix4,
   Mesh,
   MeshBasicMaterial,
   Vector3,
@@ -44,6 +53,28 @@ const slope = {
   heights: Array.from({ length: 25 }, (_, i) => Math.floor(i / 5) / 4 + (i % 5) / 2),
 };
 const crop = { field: slope, bounds: { x: 2, z: 1, endX: 4, endZ: 3 }, stride: 1 };
+
+test("a painted slope keeps identical poses through tiling and thinning", () => {
+  const area = { x: -2, y: -2, width: 4, height: 4 };
+  const options = { seed: 430, spacing: 0.5, scale: [0.8, 1.2] as const };
+  const field = { ...slope, density: Array<number>(25).fill(1) };
+  const scatter = (surface: typeof slope) =>
+    scatterSurface({ ...options, surface, density: terrainDensity(surface) });
+  expect(scatter(slope)(area)).toHaveLength(0);
+  const full = scatter(field)(area);
+  expect(full).toHaveLength(64);
+  expect(scatterSurface({ ...options, surface: slope, density: () => 1 })(area)).toEqual(full);
+  const thinned = { ...field, density: field.density.map((_, i) => Number(i >= 10)) };
+  const plant = scatter(thinned);
+  const whole = plant(area);
+  const south = plant({ ...area, y: 0, height: 2 });
+  const north = plant({ ...area, height: 2 });
+  expect(whole).toEqual([...north, ...south]);
+  expect(whole.some((pose) => pose.x <= -1)).toBeFalse();
+  expect(whole.filter((pose) => pose.x >= 0)).toEqual(full.filter((pose) => pose.x >= 0));
+  const survivors = new Set(whole.map(({ x, z }) => [x, z].join()));
+  expect(whole).toEqual(full.filter(({ x, z }) => survivors.has([x, z].join())));
+});
 
 function tileMesh() {
   const tile = heightfieldMesh(slope, 2, 1, 4, 3);
@@ -345,6 +376,106 @@ test("a grounded viewport prop follows the active stroke and history without edi
   expect(draw()).toBe(after);
   offsets.clear();
   expect(sampleDrawable3D(app.world, crate, 1)!.m13).toBe(0.125);
+});
+
+test("density previews follow both transformed uses, cancellation and one-step history", async () => {
+  const { app, brush, files, session, entity, mesh, projection, from, to } = workspace();
+  const second = app.world.spawn();
+  app.world.add(second, Terrain3D, { source, ...crop.bounds, stride: 2 });
+  const copy = tileMesh();
+  copy.position.set(1, -2, 3);
+  copy.rotation.y = 0.9;
+  copy.updateMatrixWorld();
+  const group = new Group();
+  const tiles = new Map([
+    [entity, mesh],
+    [second, copy],
+  ]);
+  const draw = () => {
+    brush.leave();
+    brush.show(mesh, projection);
+    brush.draw(group, tiles);
+    group.updateMatrixWorld();
+    return group.children.flatMap((batch) => {
+      if (!(batch instanceof InstancedMesh)) return [];
+      return Array.from({ length: batch.count }, (_, i) => {
+        const matrix = new Matrix4();
+        batch.getMatrixAt(i, matrix);
+        return matrix.premultiply(batch.matrixWorld).elements;
+      });
+    });
+  };
+  brush.options.set({ mode: "density", density: 1, radius: 2, strength: 1 });
+  expect(draw()).toHaveLength(0);
+  expect(brush.start(1, from)).toBeTrue();
+  brush.move(to);
+  brush.sync();
+  const preview = draw();
+  const field = terrainSource(app, source);
+  const poses = scatterSurface({
+    surface: field,
+    density: terrainDensity(field),
+    seed: 430,
+    spacing: 0.5,
+    scale: [0.8, 1.2],
+  })({ x: 0, y: -1, width: 2, height: 2 });
+  expect(poses.length).toBeGreaterThan(1);
+  expect(preview).toHaveLength(poses.length * 2);
+  for (const [i, root] of [mesh, copy].entries()) {
+    for (const [j, pose] of poses.entries()) {
+      const at = new Vector3().copy(pose).applyMatrix4(root.matrixWorld);
+      const matrix = preview[i * poses.length + j]!;
+      expect(matrix[12]).toBeCloseTo(at.x, 5);
+      expect(matrix[13]).toBeCloseTo(at.y, 5);
+      expect(matrix[14]).toBeCloseTo(at.z, 5);
+    }
+  }
+  expect(session.history).toHaveLength(0);
+  brush.cancel();
+  expect(draw()).toHaveLength(0);
+  expect(brush.start(2, from)).toBeTrue();
+  await brush.end(to);
+  files.sync();
+  expect(draw()).toEqual(preview);
+  expect(session.history).toHaveLength(1);
+  copy.visible = false;
+  expect(draw()).toHaveLength(poses.length);
+  copy.visible = true;
+  brush.options.set({ mode: "erase" });
+  expect(brush.start(3, from)).toBeTrue();
+  await brush.end(to);
+  files.sync();
+  expect(draw().length).toBeLessThan(preview.length);
+  session.undo(author);
+  files.sync();
+  expect(draw()).toEqual(preview);
+  brush.exit();
+  expect(group.children).toHaveLength(0);
+});
+
+test("a density stroke can paint a shared edge, leave the crop and resume without bridging", async () => {
+  const { app, brush, files, session, mesh, projection } = workspace();
+  const at = (x: number) =>
+    screen(projection, mesh, new Vector3(x, heightfieldAt(slope, x, 0)!, 0));
+  brush.options.set({ mode: "density", radius: 0.4, strength: 1 });
+  expect(brush.start(1, at(0.01))).toBeTrue();
+  brush.move(at(-0.5));
+  brush.move(at(1.99));
+  brush.sync();
+  const preview = terrainSource(app, source);
+  expect(preview.density?.[7]).toBe(0);
+  expect(preview.density?.[12]).toBeGreaterThan(0.95);
+  expect(preview.density?.[17]).toBe(0);
+  expect(preview.density?.[22]).toBeGreaterThan(0.95);
+  // The next tile reads the same boundary sample from the opposite triangle.
+  expect(terrainDensity(preview)(-0.1, 0, 0)).toBeGreaterThan(0.85);
+  await brush.end(at(1.99));
+  files.sync();
+  expect(terrainSource(app, source)).toEqual(preview);
+  session.undo(author);
+  files.sync();
+  expect(terrainSource(app, source)).toEqual(slope);
+  expect(session.canUndo(author)).toBeFalse();
 });
 
 test("drag previews the selected tile locally, then one undo and redo cover the entire stroke", async () => {

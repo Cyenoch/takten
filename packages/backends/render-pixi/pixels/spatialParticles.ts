@@ -1,5 +1,8 @@
-import { surfaceHandle } from "@takten/render";
+import { spatialParticles as configureSpatialParticles } from "@takten/particles/spatial";
+import type { Effect3DRecipe } from "@takten/particles";
+import { RenderTarget2D, surfaceHandle, targetTexture } from "@takten/render";
 import type { PublishedAssets } from "@takten/build/runtime";
+import type { AssetRegistry } from "@takten/assets";
 import { VisualEffects, visualEffectsPlugin, type VfxDoc } from "@takten/animation/vfx";
 import { spatialEffects } from "@takten/animation/vfx/spatial";
 import { Camera2D, Camera3D } from "@takten/camera";
@@ -14,10 +17,11 @@ import {
 import type { SurfaceProgram } from "@takten/render";
 import { Particles, particlesPlugin, compileParticleProgram } from "@takten/particles";
 import { addTransform3D, Transform3D } from "@takten/transform";
-import { Effect } from "effect";
+import { Effect, Exit, Scope } from "effect";
 import { check, close, shots } from "./report";
 import { makeApp } from "./scene";
 import { pixiParticles } from "../src/index";
+import { gpuCaps } from "../src/gpuCaps";
 import {
   interleavedParticleBatches,
   particleCaptureOverlays,
@@ -248,6 +252,42 @@ async function blendedBatches() {
         ]),
       { throughGlass, mixed },
     );
+    const caps = gpuCaps(s.pixi.renderer()!, "web");
+    const supported = caps.halfFloatTargets && caps.drawBuffersIndexed;
+    for (const camera of cameras)
+      world.set(camera, Camera3D, { transparency: "wboit", layerMask: 3 });
+    for (const tier of ["high", "low"] as const) {
+      render.setQuality(tier);
+      render.requestFrameDiagnostic();
+      s.frame();
+      const views = render.consumeFrameDiagnostic()!.spatial!.views;
+      const result = await s.pixels();
+      const colors = [result.at(64, 64), result.at(192, 64)];
+      const weighted = tier === "high" && supported;
+      check(
+        tier + " merges the two smoke spans only when weighted transparency runs",
+        views.length === 2 &&
+          views.every(
+            (v) =>
+              v.instances === 200 &&
+              v.surfaces?.particles === 200 &&
+              v.batches?.filter((batch) => !batch.fallback).length === (weighted ? 1 : 2) &&
+              v.targetBytes?.wboit === (weighted ? 128 * 128 * 9 : 0) &&
+              !!v.skippedSceneInputs?.includes("wboit") === !weighted,
+          ) &&
+          close(
+            colors,
+            weighted
+              ? [
+                  [138, 147, 156],
+                  [156, 147, 138],
+                ]
+              : throughGlass,
+          ),
+        { colors, views },
+      );
+    }
+    for (const camera of cameras) world.setField(camera, Camera3D, "transparency", "sorted");
     const { spatial } = render;
     const view = render.views[0]!;
     if (spatial.kind !== "rendered" || view.kind !== "3d") throw new Error("missing 3D view");
@@ -541,6 +581,44 @@ async function flipbookParticles() {
       discrete,
     );
     releaseQuad();
+    // The lower half of tile 0 is blue (motion -1,-1). Warping crosses
+    // the red/blue boundary in tile 0 and clamps tile 1 to its white corner.
+    const releaseFlow = bindParticles3D(app, rows, [
+      {
+        kind: "billboard",
+        texture,
+        flipbookCols: 2,
+        flipbookFrame: 0.5,
+        flipbookBlend: true,
+        flowMap: texture,
+      },
+    ]);
+    s.frame();
+    const flow = (await s.pixels()).at(16, 48);
+    check(
+      "flow data warps both frames and stays inside each tile",
+      close([flow], [[255, 188, 188]]),
+      flow,
+    );
+    releaseFlow();
+    const sun = world.spawn();
+    addTransform3D(world, sun, { qy: 1, qw: 0 });
+    world.add(sun, Light3D, { kind: "directional", intensity: 1 });
+    const releaseSmoke = bindParticles3D(app, rows, [
+      { kind: "billboard", lit: true, wrap: 0.75, forwardScatter: 0.4 },
+    ]);
+    s.frame();
+    const back = (await s.pixels()).at(96, 32);
+    world.set(sun, Transform3D, { qy: Math.SQRT1_2, qw: Math.SQRT1_2 });
+    s.frame();
+    const side = (await s.pixels()).at(96, 32);
+    check(
+      "backlit smoke scatters forward and remains lit from the side",
+      back[0]! > 140 && side[0]! > 65 && side[0]! < back[0]! - 30,
+      { back, side },
+    );
+    releaseSmoke();
+    world.remove(sun, Light3D);
     const streaks = [0, 1].map((i) =>
       bindParticles3D(
         app,
@@ -645,6 +723,75 @@ async function flipbookParticles() {
   }
 }
 
+async function flowTargets() {
+  const s = await makeApp(128, 64, { graphics3D: true, aa: "off", deband: false });
+  const { app, assets, world, render } = s;
+  try {
+    world.setField(s.camera, Camera2D, "layerMask", 1);
+    const flowMap = targetTexture(assets, "flow");
+    const color = targetTexture(assets, "color");
+    const source = world.spawn();
+    const destination = world.spawn();
+    for (const [camera, texture, order] of [
+      [source, flowMap, 0],
+      [destination, color, 1],
+    ] as const) {
+      addTransform3D(world, camera, { z: 3 });
+      world.add(camera, Camera3D, {
+        projection: "orthographic",
+        height: 1,
+        clearColor: 0x0000ff,
+        layerMask: 2,
+        order,
+      });
+      world.add(camera, RenderTarget2D, { texture, width: 64, height: 64 });
+    }
+    s.sprite("target:flow", 32, 32, 64, 64);
+    s.sprite("target:color", 96, 32, 64, 64);
+    const texture = assets.texture("quad");
+    await Effect.runPromise(assets.whenLoaded());
+    const rows = { count: 1, worldPosition: () => ({ x: 0, y: 0, z: 0 }), value: () => 0 };
+    const release = bindParticles3D(app, rows, [
+      {
+        kind: "billboard",
+        layer: 1,
+        texture,
+        flipbookCols: 2,
+        flipbookFrame: 0.5,
+        flipbookBlend: true,
+        flowMap,
+      },
+    ]);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const views = render.consumeFrameDiagnostic()!.spatial!.views;
+    const image = await s.pixels("display");
+    const colors = [image.at(16, 48), image.at(80, 48)];
+    const counts = views.map((v) => v.surfaces?.particles ?? 0);
+    check(
+      "a flow-map reader skips its own target and warps the same particle in the next view",
+      counts.join() === "0,1" &&
+        close(colors, [
+          [0, 0, 255],
+          [255, 188, 188],
+        ]),
+      { counts, colors },
+    );
+    world.setField(source, Camera3D, "order", 2);
+    const error = await Effect.runPromise(Effect.flip(render.prepare()));
+    check(
+      "preparation identifies the two cameras when a particle flow map is written too late",
+      error.detail.includes("camera " + destination) &&
+        error.detail.includes("reads later") &&
+        error.detail.includes("camera " + source),
+      error.detail,
+    );
+    release();
+  } finally {
+    s.dispose();
+  }
+}
+
 async function softIntersections() {
   const s = await makeApp(384, 128, { graphics3D: true });
   const { app, world, render } = s;
@@ -720,6 +867,7 @@ async function softIntersections() {
         targets.size === 2 &&
           views?.length === 3 &&
           views.map((v) => v.captures).join() === "1,1,0" &&
+          views.every((v, i) => (i === 2 ? v.captureBytes === 0 : (v.captureBytes ?? 0) > 0)) &&
           views[2]!.skippedSceneInputs?.includes("softParticles") === true &&
           close(samples, [[...color], [...color], gap < 0 ? [0, 0, 255] : [255, 0, 0]]),
         { views, samples },
@@ -878,14 +1026,406 @@ async function softIntersections() {
   }
 }
 
+declare const TEST_PARTICLE_RECIPE: Effect3DRecipe | undefined;
+async function dormantColumn(published: PublishedAssets, column: Effect3DRecipe, prepare: boolean) {
+  const s = await makeApp(256, 128, {
+    graphics3D: true,
+    published,
+    aa: "off",
+    plugins: [particlesPlugin({ spatial: configureSpatialParticles({ column }) })],
+  });
+  const { render, world, app, assets } = s;
+  const scope = Scope.makeUnsafe();
+  try {
+    render.setQuality("low");
+    world.remove(s.camera, Camera2D);
+    const api = app.get(Particles);
+    const before = world.snapshot();
+    const usage = { ...render.effectUsage };
+    const variant = {
+      id: "column",
+      path: "column",
+      kind: "particle",
+      revision: "1",
+      projection: "orthographic",
+      passes: ["color"],
+      samples: 1,
+    } as const;
+    const qualify = () =>
+      Effect.runPromise(render.prepare({ variants: [variant] }).pipe(Scope.provide(scope)));
+    const lease = prepare ? await qualify() : undefined;
+    if (lease) {
+      const after = world.snapshot();
+      const status = lease.inspect();
+      check(
+        "dormant particle preparation qualifies every output without spending a live slot or tick",
+        status.kind === "ready" &&
+          status.evidence[0]?.particle?.outputs.join() === "billboard,plane,mesh,beam,ribbon" &&
+          status.evidence[0].particle.execution === "cpu" &&
+          !render.displayedViews.length &&
+          JSON.stringify(usage) === JSON.stringify(render.effectUsage) &&
+          before.length === after.length &&
+          before.every((byte, i) => byte === after[i]),
+        { status, usage, current: render.effectUsage },
+      );
+    }
+    for (const i of [0, 1]) {
+      const eye = world.spawn();
+      addTransform3D(world, eye, { z: i ? -7 : 7, qy: i, qw: 1 - i });
+      world.add(eye, Camera3D, {
+        projection: "orthographic",
+        height: 3.2,
+        viewportX: i / 2,
+        viewportWidth: 0.5,
+        order: i,
+      });
+    }
+    await Effect.runPromise(
+      assets.whenLoaded(
+        column.outputs.flatMap((output) => {
+          if (output.kind === "mesh") return [assets.asset("model3d", output.model)];
+          return output.texture ? [assets.texture(output.texture)] : [];
+        }),
+      ),
+    );
+    const events: unknown[] = [];
+    const play = api.burst3D(api.effect3D("column"), { x: 0, y: 0, z: 0 }, 11, {
+      onEvent: (event) => events.push(event),
+    });
+    const draw = (seconds: number) => {
+      render.requestFrameDiagnostic(undefined, {});
+      app.frame(seconds);
+      const { stats, spatial } = render.consumeFrameDiagnostic()!;
+      return {
+        programs: stats.programsCompiled,
+        uploads: stats.uploadBytes,
+        textures: stats.textureUploads?.length ?? 0,
+        views: spatial!.views.map((view) => view.lighting?.cost.compilations),
+        layers: spatial!.particleOutputs!.layers,
+      };
+    };
+    const first = draw(0.25);
+    const rows = Array.from({ length: play.rows.count }, (_, i) =>
+      play.rows.inspect(play.rows.birthId(i)),
+    );
+    const state = JSON.stringify({
+      rows,
+      events,
+      cost: play.cost,
+      usage: render.effectUsage,
+      layers: first.layers,
+    });
+    const image = (await s.pixels()).all();
+    const repeated = draw(0);
+    if (lease) {
+      const sheet = column.outputs[0];
+      if (sheet?.kind !== "billboard") throw new Error("Missing column texture");
+      const ready = Promise.withResolvers<void>();
+      const accepted = (assets as AssetRegistry).reload("texture", sheet.texture, {
+        ready: ready.resolve,
+        commit: () => true,
+        failed: ready.reject,
+      });
+      if (!accepted) throw new Error("Cannot stage the particle output texture");
+      await ready.promise;
+      // The second consumer is still pending when the frame commits the new material revision.
+      const late = await Effect.runPromise(
+        render
+          .prepare(
+            {
+              variants: [variant, { ...variant, id: "attached", space: "local" }],
+            },
+            (progress) => {
+              if (progress === 0.5) app.frame(0);
+            },
+          )
+          .pipe(Effect.flip, Effect.scoped),
+      );
+      const replaced = await qualify();
+      check(
+        "a particle texture replaced during preparation retires both old and late evidence",
+        late._tag === "PreparationFailure" &&
+          late.reason === "invalidated" &&
+          lease.inspect().kind === "invalidated" &&
+          replaced.inspect().kind === "ready" &&
+          play.rows.value("age", 0) === rows[0]?.age,
+        { late: late.message, original: lease.inspect(), renewed: replaced.inspect().kind },
+      );
+      await s.loseGpu();
+      const next = await qualify();
+      const requalified = draw(0);
+      check(
+        "device restoration revokes the old particle proof and a new one primes both cameras",
+        replaced.inspect().kind === "invalidated" &&
+          next.inspect().kind === "ready" &&
+          requalified.programs === 0 &&
+          requalified.textures === 0,
+        { old: replaced.inspect(), next: next.inspect(), requalified },
+      );
+    }
+    play.cancel();
+    return { first, repeated, state, image };
+  } finally {
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+    s.dispose();
+  }
+}
+
+async function texturedShards(published: PublishedAssets) {
+  const s = await makeApp(128, 64, { graphics3D: true, published, aa: "off", deband: false });
+  const { app, world, assets } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 3 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 0.256 });
+    const model = assets.asset("model3d", "fx/plate.glb");
+    const noUv = assets.asset("model3d", "gangway.glb");
+    const texture = assets.texture("halves.png");
+    const sheet = assets.texture("particle-sheet.png");
+    await Effect.runPromise(assets.whenLoaded([model, noUv, texture, sheet]));
+    const rows = { count: 1, worldPosition: () => ({ x: 0, y: 0, z: 0 }), value: () => 0 };
+    const shard = { kind: "mesh", model, slot: "Shell" } as const;
+    const plain = bindParticles3D(app, rows, [shard]);
+    s.frame();
+    plain();
+    for (const { surface, expected } of [
+      {
+        surface: { texture },
+        expected: [
+          [255, 0, 0],
+          [0, 255, 0],
+        ],
+      },
+      {
+        surface: { texture: sheet, flipbookRows: 2, flipbookFrame: 0.5, flipbookBlend: true },
+        expected: [
+          [188, 0, 188],
+          [188, 255, 188],
+        ],
+      },
+    ]) {
+      const release = bindParticles3D(app, rows, [{ ...shard, ...surface }]);
+      s.frame();
+      const image = await s.pixels("display");
+      const colors = [image.at(26, 44), image.at(102, 44)];
+      check(
+        "a rigid particle keeps the slot's UVs for " +
+          (surface.texture === sheet ? "a blended sheet" : "a packed texture"),
+        close(colors, expected),
+        { colors, expected, surface },
+      );
+      release();
+    }
+    const release = bindParticles3D(app, { ...rows, emitter: "planks" }, [
+      { kind: "mesh", model: noUv, texture },
+    ]);
+    const error = await Effect.runPromise(Effect.flip(s.render.prepare()));
+    check(
+      "a textured rigid particle reports missing UVs during preparation",
+      /planks.*gangway[.]glb.*TEXCOORD_0/.test(error.detail),
+      error.detail,
+    );
+    release();
+  } finally {
+    s.dispose();
+  }
+}
+
+async function pairedBursts(published: PublishedAssets) {
+  const embers: Effect3DRecipe = TEST_PARTICLE_RECIPE ?? {
+    space: "spatial",
+    seed: 17,
+    maximum: 25,
+    spawn: { kind: "burst", count: 25 },
+    shape: { kind: "sphere", radius: 0.5 },
+    lifetime: [1, 1],
+    speed: [1, 2],
+    gravity: { x: 0, y: 0, z: 0 },
+    drag: 0,
+    ground: { kind: "none" },
+    size: [[0, 0.13]],
+    opacity: [[0, 1]],
+    tint: 0xffffff,
+    priority: "impact",
+    outputs: [{ kind: "billboard", texture: "white.png", blend: "add" }],
+  };
+  const output = embers.outputs[0];
+  if (output?.kind !== "billboard")
+    throw new Error("The paired burst fixture needs a billboard texture");
+  const texture = output.texture;
+  const column: Effect3DRecipe = {
+    ...embers,
+    maximum: 4,
+    spawn: { kind: "burst", count: 4 },
+    outputs: [
+      { kind: "billboard", texture },
+      { kind: "plane", texture },
+      { kind: "mesh", model: "fx/plate.glb", slot: "Shell", lit: false },
+      { kind: "beam", width: 0.04, endAttribute: "origin" },
+      { kind: "ribbon", width: 0.1, length: 4, edgeAttribute: "origin" },
+    ],
+  };
+  const cold = await dormantColumn(published, column, false);
+  const warm = await dormantColumn(published, column, true);
+  check(
+    "the prepared five-output burst matches cold births, clocks, events and both pictures at first use",
+    cold.first.programs > 0 &&
+      cold.repeated.programs === 0 &&
+      warm.first.programs === 0 &&
+      warm.repeated.programs === 0 &&
+      warm.first.textures === 0 &&
+      warm.first.layers.length === 5 &&
+      warm.first.layers.every((row) => row.admitted === 4) &&
+      warm.state === cold.state &&
+      warm.image.some((byte) => byte > 0) &&
+      warm.image.every((v, i) => v === cold.image[i]),
+    {
+      cold: cold.first,
+      warm: warm.first,
+      coldRepeat: cold.repeated.programs,
+      warmRepeat: warm.repeated.programs,
+      sameState: warm.state === cold.state,
+      differentPixel: warm.image.findIndex((v, i) => v !== cold.image[i]),
+    },
+  );
+  const s = await makeApp(512, 256, {
+    graphics3D: true,
+    published,
+    plugins: [
+      particlesPlugin({
+        spatial: configureSpatialParticles({ embers, column }),
+      }),
+    ],
+  });
+  const { app, world, assets, render } = s;
+  try {
+    render.setQuality("low");
+    world.remove(s.camera, Camera2D);
+    for (const i of [0, 1]) {
+      const camera = world.spawn();
+      addTransform3D(world, camera, { z: i ? -7 : 7, qy: i, qw: 1 - i });
+      world.add(camera, Camera3D, {
+        projection: "orthographic",
+        height: 6.4,
+        clearColor: 0,
+        viewportX: i / 2,
+        viewportWidth: 0.5,
+        order: i,
+      });
+    }
+    await Effect.runPromise(
+      assets.whenLoaded([
+        assets.byPath("texture", texture),
+        assets.byPath("model3d", "fx/plate.glb"),
+      ]),
+    );
+    const api = app.get(Particles);
+    function launch() {
+      return [-1, 1].map((sign) =>
+        api.burst3D(api.effect3D("embers"), { x: sign * 1.95, y: -1.15, z: 0 }, 17 + sign),
+      );
+    }
+    function frame(dt = 0) {
+      render.requestFrameDiagnostic();
+      app.frame(dt);
+      return render.consumeFrameDiagnostic()!.spatial!;
+    }
+    for (let run = 0; run < 2; run++) {
+      const plays = launch();
+      const stats = frame(0.23);
+      const pixels = (await s.pixels()).all();
+      const lit = [0, 0, 0, 0];
+      for (let x = 0; x < 512; x++)
+        for (let y = 0; y < 256; y++) {
+          if (pixels[(y * 512 + x) * 4 + 1]! > 10) lit[x >> 7]!++;
+        }
+      check(
+        "two complete banks fit in one draw per opposing camera " + run,
+        stats.views.length === 2 &&
+          stats.views.every(
+            (v) =>
+              v.batches?.length === 1 &&
+              v.batches[0]!.instances === 50 &&
+              v.batches[0]!.draws === 1 &&
+              v.batches[0]!.triangles === 100 &&
+              v.surfaces?.particleDraws?.length === 1 &&
+              v.surfaces.particleDraws[0]!.triangles === 100 &&
+              v.surfaces.particleDraws[0]!.emitters.length === 2,
+          ) &&
+          plays.every((play) => play.cost.admitted === 25) &&
+          lit.every((n) => n > 15),
+        { views: stats.views.map((v) => v.batches), lit },
+      );
+      for (const play of plays) play.cancel();
+      const retired = frame();
+      check(
+        "reset releases both particle tails " + run,
+        retired.particleOutputs?.particles === 0 && retired.views.every((v) => !v.batches?.length),
+        retired.particleOutputs,
+      );
+    }
+    const marker = world.spawn();
+    addTransform3D(world, marker);
+    world.add(marker, Primitive3D, { kind: "plane" });
+    world.add(marker, Surface3D, {
+      kind: "basic",
+      side: "double",
+      alphaMode: "blend",
+      opacity: 0.35,
+    });
+    const picked = async () => {
+      const { spatial } = render;
+      if (spatial.kind !== "rendered") throw new Error("Missing spatial renderer");
+      for (const view of render.views) {
+        if (view.kind !== "3d") throw new Error("Expected a spatial view");
+        const hit = await spatial.pick(view, view.viewport.x + 128, 128);
+        if (hit.kind !== "hit" || hit.entity !== marker) return false;
+      }
+      return true;
+    };
+    const play = api.burst3D(api.effect3D("column"), { x: 0, y: 0, z: 0 }, 11);
+    const before = frame(0.25);
+    const pickedBefore = await picked();
+    const age = play.rows.value("age", 0);
+    const image = (await s.pixels()).all();
+    await s.loseGpu();
+    const after = frame();
+    const restored = (await s.pixels()).all();
+    check(
+      "all five forms preserve both displayed picks across replacement",
+      pickedBefore && (await picked()),
+      { pickedBefore },
+    );
+    check(
+      "five outputs share one tick and restore both camera images",
+      before.particleOutputs?.particles === 4 &&
+        before.particleOutputs.layers.length === 5 &&
+        before.particleOutputs.layers.every((l) => l.admitted === 4) &&
+        after.views.every((v) => (v.surfaces?.particles ?? 0) >= 13) &&
+        typeof age === "number" &&
+        Math.abs(age - 0.25) < 1e-9 &&
+        age === play.rows.value("age", 0) &&
+        image.every((v, i) => Math.abs(v - restored[i]!) <= 1),
+      { outputs: before.particleOutputs, views: after.views.map((v) => v.surfaces), age },
+    );
+    play.cancel();
+  } finally {
+    s.dispose();
+  }
+}
+
 export async function spatialParticles() {
   await particleCaptureOverlays();
   await sharedParticleGeometry();
   await interleavedParticleBatches();
   await blendedBatches();
   await flipbookParticles();
+  await flowTargets();
   await softIntersections();
   const published = (await (await fetch("/published.json")).json()) as PublishedAssets;
+  await texturedShards(published);
+  await pairedBursts(published);
   const s = await makeApp(512, 256, { graphics3D: true, published, plugins: [particlesPlugin()] });
   const { app, world, render } = s;
   try {

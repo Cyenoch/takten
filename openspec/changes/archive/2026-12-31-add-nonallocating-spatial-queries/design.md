@@ -2,7 +2,7 @@
 
 ## Context
 
-D1, REQ-022, PERF-001 and the PERF-002 image boundary use [change 01](../../measure-spatial-frame-costs/design.md). The audit measured 1,535 rays and 5,232 overlaps totaling 39.07 ms across 900 steps. That is about 0.0434 ms per step across callers, while the physics step alone averaged 1.0194 ms. Measure both paths independently.
+D1, REQ-022, PERF-001 and the PERF-002 image boundary use [change 01](../2026-12-31-measure-spatial-frame-costs/design.md). The audit measured 1,535 rays and 5,232 overlaps totaling 39.07 ms across 900 steps. That is about 0.0434 ms per step across callers, while the physics step alone averaged 1.0194 ms. Measure both paths independently.
 
 ## Goals / Non-Goals
 

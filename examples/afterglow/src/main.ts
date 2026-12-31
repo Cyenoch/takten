@@ -13,7 +13,8 @@ import {
 } from "@takten/animation/vfx";
 import { Assets, assetsPlugin } from "@takten/assets";
 import { createApp, FRAME_ORDER, type AppOptions } from "@takten/core";
-import { particlesPlugin } from "@takten/particles";
+import { spatialParticles, type SpatialBurst } from "@takten/particles/spatial";
+import { Particles, particlesPlugin } from "@takten/particles";
 import { Platform } from "@takten/platform";
 import { Render, headlessRender, type QualityTier } from "@takten/render";
 import { pixiParticles, pixiRender, pixiText } from "@takten/render-pixi";
@@ -22,7 +23,7 @@ import { setText, Text2D, textPlugin } from "@takten/text";
 import { addTransform, Transform2D, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 import { file, gate, layers, options, plugins } from "./gate";
-import { particleEffects } from "./recipes";
+import { embers, particleEffects } from "./recipes";
 import { flight, Flight } from "./flight";
 
 export const inputs = [];
@@ -35,7 +36,7 @@ const outputs = [
   "second-ribbon",
   ...gate.contributions,
 ];
-const commands = ["KeyR", "Space", "KeyQ", "KeyL", "KeyS", "KeyV", "KeyC", "KeyM"];
+const commands = ["KeyR", "Space", "KeyQ", "KeyL", "KeyS", "KeyV", "KeyC", "KeyM", "KeyB"];
 
 export const configure = Effect.fn("Afterglow.configure")(function* (optionsIn: AppOptions) {
   const platform = yield* Platform;
@@ -66,7 +67,13 @@ export const configure = Effect.fn("Afterglow.configure")(function* (optionsIn: 
               : { layers },
           ),
     )
-    .use(particlesPlugin({ platform, effects: particleEffects }))
+    .use(
+      particlesPlugin({
+        platform,
+        effects: particleEffects,
+        spatial: spatialParticles({ embers }),
+      }),
+    )
     .use(visualEffectsPlugin({ platform }))
     .use(textPlugin(headless ? {} : { platform }));
   if (!headless) builder.use(pixiParticles()).use(pixiText());
@@ -108,12 +115,29 @@ export const configure = Effect.fn("Afterglow.configure")(function* (optionsIn: 
       let solo = -1;
       let muted = new Set<string>();
       let play: VfxInspection | undefined;
+      const particles = app.get(Particles);
+      const pulse = particles.effect3D("embers");
+      const bursts: SpatialBurst[] = [];
+      function cancelBurst() {
+        for (const burst of bursts) burst.cancel();
+        bursts.length = 0;
+      }
+      function launch() {
+        cancelBurst();
+        for (const sign of [-1, 1]) {
+          bursts.push(particles.burst3D(pulse, { x: sign * 1.95, y: -1.15, z: 0 }, 17 + sign));
+        }
+      }
       function reset() {
+        cancelBurst();
         play?.cancel();
         play = undefined;
       }
       function change(key: string) {
         switch (key) {
+          case "KeyB":
+            launch();
+            return;
           case "KeyR":
             ticks = 0;
             held = false;
@@ -204,6 +228,7 @@ export const configure = Effect.fn("Afterglow.configure")(function* (optionsIn: 
           p.split ? "2 views" : "1 view",
           p.second ? "2 hits" : "1 hit",
           p.mirror ? "Jade" : "Copper",
+          "Burst",
           header,
         ];
         labels.forEach((id, i) => {

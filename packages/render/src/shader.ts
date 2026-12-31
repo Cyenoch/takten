@@ -101,7 +101,14 @@ export interface ShaderUniformLayoutMeta {
   readonly slots: readonly UniformSlot[];
 }
 
+export interface PostSource {
+  readonly stage: "scene" | "display";
+  readonly reads: readonly ("color" | "depth" | "inverseViewProjection")[];
+}
+
 export interface ShaderDef<U extends Uniforms = Uniforms> {
+  readonly post?: PostSource;
+  readonly sourceFile?: string;
   readonly spatial?: never;
   /** A reachable expression of the authored shader samples the auxiliary texture. */
   readonly requiresMap?: boolean;
@@ -147,6 +154,8 @@ export interface SurfaceProgram<U extends Uniforms = Uniforms> {
     readonly uv: boolean;
     readonly normal: boolean;
     readonly color: boolean;
+    /** A reachable sceneColorLod call needs the filtered opaque color pyramid. */
+    readonly colorLod?: boolean;
     readonly depth: boolean;
     readonly horizon?: boolean;
     /** The program composes the material and vertex color itself. */
@@ -329,6 +338,20 @@ function validateShaderDef<U extends Uniforms>(def: ShaderDef<U>): void {
   }
   if (def.wgsl !== undefined && typeof def.wgsl !== "string") {
     throw fail("wgsl must be a string when provided");
+  }
+  if (def.post !== undefined) {
+    const post = def.post;
+    if (
+      !post ||
+      (post.stage !== "scene" && post.stage !== "display") ||
+      !Array.isArray(post.reads) ||
+      post.reads.some(
+        (read) =>
+          read !== "color" &&
+          !(post.stage === "scene" && (read === "depth" || read === "inverseViewProjection")),
+      )
+    )
+      throw fail("invalid post stage or camera reads");
   }
   const slots = validateUniforms(def.name, def.uniforms);
   if (def.spriteBatch !== undefined) {
@@ -983,11 +1006,11 @@ function isArrayLikeNumbers(value: unknown): value is ArrayLike<number> {
   );
 }
 
-function validateSlotWrite(
+function checkedSlotValue(
   shaderName: string,
   slot: UniformSlot,
   value: unknown,
-): readonly number[] {
+): number | ArrayLike<number> {
   const { name, size, isArray, elementType, length } = slot;
   if (!isArray && elementType === "float") {
     if (typeof value !== "number") {
@@ -995,7 +1018,7 @@ function validateSlotWrite(
         `[render] shader "${shaderName}": uniform "${name}" expects a number, got ${typeof value}`,
       );
     }
-    return [value];
+    return value;
   }
   if (!isArrayLikeNumbers(value)) {
     throw new Error(
@@ -1010,24 +1033,16 @@ function validateSlotWrite(
       `[render] shader "${shaderName}": uniform "${name}" expects ${desc}, got length ${value.length}`,
     );
   }
-  return Array.from({ length: size }, (_, i) => value[i] as number);
+  return value;
 }
 
-function readMaterialInputs(
-  name: string,
-  schema: Uniforms,
-  inputs: Readonly<Record<string, unknown>>,
-  write: (slot: UniformSlot, values: readonly number[]) => void,
-): void {
-  for (const key of Object.keys(inputs)) {
-    if (!Object.hasOwn(schema, key)) throw new Error(`[render] ${name}: unknown uniform "${key}"`);
-  }
-  for (const slot of cachedSlots(schema, name)) {
-    const values = validateSlotWrite(name, slot, inputs[slot.name]);
-    if (!values.every((value) => Number.isFinite(value) && Number.isFinite(Math.fround(value))))
-      throw new Error(`[render] ${name}: non-finite input "${slot.name}"`);
-    write(slot, values);
-  }
+function validateSlotWrite(
+  shaderName: string,
+  slot: UniformSlot,
+  value: unknown,
+): readonly number[] {
+  const checked = checkedSlotValue(shaderName, slot, value);
+  return typeof checked === "number" ? [checked] : Array.from(checked);
 }
 
 /** Prepare a complete set of per-instance inputs outside ECS storage. */
@@ -1036,10 +1051,39 @@ export function packShaderParams<U extends Uniforms>(
   uniforms: { readonly [K in keyof U]: UniformValue<U[K]> },
 ): Float32Array {
   const params = new Float32Array(shaderParamSize(shader));
-  readMaterialInputs(shader.name, shader.uniforms, uniforms, (slot, values) =>
-    params.set(values, slot.offset),
-  );
+  writeShaderParamsInto(shader, uniforms, params);
   return params;
+}
+
+/** Pack into private staging storage. Publish only after every input has passed validation. */
+export function writeShaderParamsInto(
+  shader: ShaderDef | SurfaceProgram,
+  inputs: Readonly<Record<string, unknown>>,
+  target: Float32Array | Float64Array,
+  previous?: Float32Array,
+): void {
+  const { uniforms } = shader;
+  const name = shader.spatial ? shader.sourceFile : shader.name;
+  if (target.length < shaderParamSize(shader))
+    throw new Error(name + ": shader parameter buffer too small");
+  for (const key in inputs) {
+    if (Object.hasOwn(inputs, key) && !Object.hasOwn(uniforms, key))
+      throw new Error(`[render] ${name}: unknown uniform "${key}"`);
+  }
+  if (previous) target.set(previous);
+  const slots = cachedSlots(uniforms, name);
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i]!;
+    const value = inputs[slot.name];
+    if (previous && value === undefined) continue;
+    const checked = checkedSlotValue(name, slot, value);
+    for (let j = 0; j < slot.size; j++) {
+      const scalar = typeof checked === "number" ? checked : checked[j]!;
+      if (!Number.isFinite(scalar) || !Number.isFinite(Math.fround(scalar)))
+        throw new Error(`[render] ${name}: non-finite input "${slot.name}"`);
+      target[slot.offset + j] = scalar;
+    }
+  }
 }
 
 function requireSpatialTexture(
@@ -1053,33 +1097,100 @@ function requireSpatialTexture(
     throw new Error(`[render] ${file}: invalid ${input} texture handle ${handle}`);
 }
 
-/** Validate the complete sample before replacing any previous presentation binding. */
-export function sampleSpatialMaterial(
+function validateSpatialInputs(
   shader: SurfaceProgram,
-  values: SpatialMaterialValues,
-): SpatialMaterialValues {
+  time: number,
+  map?: number,
+  detail?: number,
+  layers?: number,
+) {
   const name = shader.sourceFile;
   if (shader.spatial.stage !== "opaque") {
     throw new Error(
       `[render] ${name}: transparent -> ${shader.spatial.stage} requires completed opaque input`,
     );
   }
-  if (shader.spatial.map) requireSpatialTexture(name, "map", values.map);
-  if (shader.spatial.detail) requireSpatialTexture(name, "detail", values.detail);
-  if (shader.spatial.layers) requireSpatialTexture(name, "layers", values.layers);
-  if (!Number.isFinite(values.time) || !Number.isFinite(Math.fround(values.time)))
+  if (shader.spatial.map) requireSpatialTexture(name, "map", map);
+  if (shader.spatial.detail) requireSpatialTexture(name, "detail", detail);
+  if (shader.spatial.layers) requireSpatialTexture(name, "layers", layers);
+  if (!Number.isFinite(time) || !Number.isFinite(Math.fround(time)))
     throw new Error(`[render] ${name}: invalid time`);
-  const uniforms: Record<string, number | readonly number[]> = {};
-  readMaterialInputs(name, shader.uniforms, values.uniforms, (slot, data) => {
-    uniforms[slot.name] = slot.size === 1 ? data[0]! : data;
-  });
-  return {
-    time: values.time,
-    map: values.map,
-    ...(shader.spatial.detail && { detail: values.detail }),
-    ...(shader.spatial.layers && { layers: values.layers }),
-    uniforms,
-  };
+}
+
+/** Reusable scalar and vector storage owned by one binding or retained picture. */
+export class SpatialMaterialBuffer {
+  readonly #shader: SurfaceProgram;
+  #staging?: Float64Array;
+  readonly uniforms: Record<string, number | number[]> = {};
+  time = 0;
+  map?: number;
+  detail?: number;
+  layers?: number;
+
+  constructor(shader: SurfaceProgram) {
+    this.#shader = shader;
+    for (const slot of cachedSlots(shader.uniforms, shader.sourceFile)) {
+      this.uniforms[slot.name] =
+        slot.type === "float" ? 0 : Array.from({ length: slot.size }, () => 0);
+    }
+  }
+
+  /** A retained picture owns a copy even if the same writer changes before the readback. */
+  copy(values: SpatialMaterialValues) {
+    this.time = values.time;
+    this.map = values.map;
+    this.detail = values.detail;
+    this.layers = values.layers;
+    for (const name in this.uniforms) {
+      const value = values.uniforms[name]!;
+      if (typeof value === "number") this.uniforms[name] = value;
+      else {
+        const vector = this.uniforms[name] as number[];
+        for (let i = 0; i < vector.length; i++) vector[i] = value[i]!;
+      }
+    }
+    return this;
+  }
+
+  /** Apply the entire sample only after validation. Preserve JS precision until device upload. */
+  commit(
+    inputs: Readonly<Record<string, unknown>>,
+    time: number,
+    map?: number,
+    detail?: number,
+    layers?: number,
+  ) {
+    const shader = this.#shader;
+    validateSpatialInputs(shader, time, map, detail, layers);
+    const staging = (this.#staging ??= new Float64Array(shaderParamSize(shader)));
+    writeShaderParamsInto(shader, inputs, staging);
+    this.time = time;
+    this.map = map;
+    if (shader.spatial.detail) this.detail = detail;
+    if (shader.spatial.layers) this.layers = layers;
+    const slots = cachedSlots(shader.uniforms, shader.sourceFile);
+    for (let i = 0; i < slots.length; i++) {
+      const { name, offset } = slots[i]!;
+      const value = this.uniforms[name]!;
+      if (typeof value === "number") this.uniforms[name] = staging[offset]!;
+      else for (let j = 0; j < value.length; j++) value[j] = staging[offset + j]!;
+    }
+    return this;
+  }
+}
+
+/** Validate and copy a one-off sample, such as a particle's material inputs. */
+export function sampleSpatialMaterial(
+  shader: SurfaceProgram,
+  values: SpatialMaterialValues,
+): SpatialMaterialValues {
+  return new SpatialMaterialBuffer(shader).commit(
+    values.uniforms,
+    values.time,
+    values.map,
+    values.detail,
+    values.layers,
+  );
 }
 
 /**
@@ -1368,6 +1479,8 @@ export function shaderHandle(assets: Pick<AssetsApi, "byPath">, def: ShaderDef):
         wgsl,
         requiresMap,
         spriteBatch,
+        post: def.post,
+        sourceFile: def.sourceFile,
         ...(serializedGlobals !== undefined && { globals: serializedGlobals }),
       }),
   );
@@ -1424,6 +1537,7 @@ export function loadShader<E>(
               name,
               requiresMap,
               spriteBatch,
+              ...(def.post && { post: def.post, sourceFile: def.sourceFile }),
               uniforms,
               fragment,
               ...(wgsl !== undefined && { wgsl }),

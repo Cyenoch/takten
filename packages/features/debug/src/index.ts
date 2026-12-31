@@ -32,6 +32,7 @@ export {
 export { entityName, inspectFields } from "./describe";
 export {
   compareBenchmarkReports,
+  compareMobileRepetitions,
   createBenchmarkReport,
   evaluateMobileIntervals,
   nearestRank,
@@ -47,6 +48,9 @@ export {
   type BenchmarkWorkload,
   type CorrectionTraceMeasurement,
   type MobileIntervalCheck,
+  type MobilePlaybackReport,
+  type MobileRepetition,
+  type PlaybackInterruption,
   type PerformanceWindow,
 } from "./benchmark";
 export {

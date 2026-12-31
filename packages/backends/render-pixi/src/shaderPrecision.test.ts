@@ -269,7 +269,7 @@ test("WebGPU UBO serialization isolates short and long custom shader layouts acr
       pool,
       () => Texture.WHITE,
       (h) => shaders.get(h),
-      false,
+      () => false,
       app.world,
     );
 
@@ -431,7 +431,7 @@ test("WebGL2 std140 UBO and WebGPU WGSL UBO produce bit-identical layouts and is
       pool,
       () => Texture.WHITE,
       (h) => shaders.get(h),
-      false,
+      () => false,
       app.world,
     );
 
@@ -537,7 +537,7 @@ test("hot-path material and post updates reuse backing Float32Array buffers with
       pool,
       () => Texture.WHITE,
       (h) => shaders.get(h),
-      false,
+      () => false,
       world,
     );
 

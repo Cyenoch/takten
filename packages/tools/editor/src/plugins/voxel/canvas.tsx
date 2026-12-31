@@ -1,4 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
+import { dataEqual } from "@takten/commands";
 import { voxelCell, voxelComponents, type VoxelGrid, type VoxelPoint } from "@takten/voxel";
 import { useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { color, radius, size, space } from "../../ui/tokens.stylex";
@@ -88,6 +89,7 @@ function highlight(grid: VoxelGrid, finish: Finish) {
 function sameSurface(a: VoxelGrid, b: VoxelGrid) {
   if (
     a.doc.cellSize !== b.doc.cellSize ||
+    !dataEqual(a.doc.delivery.ambientOcclusion, b.doc.delivery.ambientOcclusion) ||
     a.doc.pivot.some((v, i) => v !== b.doc.pivot[i]) ||
     a.doc.size.some((v, i) => v !== b.doc.size[i])
   )

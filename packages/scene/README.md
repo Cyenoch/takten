@@ -272,6 +272,8 @@ With the previous result, `resolveDocument` only looks at what changed, and ever
 
 The registry combines inline ECS metadata and explicit authoring entries for the same definition. A field keeps every declared constraint. Equal bounds coalesce. Conflicting bounds, roles, asset kinds and representations fail at registration. An explicit title wins per locale, while an explicit unit, step, group, description or visibility replaces only that hint. Keep code-only components in the package's `internal` list so discovery excludes them.
 
+Use `strictReference: true` on an `eid()` field when a missing target would change the meaning of the scene. The author may leave the field empty. A named target must resolve in each prefab occurrence before compilation. For example, an empty `Opening3D.to` opens to the exterior and a misspelled room name fails validation.
+
 Field roles govern writes through documents, presets, commands and play mode.
 
 | Role                         | Source and promotion       | Initial sandbox edit    | Step override                              |

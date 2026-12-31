@@ -1,4 +1,5 @@
 import { BufferUtils, NodeIO, type Accessor, type GLTF, type Root } from "@gltf-transform/core";
+import { KHRMaterialsEmissiveStrength } from "@gltf-transform/extensions";
 import { validateModelBytes } from "./profile";
 
 function verifyPayload(expected: Root, actual: Root) {
@@ -37,27 +38,32 @@ function verifyPayload(expected: Root, actual: Root) {
       throw new Error("Voxel GLB joint slot order mismatch");
     }
   }
-  if (
-    !BufferUtils.equals(
-      expected.listTextures()[0]!.getImage()!,
-      actual.listTextures()[0]!.getImage()!,
-    )
-  ) {
-    throw new Error("Voxel GLB texture readback mismatch");
+  const images = actual.listTextures();
+  if (images.length !== expected.listTextures().length)
+    throw new Error("Voxel GLB texture count mismatch");
+  for (const [i, texture] of expected.listTextures().entries()) {
+    if (!BufferUtils.equals(texture.getImage()!, images[i]!.getImage()!))
+      throw new Error(`Voxel GLB texture readback mismatch at images[${i}]`);
   }
 }
 
 /** Includes any animation channels appended after the rest mesh was built. */
 export async function measureVoxelGlb(bytes: Uint8Array, expected?: Root) {
   await validateModelBytes(bytes);
-  const io = new NodeIO();
+  const io = new NodeIO().registerExtensions([KHRMaterialsEmissiveStrength]);
   const input = await io.binaryToJSON(bytes);
   const { json } = input;
   const root = (await io.readJSON(input)).getRoot();
   if (expected) verifyPayload(expected, root);
-  const image = root.listTextures()[0]!;
-  const [textureWidth, textureHeight] = image.getSize()!;
-  const pngBytes = image.getImage()!.byteLength;
+  const images = root.listTextures();
+  const [textureWidth, textureHeight] = images[0]!.getSize()!;
+  let pngBytes = 0;
+  for (const [i, image] of images.entries()) {
+    const [width, height] = image.getSize()!;
+    if (width !== textureWidth || height !== textureHeight)
+      throw new Error(`Voxel GLB atlas size mismatch at images[${i}]`);
+    pngBytes += image.getImage()!.byteLength;
+  }
   const bufferBytes = json.buffers![0]!.byteLength;
   const views = json.bufferViews!;
   let end = 0;
@@ -141,7 +147,7 @@ export async function measureVoxelGlb(bytes: Uint8Array, expected?: Root) {
     keyTimeBytes: payload(keyTimes),
     textureWidth,
     textureHeight,
-    textureBytes: 4 * textureWidth * textureHeight,
+    textureBytes: 4 * textureWidth * textureHeight * images.length,
     pngBytes,
     bufferBytes,
     paddingBytes,

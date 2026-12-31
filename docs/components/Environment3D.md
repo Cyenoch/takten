@@ -6,10 +6,12 @@ Attach to a Camera3D to select image-based lighting and output for that view.
 
 ## Fields
 
-- `image`: path of a texture, or "" for none. Default: `""`. Equirectangular image for lighting and reflections.
+- `sourceMode`: one of `"image"`, `"sky"`. Default: `"image"`. Light this camera from its own sky or a separate panorama.
+- `skyRefreshAngle`: angle in radians from 0 to 3.141592653589793. Default: `0.017453292519943295`. Only has an effect if `sourceMode` is `"sky"`. Minimum change in the solar direction, in radians, before refreshing physical sky reflections.
+- `image`: path of a texture, or "" for none. Default: `""`. Only has an effect if `sourceMode` is `"image"`. Equirectangular image for lighting and reflections.
 - `intensity`: number of at least 0. Default: `1`.
 - `exposure`: number of at least 0. Default: `1`.
-- `toneMapping`: one of `"aces"` (ACES filmic), `"neutral"`. Default: `"neutral"`.
+- `toneMapping`: one of `"aces"` (ACES filmic), `"agx"`, `"linear"`, `"neutral"` (Khronos PBR Neutral). Default: `"neutral"`. Khronos PBR Neutral, AgX or ACES filmic. Choose linear for exposure alone or a ColorAdjust curve.
 - `shadows`: true or false. Default: `true`.
 - `shadowCache` (Cache stationary shadows): true or false. Default: `true`. Reuse unchanged depth for stationary shadow casters. Disable to redraw every pass.
 - `localLights` (Local lighting): one of `"auto"`, `"clustered"`, `"direct"` (All lights (reference)). Default: `"auto"`. Auto uses the compact tier budget. Direct evaluates the expanded light list without binning.

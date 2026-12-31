@@ -1713,6 +1713,29 @@ test("spatial scalar declarations consume separate uniform vectors", () => {
   expect(compile().uniforms.field191).toBe("float");
 });
 
+test("a reachable sceneColorLod requests the opaque pyramid and checks both inputs", () => {
+  const file = "frost.shader.wgsl";
+  const source = `// @spatial opaque
+fn blur(p: vec2<f32>, amount: f32) -> vec4<f32> { return sceneColorLod(p, amount); }
+fn effect(uv: vec2<f32>) -> vec4<f32> { return blur(screenUv, uv.x * 8.0); }`;
+  const shader = compileSpatialShaderSource(source, file);
+  expect(shader.reads).toEqual(["opaqueColor"]);
+  expect(shader.spatial).toMatchObject({ colorLod: true, color: true, viewDependent: true });
+  expect(
+    compileSpatialShaderSource(
+      source.replace("blur(screenUv, uv.x * 8.0)", "source(screenUv)"),
+      file,
+    ).spatial.colorLod,
+  ).toBeUndefined();
+  for (const args of ["amount, p", "p, p", "p"])
+    expect(() => compileSpatialShaderSource(source.replace("p, amount", args), file)).toThrow(
+      /sceneColorLod/,
+    );
+  expect(() => compileSpatialShaderSource(source.replace("opaque", "pbr"), file)).toThrow(
+    /opaqueColor/,
+  );
+});
+
 test("unlit spatial surfaces can read signed depth and compose their own tint", () => {
   const file = "glass.shader.wgsl";
   const source = `// @spatial opaque
@@ -1735,6 +1758,49 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
   expect(() =>
     compileSpatialShaderSource(lit.replace("surfaceTint", "vec3<f32>(1.0)"), file),
   ).toThrow(/opaque PBR.*depth/);
+});
+
+test("managed scene post entries reflect only reachable camera reads and retain their source locations", async () => {
+  const file = "assets/shaders/roof.shader.wgsl";
+  const source = `// @post scene
+// @uniform threshold: f32
+fn hit(uv: vec2f) -> DepthInput { return worldPosition(uv); }
+fn effect(uv: vec2f) -> vec4f {
+  let sample = hit(uv);
+  return source(uv) * select(0.0, threshold, sample.valid);
+}`;
+  const program = compileShaderSource(source, file);
+  expect(program.post).toEqual({
+    stage: "scene",
+    reads: ["color", "depth", "inverseViewProjection"],
+  });
+  const dead = compileShaderSource(
+    source.replace("let sample = hit(uv);", "").replace("sample.valid", "true"),
+    file,
+  );
+  expect(dead.post?.reads).toEqual(["color"]);
+  expect(dead.uParams).toEqual(program.uParams);
+  expect(dead.std140).toEqual(program.std140);
+  for (const code of [dead.fragment, dead.wgsl]) expect(code).not.toContain("tkSceneDepth");
+  for (const code of [program.fragment, program.wgsl]) expect(code).toContain("// takten:3");
+  expect(() => compileShaderSource(source.replace("// @post scene", ""), file)).toThrow(
+    /roof.shader.wgsl:3:\d+.*worldPosition/,
+  );
+  expect(() => compileShaderSource(source.replace("scene", "display"), file)).toThrow(
+    /@post scene/,
+  );
+  const root = await createShaderProject("scene-post", { [file]: source });
+  const project = await loadProject(root);
+  const built = compileProjectShaders(project)!;
+  const output = join(root, "bindings.ts");
+  await Bun.write(output, built.code);
+  const { ROOF_SHADER } = await import(output);
+  expect(ROOF_SHADER).toEqual(compilePlanarShaderSource(source, file));
+  await Bun.write(join(root, file), "// @post scene");
+  expect(() => compileProjectShaders(project)).toThrow(/missing required entry/);
+  expect(await Bun.file(output).text()).toBe(built.code);
+  await Bun.write(join(root, file), source);
+  expect(compileProjectShaders(project)?.cacheHits).toBe(1);
 });
 
 test("shore materials request opaque color and depth and preserve authored controls", () => {

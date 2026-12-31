@@ -28,13 +28,15 @@ export class IndoorSky {
   private readonly box = affine3D.identity();
   readonly table = this.sky.table;
   enabled = false;
+  weather = false;
 
   get active() {
     return this.sky.active;
   }
 
-  beginView(quality: QualityTier) {
+  beginView(quality: QualityTier, weather = false) {
     this.enabled = false;
+    this.weather = weather;
     this.sky.beginView(quality);
   }
 

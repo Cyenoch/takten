@@ -1,4 +1,5 @@
 import { FXAA_NOTICE } from "@takten/render/aa";
+import { DEBAND_GL } from "./postShaders";
 const DECLARATIONS = `#version 300 es
 precision highp float;
 precision highp sampler2D;
@@ -7,11 +8,7 @@ out vec4 finalColor;
 uniform sampler2D uTexture;`;
 
 const OUTPUT = `layout(std140) uniform passValues { float uDither; };
-vec4 displayColor(vec4 color) {
-  float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-  vec3 rgb = color.rgb + (noise - 0.5) * uDither * color.a;
-  return vec4(clamp(rgb, 0.0, color.a), color.a);
-}`;
+${DEBAND_GL}`;
 
 // FXAA 3.11 Quality preset 12. Follow whichever signal has more contrast,
 // display luma or coverage, so both black and white silhouettes work on transparent targets.
@@ -80,7 +77,7 @@ vec4 antialias(vec2 uv) {
   return textureLod(uTexture, uv + normal * max(offset, 0.75 * subpixel * subpixel), 0.0);
 }
 void main() {
-  finalColor = displayColor(antialias(vUv));
+  finalColor = tkDeband(antialias(vUv), floor(vUv * vec2(textureSize(uTexture, 0))) + 0.5, uDither);
 }`;
 }
 
@@ -232,6 +229,6 @@ void main() {
     vec4 b = textureLod(uTexture, vUv - axis * strength.y, 0.0);
     color = mix(a, b, strength.y / (strength.x + strength.y));
   }
-  finalColor = displayColor(color);
+  finalColor = tkDeband(color, floor(vUv * vec2(textureSize(uTexture, 0))) + 0.5, uDither);
 }`;
 }

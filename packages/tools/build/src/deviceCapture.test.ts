@@ -3,6 +3,7 @@ import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { assetsPlugin } from "@takten/assets";
 import {
+  Debug,
   debugPlugin,
   deviceGpu,
   FrameHistory,
@@ -21,6 +22,7 @@ import { createSocket, type SocketSink } from "../../../platform/src/socket";
 import { ServerServiceKey, wsAuthProtocols } from "@takten/tools-host";
 import { Effect, Scope } from "effect";
 import { SCENE_DATA_VERSION } from "@takten/scene/runtime";
+import { hotReplay } from "./runtime/hotReload";
 import { openRun } from "./runtime/gameRun";
 import { deviceStart, startDeviceCapture, pairDevice } from "./runtime/deviceCapture";
 import {
@@ -72,6 +74,35 @@ function capture(run = "test") {
   expect(recording.stop()).toBe(text);
   return decodeDeviceTrace(text);
 }
+
+test("hot replay during capture preserves the previous frame and starts a new epoch", () => {
+  const source = fixture();
+  const recording = startDeviceCapture(source, "reload", "battle");
+  for (let i = 0; i < 15; i++) source.frame();
+  const debug = source.app.get(Debug);
+  const last = debug.frame3D()!;
+  const hash = source.app.world.stateHash();
+  const reloaded = fixture();
+  const after = startDeviceCapture(reloaded, "new-app", "battle");
+  const replay = hotReplay(source.recording(), reloaded.app, {
+    inputs: [],
+    inputHooks: [],
+    codeHash: "new-code",
+    contentHash: "test-content",
+    targetStep: 5,
+  });
+  expect(replay.codeChanged).toBe(true);
+  for (let i = 0; i < 10; i++) reloaded.frame();
+  const current = reloaded.app.get(Debug).frame3D()!;
+  expect(current.step).toBe(last.step);
+  expect(current.epoch).toBeGreaterThan(last.epoch);
+  expect(debug.frame3D(last.frame)).toEqual(last);
+  expect(reloaded.app.world.stateHash()).toBe(hash);
+  expect(decodeDeviceTrace(after.stop()).frames).toHaveLength(0);
+  const saved = decodeDeviceTrace(recording.stop());
+  expect(saved.frames.at(-1)?.step).toBe(last.step);
+  expect(saved.frames.every((row) => row.epoch === last.epoch)).toBe(true);
+});
 
 test("bounded transfer retains frame gaps, original recording and expiry", () => {
   const trace = capture();

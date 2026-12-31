@@ -3,33 +3,43 @@ import {
   Material,
   Matrix4,
   NoBlending,
+  RGBAFormat,
   RGFormat,
   type Vector4,
   type RenderTarget,
 } from "three";
 import {
+  EnvironmentNode,
   MeshStandardNodeMaterial,
   NodeMaterial,
   QuadMesh,
   type Node,
+  type NodeBuilder,
   type WebGPURenderer,
 } from "three/webgpu";
 import {
+  attribute,
+  cameraWorldMatrix,
   context,
+  diffuseContribution,
   float,
   Discard,
   Fn,
+  materialAlphaTest,
   materialEmissive,
   materialMetalness,
   materialRoughness,
   normalView,
   normalViewGeometry,
+  normalWorld,
   outputStruct,
+  pmremTexture,
   screenCoordinate,
   textureLoad,
   uniform,
   uniformTexture,
   vec3,
+  vec4,
   wgslFn,
 } from "three/tsl";
 import { VisibilityUniforms, type SurfaceBackend } from "./surface";
@@ -45,14 +55,18 @@ fn tkPack(normal:vec3f,rough:f32,metal:f32,emission:vec3f,flag:f32)->vec4f {
   return vec4f(oct*0.5+0.5,r,(flag+round(127.0*clamp(metal,0.0,1.0)))/255.0);
 }`);
 
-function geometry(
+export function geometryGPU(
   renderer: WebGPURenderer,
   source: Material,
   caster: boolean,
   edge?: boolean,
-  seed?: Vector4,
+  seed?: Vector4 | "instances" | "occluder",
+  albedo = false,
 ) {
   const material = renderer.library.fromMaterial(source.clone());
+  material.stencilWrite = false;
+  material.mrtNode = null;
+  material.backdropNode = material.backdropAlphaNode = null;
   material.lights = material.fog = false;
   // Match the color pass transform without sampling its visibility mask.
   // r188's declarations omit ContextNode.getFlowContextData().
@@ -62,50 +76,69 @@ function geometry(
   const modelViewMatrix = scope?.getFlowContextData().modelViewMatrix;
   material.contextNode = modelViewMatrix ? context({ modelViewMatrix }) : null;
   const lit = material instanceof MeshStandardNodeMaterial;
-  const pixel = seed
-    ? uniform(seed)
-    : (packed({
-        normal: lit ? normalView : normalViewGeometry,
-        rough: lit ? (material.roughnessNode ?? materialRoughness) : float(1),
-        metal: lit ? (material.metalnessNode ?? materialMetalness) : float(0),
-        emission: lit ? (material.emissiveNode ?? materialEmissive) : vec3(0),
-        flag: float(caster ? 128 : 0),
-      }) as Node<"vec4">);
+  const pixel =
+    seed === "instances"
+      ? vec4(attribute("tkPickId", "vec3"), 1)
+      : seed
+        ? seed === "occluder"
+          ? vec4(0)
+          : uniform(seed)
+        : (packed({
+            normal: lit ? normalView : normalViewGeometry,
+            rough: lit ? (material.roughnessNode ?? materialRoughness) : float(1),
+            metal: lit ? (material.metalnessNode ?? materialMetalness) : float(0),
+            emission: lit ? (material.emissiveNode ?? materialEmissive) : vec3(0),
+            flag: float(caster ? 128 : 0),
+          }) as Node<"vec4">);
+  const pack = (value: Node) => {
+    if (seed === "occluder") return outputStruct(value, vec4(0));
+    const outputs = [value];
+    if (edge !== undefined) outputs.push(float(Number(edge)));
+    if (albedo) outputs.push(lit ? vec4(diffuseContribution, 1) : vec4(0));
+    return outputs.length === 1 ? value : outputStruct(...outputs);
+  };
   if (material.fragmentNode) {
     // The managed unlit pass supplies its own coverage. The view cutaway
     // still applies when the caster keeps the uncut silhouette.
     const coverage = material.maskShadowNode as Node<"bool"> | null;
     const cut = material.maskNode as Node<"bool"> | null;
+    const fragment = material.fragmentNode as Node<"vec4">;
     const covered = Fn(() => {
       if (coverage) Discard(coverage.not());
       if (cut) Discard(cut.not());
+      if (source.transparent && seed) Discard(fragment.a.lessThanEqual(0));
       return pixel;
     })();
-    material.fragmentNode =
-      edge === undefined ? covered : outputStruct(covered, float(Number(edge)));
-  } else
-    material.outputNode = edge === undefined ? pixel : outputStruct(pixel, float(Number(edge)));
+    material.fragmentNode = pack(covered);
+  } else {
+    if (source.transparent && seed) {
+      const threshold = (material.alphaTestNode ?? materialAlphaTest) as Node<"float">;
+      material.alphaTestNode = threshold.max(0);
+    }
+    material.outputNode = pack(pixel);
+  }
   return material;
 }
 
 // r188 specializes texture width and sampler bindings before the first object update.
 const maskLayout = new DataTexture(null, 1, 1, RGFormat);
+const bentLayout = new DataTexture(null, 1, 1, RGBAFormat);
 
 export function installVisibilityGPU(material: NodeMaterial, inputs: ViewInputs) {
   const { contact, aoStrength } = inputs.lighting!;
-  const mask = textureLoad(maskLayout, screenCoordinate).onObjectUpdate(
+  const mask = textureLoad(aoStrength ? bentLayout : maskLayout, screenCoordinate).onObjectUpdate(
     () => inputs.lighting!.visibility,
   );
   const visibility = {
     ...(contact && { shadowLight: contact.light, shadow: mask.r }),
-    ...(aoStrength && { ao: mask.g }),
+    ...(aoStrength && { ao: mask.g, tkBentMask: mask }),
   };
   material.contextNode = material.contextNode
     ? context(material.contextNode, visibility)
     : context(visibility);
 }
 
-const shared = `
+export const visibilityWGSL = `
 fn tkPoint(p:vec2i,d:f32,size:vec2i,inv:mat4x4f)->vec3f {
   let ndc=(vec2f(p)+0.5)*2.0/vec2f(size)-1.0;
   let v=inv*vec4f(ndc.x,-ndc.y,d,1.0);
@@ -123,6 +156,60 @@ fn tkNoise(p:vec2i)->f32 {
 fn tkOutside(p:vec2i,size:vec2i)->bool {
   return any(p<vec2i(0)) || any(p>=size);
 }`;
+
+const bendEnvironment = wgslFn<Record<string, Node>>(`
+fn tkBentEnvironment(mask:vec4f, direction:vec3f, world:mat4x4f, rough:f32)->vec4f {
+  if (mask.g>=1.0) {return vec4f(direction,1.0);}
+  let bent=(world*vec4f(tkNormal(mask.ba),0.0)).xyz;
+  if (rough<0.0) {return vec4f(normalize(mix(bent,direction,0.25)),1.0);}
+  let aperture=sqrt(1.0-mask.g);
+  let lobe=exp2(-3.321928*rough*rough);
+  let a=acos(aperture);
+  let b=acos(lobe);
+  let separation=acos(clamp(dot(bent,direction),-1.0,1.0));
+  let overlap=1.0-smoothstep(abs(a-b),max(abs(a-b)+1e-5,a+b),separation);
+  let visibility=overlap*(1.0-max(aperture,lobe))/max(1.0-lobe,1e-5);
+  return vec4f(normalize(mix(direction,bent,0.5*rough*(1.0-mask.g))),visibility);
+}
+${visibilityWGSL}`);
+
+export function bentEnvironmentDirection(
+  mask: Node<"vec4">,
+  direction: Node<"vec3">,
+  rough?: Node<"float">,
+) {
+  return bendEnvironment({
+    mask,
+    direction,
+    world: cameraWorldMatrix,
+    rough: rough ?? float(-1),
+  }) as Node<"vec4">;
+}
+
+// EnvironmentNode retains the physical material's irradiance, clearcoat and anisotropy contexts.
+// Override just the PMREM lookup, keeping its rotation, mip selection and intensity.
+export function bentEnvironmentGPU(builder: NodeBuilder, original: EnvironmentNode | null) {
+  const { tkBentMask } = builder.context as { tkBentMask?: Node<"vec4"> };
+  const texture = builder.scene?.environment;
+  if (!tkBentMask || !original || !texture) return original;
+  const sky = pmremTexture(texture);
+  return new EnvironmentNode(
+    Fn((contextBuilder) => {
+      const sampling = contextBuilder.context as {
+        getUV(): Node<"vec3">;
+        getTextureLevel(): Node<"float">;
+      };
+      const direction = sampling.getUV();
+      const level = sampling.getTextureLevel();
+      const bent = bentEnvironmentDirection(
+        tkBentMask,
+        direction,
+        direction === normalWorld ? undefined : level,
+      ).toVar();
+      return sky.context({ getUV: () => bent.xyz }).mul(bent.w);
+    })(),
+  );
+}
 
 const contact = `
 fn tkContact(p:vec2i,origin:vec3f,normal:vec3f,depth:texture_depth_2d,surfaces:texture_2d<f32>,proj:mat4x4f,inv:mat4x4f,sun:vec3f,trace:vec4f,fade:vec4f)->f32 {
@@ -158,7 +245,7 @@ fn tkContact(p:vec2i,origin:vec3f,normal:vec3f,depth:texture_depth_2d,surfaces:t
 const signature =
   "pixel:vec2f,depth:texture_depth_2d,surfaces:texture_2d<f32>,proj:mat4x4f,inv:mat4x4f,sun:vec3f,trace:vec4f,fade:vec4f,ao:vec4f";
 // Pixel lattice and IGN match the lower-left GL grid, including odd sizes.
-const shape = `
+export const visibilityGridWGSL = `
 fn tkGrid(p:vec2i,size:vec2i)->vec2i {
   return p*2+vec2i(0,1-size.y%2);
 }
@@ -178,13 +265,14 @@ fn tkGTAO(${signature})->vec4f {
   let n=tkNormal(textureLoad(surfaces,p,0).rg);
   let radius=ao.x;
   let projected=0.5*f32(size.y)*proj[1][1]/select(1.0,-point.z,perspective);
-  if (radius*projected<1.0) {return vec4f(1.0);}
+  if (radius*projected<1.0) {return vec4f(n*0.5+0.5,1.0);}
   let grid=tkAnchor(p,size);
   let azimuth=tkNoise(grid);
   let offset=tkNoise(grid.yx+vec2i(31,7));
   let origin=point+eye*max(0.0005,-point.z*0.0002);
   var total=0.0;
   var openArc=0.0;
+  var bend=vec3f(0.0);
   for (var i=0;i<i32(ao.z);i++) {
     let angle=3.14159265*(f32(i)+azimuth)/ao.z;
     let dir=vec2f(cos(angle),sin(angle));
@@ -205,6 +293,7 @@ fn tkGTAO(${signature})->vec4f {
         if (z==1.0-fade.z) {continue;}
         let ray=tkPoint(q,z,size,inv)-origin;
         let r2=dot(ray,ray);
+        if (dot(n,ray)<=0.018*sqrt(r2)) {continue;}
         let falloff=min(1.0,r2/(radius*radius));
         let sampleCos=dot(eye,ray)*inverseSqrt(max(r2,1e-12));
         horizon[side]+=max(0.0,sampleCos-horizon[side])*(1.0-falloff);
@@ -214,12 +303,14 @@ fn tkGTAO(${signature})->vec4f {
     let arc=cs.x-cos(2.0*h-gamma)+2.0*h*cs.y;
     total+=weight*0.25*(arc.x+arc.y);
     openArc+=weight*(cs.x+gamma*cs.y);
+    let shift=0.5*(h.x+h.y)-gamma;
+    bend+=weight*sin(shift)*(tangent*cs.x-eye*cs.y);
   }
-  if(openArc<=1e-5) {return vec4f(1.0);}
-  return vec4f(clamp(total/openArc,0.0,1.0));
+  let visibility=select(1.0,clamp(total/max(openArc,1e-5),0.0,1.0),openArc>1e-5);
+  return vec4f(normalize(n+bend*(2.0/ao.z))*0.5+0.5,visibility);
 }
-${shared}
-${shape}`);
+${visibilityWGSL}
+${visibilityGridWGSL}`);
 
 // Estimate the local plane from depth. A normal map can tilt the shading
 // normal far enough to reject every tap on alternating rows.
@@ -231,7 +322,7 @@ fn tkTangent(p:vec2i,axis:vec2i,d:f32,center:vec3f,depth:texture_depth_2d,inv:ma
   let slope=0.5*(sign(a)+sign(b))*min(abs(a),abs(b));
   return tkPoint(p+axis,d+slope,size,inv)-center;
 }
-fn tkFilter(p:vec2i,d:f32,center:vec3f,depth:texture_depth_2d,src:texture_2d<f32>,inv:mat4x4f,fade:vec4f,ao:vec4f,horizontal:bool)->f32 {
+fn tkFilter(p:vec2i,d:f32,center:vec3f,depth:texture_depth_2d,src:texture_2d<f32>,inv:mat4x4f,fade:vec4f,ao:vec4f,horizontal:bool)->vec4f {
   let tangentX=tkTangent(p,vec2i(1,0),d,center,depth,inv);
   let tangentY=tkTangent(p,vec2i(0,1),d,center,depth,inv);
   let normal=normalize(cross(tangentX,tangentY));
@@ -239,7 +330,8 @@ fn tkFilter(p:vec2i,d:f32,center:vec3f,depth:texture_depth_2d,src:texture_2d<f32
   let size=vec2i(textureDimensions(src,0));
   let at=vec2f(tkAnchor(p,full))*0.5;
   let tolerance=max(0.002,ao.x*0.035);
-  var sum=vec2f(0.0);
+  var sum=vec4f(0.0);
+  var weights=0.0;
   for(var i=0;i<select(8,5,horizontal);i++) {
     var q=vec2i(at);
     var weight=0.0;
@@ -258,10 +350,11 @@ fn tkFilter(p:vec2i,d:f32,center:vec3f,depth:texture_depth_2d,src:texture_2d<f32
     if(z==1.0-fade.z) {continue;}
     let distanceToPlane=abs(dot(normal,tkPoint(sampleAt,z,full,inv)-center));
     weight*=1.0-smoothstep(tolerance,2.0*tolerance,distanceToPlane);
-    sum+=vec2f(textureLoad(src,q,0).r,1.0)*weight;
+    sum+=textureLoad(src,q,0)*weight;
+    weights+=weight;
   }
-  if (sum.y<=0.00001) {return 1.0;}
-  return sum.x/sum.y;
+  if (weights<=0.00001) {return vec4f(1.0);}
+  return sum/weights;
 }`;
 
 const horizontal = wgslFn<Record<string, Node>>(`
@@ -271,10 +364,10 @@ fn tkHorizontal(${signature},src:texture_2d<f32>)->vec4f {
   let d=textureLoad(depth,p,0);
   if(d==1.0-fade.z) {return vec4f(1.0);}
   let point=tkPoint(p,d,size,inv);
-  return vec4f(tkFilter(p,d,point,depth,src,inv,fade,ao,true));
+  return tkFilter(p,d,point,depth,src,inv,fade,ao,true);
 }
-${shared}
-${shape}
+${visibilityWGSL}
+${visibilityGridWGSL}
 ${bilateral}`);
 
 function combine(filter: boolean) {
@@ -286,18 +379,23 @@ fn tkVisibility(${signature}${filter ? ",src:texture_2d<f32>" : ""})->vec4f {
   let v=tkPoint(p,d,vec2i(textureDimensions(depth)),inv);
   let n=tkNormal(textureLoad(surfaces,p,0).rg);
   let visibility=tkContact(p,v,n,depth,surfaces,proj,inv,sun,trace,fade);
-  let indirect=${filter ? "mix(1.0,tkFilter(p,d,v,depth,src,inv,fade,ao,false),ao.y)" : "1.0"};
-  return vec4f(visibility,indirect,0.0,1.0);
+  let data=${filter ? "tkFilter(p,d,v,depth,src,inv,fade,ao,false)" : "vec4f(1.0)"};
+  let indirect=mix(1.0,data.a,ao.y);
+  let bent=select(n,mix(n,data.rgb*2.0-1.0,ao.y),indirect<1.0);
+  let unit=bent/max(dot(abs(bent),vec3f(1.0)),1e-8);
+  let fold=(1.0-abs(unit.yx))*select(vec2f(-1.0),vec2f(1.0),unit.xy>=vec2f(0));
+  return vec4f(visibility,indirect,select(unit.xy,fold,unit.z<0.0)*0.5+0.5);
 }
-${shared}
-${shape}
+${visibilityWGSL}
+${visibilityGridWGSL}
 ${filter ? bilateral : ""}
 ${contact}`);
 }
 
 export function surfaceGPU(renderer: WebGPURenderer): SurfaceBackend<RenderTarget> {
   return {
-    material: (source, caster, edge, seed) => geometry(renderer, source, caster, edge, seed),
+    material: (source, caster, edge, seed, albedo) =>
+      geometryGPU(renderer, source, caster, edge, seed, albedo),
     flood: (first) => outlineFloodGPU(renderer, first),
     visibility(surface) {
       const values = new VisibilityUniforms();

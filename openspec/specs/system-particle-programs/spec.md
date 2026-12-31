@@ -136,3 +136,75 @@ A composed effect SHALL preserve declared order relative to world and screen lay
 
 - **WHEN** a late input removes one hit and the quality tier changes before the surviving effect finishes
 - **THEN** the removed occurrence leaves no orphan light, trail or distortion and the surviving sample matches a clean replay at that tier
+
+### Requirement: Soft Particle, Flipbook, and Translucent Smoke Binding Contracts
+
+`@takten/graphics3d` 3D particle output bindings MUST expose validated optional fields for `softDepthRange`, `billboardMode`, `stretchScale`, `minLength`, flipbook grid animation (`flipbookCols`, `flipbookRows`, `flipbookFrame`, `flipbookBlend`, `flowMap`, `flowStrength`), and translucent wrap-lit smoke parameters.
+
+#### Scenario: Invalid flipbook grid or soft-depth parameters fail explicitly at bind time
+
+- **WHEN** a particle binding specifies `flipbookCols < 1`, `flipbookRows < 1`, negative `softDepthRange`, or non-finite `stretchScale`
+- **THEN** binding validation fails explicitly with the emitter identifier and invalid parameter name
+
+#### Scenario: Sheet dimensions are checked against the resolved texture
+
+- **WHEN** a grid has a positive column or row count that does not evenly divide the corresponding texture dimension
+- **THEN** preparing the visible output reports the emitter, the offending grid field and the resolved image size
+
+#### Scenario: A local emitter reports world-space velocity
+
+- **WHEN** a velocity-stretched binding samples a local emitter with a translated, rotated and scaled anchor
+- **THEN** the displayed velocity includes the anchor's rotation and scale, excludes translation and preserves the local attribute
+
+#### Scenario: Existing bindings omitting new options retain identical default appearance
+
+- **WHEN** an existing particle recipe omits `softDepthRange`, `flipbookCols`, and `billboardMode`
+- **THEN** particles render with crisp depth testing, full `[0, 1]` UV coordinates, and standard camera-facing orientation
+
+### Requirement: Spatial emitter recipes
+
+Authors SHALL be able to compile typed burst and rate recipes into ordinary spatial particle programs, bind them through a scene emitter or a cancellable burst, and reuse them in effect compositions. Seed, emitter and birth ordinal SHALL determine spawn samples. Output attributes SHALL have checked types, units and spaces. Playback SHALL isolate visual randomness and state from gameplay.
+
+#### Scenario: Repeat a moving emitter
+
+- **WHEN** a point burst, a cone burst and a spherical rate emitter run from identical seeds at different display cadences, first locally attached and then in world space
+- **THEN** samples at equal program ticks match on the same execution profile, local particles follow the emitter, world births retain their motion and gameplay hashes agree
+
+#### Scenario: Reject a bad recipe
+
+- **WHEN** a cone half-angle exceeds pi, lifetime is reversed, drag is negative, curve keys repeat, opacity exceeds one or a beam or ribbon references a missing spatial vector
+- **THEN** the diagnostic identifies the recipe and offending field before binding and directs unsupported attribute generation to the full program
+
+#### Scenario: Pause or cancel an emitter
+
+- **WHEN** scaled and real-time plays enter a simulation hold and the caller cancels one twice
+- **THEN** only the real clock advances during the hold, cancelled output and future births stop and the play releases its reservation exactly once
+
+### Requirement: Sampled spatial recipe contact
+
+Program ticks SHALL apply gravity, drag and motion in declared units, resolve plane crossings or bounded read-only sweeps at impact time and expose ordered contact and death events. Replay SHALL use the required collision history, an explicit equivalent alternative or a located failure. Visual contacts SHALL have no authority over gameplay.
+
+#### Scenario: Bounce before death
+
+- **WHEN** a fast particle crosses a plane or swept solid within one tick and expires after the hit
+- **THEN** the particle responds at the first crossing with the declared restitution and friction, contact precedes death and another view repeats neither event
+
+#### Scenario: Query history unavailable
+
+- **WHEN** a replay lacks the selected tick's collision sample or a profile cannot execute the declared query
+- **THEN** the play uses its declared alternative with provenance or rejects the affected layer with the missing input and tick, without synthesizing contact
+
+### Requirement: Prepare spatial particle outputs before playback
+
+A declared particle variant SHALL prepare its selected program, attribute bindings and all requested output paths without creating a live play. Preparation SHALL preserve seeds, clocks, events, history and admission capacity. Evidence SHALL identify the selected execution profile and output revisions and expire when a dependency or execution device changes.
+
+#### Scenario: Prime a shared program with several outputs
+
+- **WHEN** a project prepares a dormant program with mesh and ribbon outputs, then starts it normally under two opposing cameras
+- **THEN** preparation accounts for its resources without spending live slots or triggering motion, queries or cues, both output paths are ready at first use and the first admitted sample matches a clean run at the same seed and tick
+- **AND** both cameras consume the single play's rows and admission costs under their normal view-local ordering
+
+#### Scenario: Replace an output while preparing
+
+- **WHEN** an output changes material while a program is being prepared and the obsolete work completes after the new binding
+- **THEN** only the current program and material combination can supply readiness, the retired combination releases its resources and existing plays keep their valid clocks and samples

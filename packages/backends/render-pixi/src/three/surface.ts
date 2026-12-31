@@ -1,3 +1,4 @@
+import { Environment3D } from "@takten/graphics3d";
 import {
   spatialOcclusionLimits,
   type PhysicalResourceLedger,
@@ -17,6 +18,7 @@ import {
   Mesh,
   MeshStandardMaterial,
   PointLight,
+  RectAreaLight,
   SpotLight,
   NearestFilter,
   NoBlending,
@@ -34,9 +36,11 @@ import {
 } from "three";
 import type { WebGPURenderer } from "three/webgpu";
 import type { ContactShadows, PixiRenderOptions } from "../backend";
-import { bytesOf } from "./measure";
+import { bytesOf, ViewAttachments } from "./measure";
 import { spatialDepthTexture } from "./depth";
 import type { OutlineFlood } from "./outlines";
+
+declare const ENGINE_RENDER_DEBUG: boolean | undefined;
 
 export interface ViewOcclusion {
   readonly contact?: ContactShadows & { readonly light: DirectionalLight };
@@ -56,6 +60,14 @@ export function viewOcclusion(
   { aoStrength, aoRadius } = { aoStrength: 0, aoRadius: 0 },
 ): ViewOcclusion | undefined {
   if (tier === "low") return;
+  if (
+    (typeof ENGINE_RENDER_DEBUG === "undefined" || ENGINE_RENDER_DEBUG) &&
+    view.debugView === "aoBentNormal" &&
+    !aoStrength
+  ) {
+    aoStrength = 1;
+    aoRadius ||= Environment3D.schema.aoRadius.defaultValue;
+  }
   const selected = light && (typeof setting === "function" ? setting(view, destination) : setting);
   if (
     selected &&
@@ -99,7 +111,13 @@ export interface VisibilityPass<T extends RenderTarget> {
 }
 
 export interface SurfaceBackend<T extends RenderTarget> {
-  material(source: Material, caster: boolean, edge?: boolean, seed?: Vector4): Material;
+  material(
+    source: Material,
+    caster: boolean,
+    edge?: boolean,
+    seed?: Vector4,
+    albedo?: boolean,
+  ): Material;
   visibility(surface: SurfaceTargets<T>): VisibilityPass<T>;
   flood(first: Texture): OutlineFlood;
 }
@@ -108,16 +126,16 @@ export interface SurfaceBackend<T extends RenderTarget> {
  * B is perceptual roughness. A packs the shadow-caster bit over seven metalness bits. */
 export class SurfaceTargets<T extends RenderTarget> {
   readonly target: T;
+  readonly albedo?: Texture;
   readonly mask?: T;
   readonly horizons?: T;
   readonly filtered?: T;
-  private readonly attachments: {
-    name: string;
-    target: RenderTarget;
-    bytes: number;
-    id?: number;
-  }[] = [];
-  bytes = 0;
+  private readonly targets: T[] = [];
+  private readonly attachments = new ViewAttachments();
+
+  get bytes() {
+    return this.attachments.bytes;
+  }
 
   constructor(
     Target: Target<T>,
@@ -125,7 +143,9 @@ export class SurfaceTargets<T extends RenderTarget> {
     height: number,
     reversed: boolean,
     settings?: ViewOcclusion,
-    edgeShadows = false,
+    readonly edgeShadows = false,
+    albedo = false,
+    owner = "surface",
   ) {
     const create = (name: string, w: number, h: number, options: RenderTargetOptions) => {
       const target = new Target(w, h, {
@@ -134,52 +154,52 @@ export class SurfaceTargets<T extends RenderTarget> {
         depthBuffer: false,
         ...options,
       });
-      const mask = target.textures[1];
+      const mask = edgeShadows && target.textures[1];
       if (mask) {
         mask.format = RedFormat;
         mask.magFilter = mask.minFilter = LinearFilter;
         mask.name = "edgeShadow";
       }
-      const bytes =
-        target.textures.reduce((sum, texture) => sum + bytesOf(texture), 0) +
-        (target.depthTexture ? bytesOf(target.depthTexture) : 0);
-      this.attachments.push({ name, target, bytes });
-      this.bytes += bytes;
+      this.targets.push(target);
+      const owner = "spatial.view." + name;
+      this.attachments.add(
+        owner,
+        bytesOf(target.texture) + (target.depthTexture ? bytesOf(target.depthTexture) : 0),
+      );
+      for (const extra of target.textures.slice(1))
+        this.attachments.add(owner + (extra === mask ? ".edgeShadow" : ".albedo"), bytesOf(extra));
       return target;
     };
-    this.target = create("surface", width, height, {
-      count: edgeShadows ? 2 : 1,
+    this.target = create(owner, width, height, {
+      count: 1 + Number(edgeShadows) + Number(albedo),
       depthBuffer: true,
       depthTexture: spatialDepthTexture(width, height, reversed),
     });
+    if (albedo) this.albedo = this.target.textures[edgeShadows ? 2 : 1];
     if (settings) {
-      this.mask = create("visibility", width, height, { format: RGFormat });
+      // Contact and visibility use RG. BA carries the octahedral bent normal only for GTAO.
+      this.mask = create(
+        "visibility",
+        width,
+        height,
+        settings.aoStrength ? {} : { format: RGFormat },
+      );
       if (settings.aoStrength) {
         const w = Math.ceil(width / 2);
         const h = Math.ceil(height / 2);
-        this.horizons = create("gtao", w, h, { format: RedFormat });
-        this.filtered = create("gtao.horizontal", w, h, { format: RedFormat });
+        this.horizons = create("gtao", w, h, {});
+        this.filtered = create("gtao.horizontal", w, h, {});
       }
     }
   }
 
   track(ledger: PhysicalResourceLedger) {
-    for (const attachment of this.attachments) {
-      if (!ledger.isLive(attachment.id))
-        attachment.id = ledger.create({
-          resourceClass: "target",
-          owner: "spatial.view." + attachment.name,
-          bytes: attachment.bytes,
-          pass: "world3D",
-        });
-    }
+    this.attachments.track(ledger);
   }
 
   dispose(ledger?: PhysicalResourceLedger) {
-    for (const { id, target } of this.attachments) {
-      if (id !== undefined) ledger?.release(id);
-      target.dispose();
-    }
+    this.attachments.release(ledger);
+    for (const target of this.targets) target.dispose();
   }
 }
 
@@ -198,7 +218,7 @@ export class SurfaceGeometry<T extends RenderTarget> {
   private readonly skip = new Material();
   private flood?: OutlineFlood;
 
-  constructor(private readonly backend: SurfaceBackend<T>) {
+  constructor(readonly backend: SurfaceBackend<T>) {
     this.skip.visible = false;
   }
 
@@ -220,7 +240,7 @@ export class SurfaceGeometry<T extends RenderTarget> {
     return this.variant(source, false, undefined, rank);
   }
 
-  private variant(source: Material, caster: boolean, edge?: boolean, rank = 0) {
+  private variant(source: Material, caster: boolean, edge?: boolean, rank = 0, albedo = false) {
     if (!source.visible || source.transparent || !source.depthWrite) return this.skip;
     let item = this.variants.get(source);
     if (item && item.version !== source.version) {
@@ -236,18 +256,24 @@ export class SurfaceGeometry<T extends RenderTarget> {
       source.addEventListener("dispose", dispose);
       this.variants.set(source, (item = { version: source.version, materials: [], dispose }));
     }
-    // Both masked and unmasked geometry must write to the second attachment.
-    const slot = rank ? 5 + rank : Number(caster) + (edge === undefined ? 0 : edge ? 4 : 2);
+    // Three edge modes, a caster bit and a diffuse attachment bit precede outline ranks.
+    const edgeMode = edge === undefined ? 0 : edge ? 2 : 1;
+    const geometrySlots = 3 * 2 * 2;
+    const slot = rank
+      ? geometrySlots + rank - 1
+      : (Number(albedo) * 3 + edgeMode) * 2 + Number(caster);
     let material = item.materials[slot];
     if (!material) {
       const seed = rank
         ? new Vector4(127, 127, rank & 255, rank >> 8).divideScalar(255)
         : undefined;
-      material = item.materials[slot] = this.backend.material(source, caster, edge, seed);
+      material = item.materials[slot] = this.backend.material(source, caster, edge, seed, albedo);
     }
     material.blending = NoBlending;
     material.opacity = source.opacity;
+    if (albedo && "color" in source && "color" in material) material.color = source.color;
     material.alphaTest = source.alphaTest;
+    material.alphaHash = source.alphaHash;
     if (
       "roughness" in source &&
       "metalness" in source &&
@@ -271,6 +297,7 @@ export class SurfaceGeometry<T extends RenderTarget> {
     let spots = 0;
     let directions = 0;
     let hemispheres = 0;
+    let panels = 0;
     let pointShadows = 0;
     let spotShadows = 0;
     let directionalShadows = 0;
@@ -287,6 +314,8 @@ export class SurfaceGeometry<T extends RenderTarget> {
         if (light.castShadow) directionalShadows++;
       } else if (light instanceof HemisphereLight) {
         hemispheres++;
+      } else if (light instanceof RectAreaLight) {
+        panels++;
       }
     }
     const key = [
@@ -294,6 +323,7 @@ export class SurfaceGeometry<T extends RenderTarget> {
       spots,
       directions,
       hemispheres,
+      panels,
       pointShadows,
       spotShadows,
       directionalShadows,
@@ -342,6 +372,7 @@ export class SurfaceGeometry<T extends RenderTarget> {
     camera: Camera,
     roots?: Object3D[],
     edges?: ReadonlySet<Mesh>,
+    albedo = false,
   ) {
     const { background, environment, fogNode, children } = scene;
     const shadows = renderer.shadowMap.enabled;
@@ -368,8 +399,8 @@ export class SurfaceGeometry<T extends RenderTarget> {
       for (const [mesh, material] of this.originals) {
         const edge = edges?.has(mesh);
         mesh.material = Array.isArray(material)
-          ? material.map((m) => this.variant(m, mesh.castShadow, edge))
-          : this.variant(material, mesh.castShadow, edge);
+          ? material.map((m) => this.variant(m, mesh.castShadow, edge, 0, albedo))
+          : this.variant(material, mesh.castShadow, edge, 0, albedo);
       }
       renderer.render(scene, camera);
     } finally {

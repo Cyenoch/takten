@@ -38,6 +38,12 @@ const standardUniforms = new Set([
   "normalMap",
   "normalScale",
   "emissiveMap",
+  "roughnessMap",
+  "metalnessMap",
+  "aoMap",
+  "aoMapIntensity",
+  "lightMap",
+  "lightMapIntensity",
   "envMap",
   "envMapIntensity",
   "envMapRotation",
@@ -54,6 +60,7 @@ export function compileShaderProgram(
   const { tokens, lineComments } = tokenizeWgsl(source, file);
   const commentDirs = parseCommentDirectives(lineComments, file);
   const { library } = commentDirs;
+  const scenePost = commentDirs.post === "scene";
   // Map library diagnostics to the directive and retain the original lines for user code.
   let programTokens = tokens;
   if (library) {
@@ -93,7 +100,7 @@ export function compileShaderProgram(
       );
     }
     if (
-      commentDirs.target !== "planar" &&
+      (commentDirs.target !== "planar" || scenePost) &&
       (Object.hasOwn(SURFACE_INPUTS, decl.name) ||
         SPATIAL_BUILTINS.has(decl.name) ||
         spatialUniforms.has(decl.name) ||
@@ -108,7 +115,7 @@ export function compileShaderProgram(
         decl.column,
       );
     }
-    if (commentDirs.target !== "planar" && typeof decl.type !== "string") {
+    if ((commentDirs.target !== "planar" || scenePost) && typeof decl.type !== "string") {
       throw new ShaderCompileError(
         file,
         decl.line,
@@ -117,7 +124,7 @@ export function compileShaderProgram(
       );
     }
     // Spatial ShaderMaterial uniforms are separate declarations, not packed uParams.
-    if (commentDirs.target !== "planar" && index >= MAX_SHADER_UNIFORM_VECTORS) {
+    if ((commentDirs.target !== "planar" || scenePost) && index >= MAX_SHADER_UNIFORM_VECTORS) {
       throw new ShaderCompileError(
         file,
         decl.line,
@@ -143,8 +150,10 @@ export function compileShaderProgram(
       program.functions,
       isSpatial,
       channels,
+      commentDirs.post,
     );
     const spatial = checker.spatialInputs;
+    const post = checker.postInputs;
     if (spatial && pbr) {
       if (spatial.tint)
         throw new ShaderCompileError(file, 1, "surfaceTint requires an unlit surface");
@@ -171,6 +180,8 @@ export function compileShaderProgram(
       uniformsMap,
       nodeLocations,
       pbr ? channels : undefined,
+      post,
+      checker.usedBuiltins.map,
     );
     const wgsl = emitTargetCode(
       "wgsl",
@@ -183,6 +194,8 @@ export function compileShaderProgram(
       uniformsMap,
       nodeLocations,
       pbr ? channels : undefined,
+      post,
+      checker.usedBuiltins.map,
     );
 
     return {
@@ -195,6 +208,7 @@ export function compileShaderProgram(
       std140,
       uParams,
       ...(spatial && { spatial, lighting: pbr ? "pbr" : "unlit", reads, channels }),
+      ...(post && { post }),
       builtins: checker.usedBuiltins,
       fragment: glsl.code,
       wgsl: wgsl.code,

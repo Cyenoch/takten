@@ -91,6 +91,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [Fog3D](components/Fog3D.md): Camera atmosphere.
 - [Foliage3D](components/Foliage3D.md): Animate plants in one material slot of a displayed model.
 - [FoliageBender3D](components/FoliageBender3D.md): Displace nearby plants away from this actor's displayed position.
+- [Ink3D](components/Ink3D.md): Draw ink along depth breaks and sharp creases on a Camera3D.
 - [Interior3D](components/Interior3D.md): Interior of a transformed unit box.
 - [Light3D](components/Light3D.md): A light on one render layer.
 - [LightProbeVolume3D](components/LightProbeVolume3D.md): A baked indirect diffuse field centered on the displayed Transform3D.
@@ -98,13 +99,19 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [ModelAnimation3D](components/ModelAnimation3D.md): Absolute playback controls for a Model3D.
 - [Opening3D](components/Opening3D.md): A rectangular opening on a unit interior face.
 - [Outline3D](components/Outline3D.md): Outline the displayed opaque and cutout surfaces of a primitive, model or ChildOf subtree.
+- [PlanarReflection3D](components/PlanarReflection3D.md): Mirror the scene across a Primitive3D plane, optionally on the same plane as Water3D.
 - [Primitive3D](components/Primitive3D.md): A unit solid or XY plane at the entity's Transform3D.
-- [Sky3D](components/Sky3D.md): Camera background independent of Environment3D.image lighting.
+- [ReflectionProbe3D](components/ReflectionProbe3D.md): A local panorama centred on a displayed Transform3D.
+- [Silhouette3D](components/Silhouette3D.md): Tint the occluded portions of this model or primitive once per pixel.
+- [Sky3D](components/Sky3D.md): Camera background.
 - [Surface3D](components/Surface3D.md): Material for a primitive or a local replacement for one material slot on a model.
 - [SurfaceOverride3D](components/SurfaceOverride3D.md): Modify selected fields of the inherited material without replacing its maps or alpha mode.
 - [Terrain3D](components/Terrain3D.md): A tile of a named centered heightfield.
-- [TerrainSurface3D](components/TerrainSurface3D.md): Blend a repeating material stack over the painted base of a heightfield or a model slot.
+- [TerrainSurface3D](components/TerrainSurface3D.md): Blend repeating material layers over a painted heightfield or a model slot.
 - [VisibilityRange3D](components/VisibilityRange3D.md): Presentation-only membership and detail policy.
+- [Water3D](components/Water3D.md): A refracting Primitive3D plane.
+- [WaterDisturber3D](components/WaterDisturber3D.md): Disturb nearby water on entry and while moving.
+- [WeatherSurface3D](components/WeatherSurface3D.md): Wet or cover lit opaque surfaces in one Camera3D, including terrain.
 
 ## Components of @takten/light2d
 
@@ -126,6 +133,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 ## Components of @takten/particles
 
 - [ParticleEmitter](components/ParticleEmitter.md): Particles for the eye: smoke, sparks, rain.
+- [ParticleEmitter3D](components/ParticleEmitter3D.md): A sparse spatial emitter.
 - [SimParticles](components/SimParticles.md): Particles that gameplay depends on: embers that burn, coins to collect.
 
 ## Components of @takten/path

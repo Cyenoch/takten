@@ -93,7 +93,7 @@ export function parityScene(app: App, aa: { mode: SpatialAA }, display?: () => s
     far: 30,
     clearColor: 0x142235,
   });
-  world.add(camera, Environment3D, { exposure: 1 });
+  world.add(camera, Environment3D, { exposure: 1, toneMapping: "linear" });
   world.add(camera, DepthOfField, {
     focusDistance: 6,
     aperture: 0.05,

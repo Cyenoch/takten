@@ -1,12 +1,15 @@
 import {
   Box3,
+  BatchedMesh,
   InstancedMesh,
   Matrix4,
   SkinnedMesh,
   type MeshStandardMaterial,
+  type OrthographicCamera,
   type PerspectiveCamera,
 } from "three";
 import type { Caster } from "./casterInputs";
+import { crowds } from "./crowd";
 import { foliageMeshes } from "./landscape";
 
 const box = new Box3();
@@ -21,11 +24,11 @@ function magnitude(matrix: Matrix4, extent: number) {
   return offset + 3 * extent * matrix.getMaxScaleOnAxis();
 }
 
-/** Only the previous moving geometry can have overwritten the stationary WebGL depth. */
+/** Only the previous moving geometry can have overwritten the stationary depth. */
 export function casterFootprint(
   pixels: Box3,
   moving: readonly Caster[],
-  camera: PerspectiveCamera,
+  camera: PerspectiveCamera | OrthographicCamera,
   size: number,
 ) {
   pixels.makeEmpty();
@@ -34,6 +37,7 @@ export function casterFootprint(
     if (
       !mesh.frustumCulled ||
       mesh instanceof SkinnedMesh ||
+      crowds.has(mesh) ||
       mesh.morphTargetInfluences ||
       Array.isArray(material) ||
       (material as MeshStandardMaterial).displacementMap ||
@@ -44,8 +48,10 @@ export function casterFootprint(
       pixels.max.set(size, size, 0);
       return;
     }
-    if (!geometry.boundingBox) geometry.computeBoundingBox();
-    const { min, max } = geometry.boundingBox!;
+    // Native multi-draw stores each member's transform outside the vertex buffer.
+    const source = mesh instanceof BatchedMesh ? mesh : geometry;
+    if (!source.boundingBox) source.computeBoundingBox();
+    const { min, max } = source.boundingBox!;
     const padding = foliageMeshes.get(mesh)?.profile.padding ?? 0;
     const extent = Math.max(-min.x, -min.y, -min.z, max.x, max.y, max.z);
     modelView.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
@@ -59,7 +65,7 @@ export function casterFootprint(
         local = magnitude(instance, extent);
       }
       // Clipping before perspective division also covers a box straddling the light.
-      box.copy(geometry.boundingBox!).applyMatrix4(transform);
+      box.copy(source.boundingBox!).applyMatrix4(transform);
       // WebGL rounds the instance and model-view products separately. A narrow spot can
       // magnify even submillimetre differences into many texels at a distant origin.
       box.expandByScalar(padding + magnitude(modelView, local) * 16 * 2 ** -24);

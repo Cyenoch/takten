@@ -51,6 +51,25 @@ The [schemas](src/schema.ts) describe the command inputs. Use `voxel.inspect` wi
 - Use `swatch` for all users of one role, `remap` for a selected patch and `merge` to rewrite hidden uses too. `ramp` creates 2–16 new roles with channel-wise sRGB interpolation. `voxelPalette` exports the versioned palette subset. `voxelColors` returns display order for image exchange. The media host owns PNG decoding and encoding.
 - `within` checks all edits including removals, ownership and writer changes. `protectParts` checks recipes, resolved transforms, colors and exposed faces. `contacts` measures shared faces and `clearances` requires empty boxes. `preserveSilhouette` checks axis masks. Unlock a part or swatch in a separate edit.
 
+## Swatch materials and corner shading
+
+Use a hex color for matte paint, or give a palette entry a surface finish. The `swatch` edit accepts either form in its `color` field. For example, a metal lamp case and a glowing panel can share one mesh and one material.
+
+```json
+{
+  "palette": {
+    "case": { "color": "#776655", "roughness": 0.3, "metalness": 0.9 },
+    "panel": { "color": "#FFD97D", "emissive": "#FFD97D", "emissiveIntensity": 2 },
+    "ink": "#182234"
+  },
+  "delivery": { "mode": "exact", "ambientOcclusion": { "enabled": true, "strength": 0.6 } }
+}
+```
+
+Roughness and metalness range from 0 to 1 and default to 1 and 0 respectively. Emission defaults to black with a nonnegative intensity of 1. Palette JSON preserves the full swatches. PNG strips carry the base colors. Corner occlusion is opt-in. Its strength ranges from 0 to 1 and defaults to 1 when enabled. Check delivery costs after enabling it, since shaded corners can split a large face into smaller patches.
+
+The surface pass samples the [eight neighbors in front of each face](https://0fps.net/2013/07/03/ambient-occlusion-for-minecraft-like-worlds/) within the same moving part group. Keeping those samples in the indexed mesher preserves shared seam vertices, chart placement and joint boundaries. The `ao-mesher` package emits a custom byte stream for its own shader, which lacks these authoring and export bindings.
+
 ## Split a panel
 
 Cut a painted panel into four touching sections. Each cut is a grid corner along the chosen axis, in model coordinates. For example, the following cuts divide a panel covering X = 4 through 27 into four six-cell sections.

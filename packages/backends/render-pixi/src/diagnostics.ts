@@ -13,6 +13,8 @@ import {
   type RenderResources,
   type RenderStats,
   type SpatialLightingCost,
+  type SpatialGpuStage,
+  type SpatialOcclusionDiagnostic,
   type SpatialLightingRequest,
   type View2D,
 } from "@takten/render";
@@ -103,7 +105,10 @@ interface ActivePass {
 export type PassTimestampRange = {
   readonly startSlot: number;
   readonly endSlot: number;
-} & ({ readonly passIndex: number } | { readonly shadow: SpatialLightingCost });
+} & (
+  | { readonly passIndex: number; readonly stage?: SpatialGpuStage }
+  | { readonly shadow: SpatialLightingCost }
+);
 
 const sessions = new WeakMap<Renderer, DiagnosticSession>();
 
@@ -216,15 +221,25 @@ export class DiagnosticSession {
     this.outputs.set(source, `output:${handle}`);
   }
 
+  computeDescriptor() {
+    return this.counter?.computeDescriptor?.();
+  }
+
+  recordOcclusion(source: GPUBuffer, report: SpatialOcclusionDiagnostic) {
+    this.counter?.recordOcclusion?.(source, report);
+  }
+
   timestampSlot(): number | undefined {
     return this.activePass && this.counter?.currentTimestampSlot?.();
   }
 
-  /** A subset of the current world pass, correlated with this exact view. */
-  recordShadow(startSlot: number, shadow: SpatialLightingCost) {
+  recordStage(stage: SpatialGpuStage, startSlot: number | undefined, shadow?: SpatialLightingCost) {
+    if (startSlot === undefined) return;
     const endSlot = this.timestampSlot();
-    if (endSlot !== undefined && endSlot > startSlot)
-      this.passTimestampRanges.push({ startSlot, endSlot, shadow });
+    if (endSlot === undefined || endSlot <= startSlot) return;
+    this.passTimestampRanges.push({ startSlot, endSlot, stage, passIndex: this.passes.length });
+    // Both reports cover the same work. A second GL boundary would split the pass again.
+    if (shadow) this.passTimestampRanges.push({ startSlot, endSlot, shadow });
   }
 
   recordParticleMesh(mesh: ColorMesh, layer: number, count: number): void {
@@ -336,7 +351,8 @@ export class DiagnosticSession {
     if (targetSource) targetName = this.outputs.get(targetSource) ?? targetName;
     const startDraws = this.counter?.drawCount ?? 0;
     const startVertices = this.counter?.vertexCount ?? 0;
-    const startTimestampSlot = this.counter?.currentTimestampSlot?.() ?? 0;
+    const startTimestampSlot =
+      this.counter?.beginTimedPass?.() ?? this.counter?.currentTimestampSlot?.() ?? 0;
     const physicalId = this.physicalIdOf?.(targetSource);
     if (attribution?.uiGroup) this.uiGroups.add(attribution.uiGroup);
 
@@ -393,7 +409,10 @@ export class DiagnosticSession {
     const counterVertices = this.counter ? this.counter.vertexCount - pass.startVertices : 0;
     const draws = counterDraws > 0 ? counterDraws : pass.localDraws;
     const vertices = counterVertices > 0 ? counterVertices : pass.localVertices;
-    const endTimestampSlot = this.counter?.currentTimestampSlot?.() ?? pass.startTimestampSlot;
+    const endTimestampSlot =
+      this.counter?.endTimedPass?.() ??
+      this.counter?.currentTimestampSlot?.() ??
+      pass.startTimestampSlot;
     const ledgerReaders =
       pass.physicalId !== undefined ? this.ledger?.readersOf(pass.physicalId) : undefined;
     const readers =

@@ -4,7 +4,12 @@ import type { BakedShadow } from "./bakedShadow";
 // r188 partitions the visible lights by shadow casting before it uploads them.
 // Shadow matrices retain identity. The unshadowed partition keeps the order of
 // the camera's visible light traversal, independently of the sorted draw lists.
-function lightSlot(scene: Scene, bake: BakedShadow, matrices: Matrix4[], count: number) {
+export function lightSlot(
+  scene: Scene,
+  bake: Pick<BakedShadow, "light" | "camera">,
+  matrices: Matrix4[],
+  count: number,
+) {
   if (bake.light.castShadow) return matrices.indexOf(bake.light.shadow.matrix);
   if (count === matrices.length + 1) return matrices.length;
   let index = matrices.length;
@@ -84,19 +89,27 @@ export function installBakedShadowGL(material: Material, bake: BakedShadow, scen
     };
     shader.uniforms.tkBakedProjection = { value: bake.projection };
     shader.uniforms.tkBakedLive = { value: bake.live };
-    shader.fragmentShader =
-      declarations +
-      shader.fragmentShader
-        .replace("#include <lights_fragment_begin>", ShaderChunk.lights_fragment_begin)
-        .replace(
-          /getDirectionalLightInfo\( directionalLight, directLight \);[\s\S]*?#endif/,
-          (section) => `{
+    const fragment = shader.fragmentShader.replace(
+      "#include <lights_fragment_begin>",
+      ShaderChunk.lights_fragment_begin,
+    );
+    // The atlas can change the shadow predicate, and contact visibility may already
+    // attenuate this light. Capture only the final factor in the directional block.
+    const combined = fragment.replace(
+      /(#if [^\n]*UNROLLED_LOOP_INDEX < NUM_DIR_LIGHT_SHADOWS\b[^#]*?)directLight\.color \*= ([^;]+;)\s*#endif/,
+      `{
         float tkLive = 1.0;
-        ${section.replace("directLight.color *= ( directLight.visible && receiveShadow )", "tkLive = ( directLight.visible && receiveShadow )")}
+        $1tkLive = $2
+        #endif
         if (receiveShadow && tkBakedSlot == UNROLLED_LOOP_INDEX)
           tkLive = max(0.0, tkLive - tkBakedLoss(geometryPosition));
         directLight.color *= tkLive;
       }`,
-        );
+    );
+    if (combined === fragment)
+      throw new Error(
+        "Baked directional shadow requires a directional shadow block in " + material.type,
+      );
+    shader.fragmentShader = declarations + combined;
   };
 }

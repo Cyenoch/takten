@@ -90,7 +90,7 @@ import {
   type Side,
 } from "./documents/types";
 import { UndoHistory } from "./documents/undoHistory";
-import { ProjectFiles, type BinarySelection } from "./files";
+import { ProjectFiles, type BinaryInput } from "./files";
 import type { ManagedEditOwner } from "./managedOwner";
 import type { Content } from "./merge";
 import type {
@@ -514,15 +514,19 @@ export class ProjectDocuments {
       identity: ProjectSnapshot,
       parsed: ReadonlyMap<string, Content>,
       session: EditSession,
-      binary: BinarySelection["result"],
+      binaries: ReadonlyMap<string, BinaryInput | undefined>,
     ) => T,
-    binaryPath?: string,
+    binary?: (session: EditSession) => Iterable<string>,
   ): Promise<T> {
     return this.inSession(() => {
-      const binary: BinarySelection | undefined = binaryPath ? { path: binaryPath } : undefined;
-      const { snapshot, parsed } = this.capture(binary ? { binary } : {});
+      const { snapshot, parsed, view, binaries } = this.capture({ binary });
       checkRevision(snapshot.revision, expectedRevision);
-      return inspect(snapshot, parsed, inspectionSession(this.ctx, parsed), binary?.result);
+      return inspect(
+        snapshot,
+        parsed,
+        view ?? inspectionSession(this.ctx, parsed),
+        binaries ?? new Map(),
+      );
     });
   }
 

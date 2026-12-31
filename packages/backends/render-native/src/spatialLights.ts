@@ -29,7 +29,7 @@ import type { SpatialLight, SpatialLighting } from "./spatialGpu";
 import { LocalShadows } from "./spatialShadows";
 import { Visibility, type VisibilityRange } from "./spatialVisibility";
 
-export interface Lamp extends SpatialLight {
+interface NativeLamp extends SpatialLight {
   binding?: ParticleLightBinding3D;
   particleRow?: number;
   entity: number;
@@ -43,6 +43,10 @@ export interface Lamp extends SpatialLight {
   bakedHeightUnit?: number;
   visibility?: VisibilityRange;
 }
+
+// Keep authored panels available for per-view diagnostics. The native command stream
+// has five light kinds and assigns its last code to a spot.
+export type Lamp = NativeLamp | (Omit<NativeLamp, "kind"> & { kind: "rectArea" });
 
 function fitsUniform(value: number) {
   return Number.isFinite(Math.fround(value));
@@ -59,6 +63,12 @@ export function validateLight(
   // World transforms use doubles. A finite world position can overflow a GPU uniform.
   if (!Object.values(pose).every(fitsUniform)) invalid("pose must fit in finite 32-bit floats");
   if (!Number.isFinite(light.intensity)) invalid("intensity must be finite");
+  if (light.kind === "rectArea") {
+    if (!(light.width > 0 && Number.isFinite(light.width)))
+      invalid("width must be finite and positive");
+    if (!(light.height > 0 && Number.isFinite(light.height)))
+      invalid("height must be finite and positive");
+  }
   if (!(Number.isFinite(light.range) && light.range >= 0))
     invalid("range must be finite and nonnegative");
   if (
@@ -117,7 +127,7 @@ export function validateLight(
 }
 
 interface Candidate {
-  light: Lamp;
+  light: NativeLamp;
   x: number;
   y: number;
   depth: number;
@@ -150,7 +160,7 @@ function report(
 /** The view-space sphere of a finite spot encloses its spherical sector, including the apex. */
 function candidate(
   view: View3D,
-  light: Lamp,
+  light: NativeLamp,
   frustum: LightFrustum,
   halfX: number,
   halfY: number,
@@ -272,7 +282,7 @@ export function viewLighting(
       ? world.get(camera, Environment3D)
       : undefined;
   const lights: SpatialLight[] = [];
-  const globals: Lamp[] = [];
+  const globals: NativeLamp[] = [];
   const locals: Candidate[] = [];
   const halfY = projectionSpan3D(view.projection, 1) * 0.5;
   const halfX = (halfY * view.viewport.width) / view.viewport.height;
@@ -281,6 +291,10 @@ export function viewLighting(
   for (const light of lamps) {
     if (!showsLayer(view, light.layer) || light.intensity <= 0) {
       if (capture) report(capture, light, light.intensity <= 0 ? "disabled" : "layer");
+      continue;
+    }
+    if (light.kind === "rectArea") {
+      if (capture) report(capture, light, tier === "low" ? "budget" : "unsupported");
       continue;
     }
     if (light.kind !== "point" && light.kind !== "spot") {

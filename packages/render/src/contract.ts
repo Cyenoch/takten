@@ -1,6 +1,12 @@
 import { FRAME_ORDER, type App, type WorldRef } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
-import { PreparationFailure, type Preparation, type ModelDescriptor3D } from "@takten/assets";
+import {
+  DataReader,
+  materialTextureKind,
+  PreparationFailure,
+  type Preparation,
+  type ModelDescriptor3D,
+} from "@takten/assets";
 import type { Mat2d, Vec2 } from "@takten/math";
 import type { PlatformError } from "@takten/platform";
 import { Context, Effect, Schema } from "effect";
@@ -36,9 +42,11 @@ import type { ModelSurface, ModelSurfaceOptions } from "./modelSurface";
 import type { QualityTier } from "./quality";
 import {
   readGlobalShaderParamValue,
+  sampleSpatialMaterial,
   sameGlobalShaderParamsSchema,
   writeGlobalShaderParamsInto,
   type GlobalShaderParamsDef,
+  type SpatialMaterialValues,
   type SurfaceProgram,
   type ShaderDef,
   type UniformWriter,
@@ -120,11 +128,25 @@ export interface CutawayFocus {
   readonly fadeSeconds: number;
 }
 
+export interface DeblockInspection {
+  readonly mode: "off" | "on" | "split" | "diff";
+  readonly gain?: number;
+}
+
 export type SpatialRender =
   | { readonly kind: "disabled" }
   | (ModelInspection & { readonly kind: "inspection" })
   | (ModelInspection & {
       readonly kind: "rendered";
+      /** Warm one camera in the current scene without publishing a frame. */
+      warmupView?(
+        view: View3D,
+        destination?: number,
+      ): Effect.Effect<SpatialWarmupReport, PlatformError>;
+      /** Cap the screen view's physical world pixels. Omit the policy to use tier defaults. */
+      resolution?(camera: ViewRef, policy?: import("./spatialQuality").ResolutionPolicy): void;
+      /** Set a display-only override. Omit to restore each material's setting. */
+      inspectDeblocking?(inspection?: DeblockInspection): void;
       /** Capture the requested pose before emission, independently of camera preparation. */
       modelSurface(world: World, entity: EntityId, options: ModelSurfaceOptions): ModelSurface;
       bindUniforms<U extends Uniforms>(
@@ -137,21 +159,123 @@ export type SpatialRender =
       pick(view: View3D, x: number, y: number): Promise<SpatialPick>;
     });
 
-export interface RenderVariant {
-  readonly kind: "model" | "material" | "particle";
+export interface SpatialWarmupReport {
+  readonly durationMs: number;
+  /** Distinct source materials submitted for compilation. Cached variants can share a pipeline. */
+  readonly materials: number;
+  /** New linked programs, where the backend exposes a program list. */
+  readonly programs?: number;
+}
+
+interface VariantSource {
   readonly id: string;
   readonly revision: string;
   readonly path: string;
   readonly scene?: string;
+  /** Omit for the device's screen profile. A requested count must be available. */
+  readonly samples?: 1 | 2 | 4;
+  /** View-direction shader inputs differ between the two projections. Defaults to perspective. */
+  readonly projection?: "perspective" | "orthographic";
   readonly passes: readonly ("color" | "pick" | "shadow")[];
 }
-export interface RenderProof extends RenderVariant {
+interface MaterialSelection {
+  readonly slot: string;
+  readonly shading?: "basic" | "standard" | "physical" | "toon";
+  readonly alphaMode: "opaque" | "mask" | "blend" | "hash";
+  readonly alphaCutoff?: number;
+  readonly side?: "front" | "back" | "double";
+  readonly texture?: string;
+  readonly detail?: string;
+  readonly layers?: string;
+}
+
+export type RenderVariant = VariantSource &
+  (
+    | { readonly kind: "model" }
+    | (MaterialSelection & {
+        readonly kind: "material";
+        readonly program?: SurfaceProgram;
+        readonly uniforms?: SpatialMaterialValues["uniforms"];
+      })
+    | {
+        readonly kind: "particle";
+        readonly space?: "world" | "local";
+        readonly programRevision?: string;
+      }
+  );
+export interface RenderProof extends Omit<VariantSource, "samples"> {
+  readonly kind: RenderVariant["kind"];
+  readonly projection: "perspective" | "orthographic";
+  readonly samples: number;
+  readonly material?: MaterialSelection & { readonly programRevision?: string };
+  readonly particle?: {
+    readonly execution: "cpu";
+    readonly space: "world" | "local";
+    readonly programRevision: string;
+    readonly outputs: readonly string[];
+  };
   readonly backend: GpuBackend;
   readonly deviceGeneration: number;
   readonly tier: QualityTier;
 }
 export interface VariantRequest {
   readonly variants: readonly RenderVariant[];
+}
+
+/** Check a build selection or a direct request and capture its inputs before any async work. */
+export function renderVariant(input: RenderVariant, location: string): RenderVariant {
+  const r = new DataReader(input, location);
+  const name = (field: string) => {
+    if (!r.at(field).string().trim()) r.at(field).fail("expected a nonempty name");
+  };
+  for (const field of ["id", "revision", "path"]) name(field);
+  r.at("kind").oneOf(["model", "material", "particle"]);
+  if (r.has("scene")) r.at("scene").string();
+  if (r.has("projection")) r.at("projection").oneOf(["perspective", "orthographic"]);
+  if (r.has("samples") && ![1, 2, 4].includes(r.at("samples").integer()))
+    r.at("samples").fail("expected 1, 2 or 4");
+  const passes = r
+    .at("passes")
+    .list()
+    .map((pass) => pass.oneOf(["color", "shadow", "pick"]));
+  if (!passes.length || new Set(passes).size !== passes.length)
+    r.at("passes").fail("expected one or more distinct render passes");
+  if (input.kind === "particle") {
+    if (passes.some((pass) => pass !== "color"))
+      r.at("passes").fail("particle programs draw color only");
+    if (r.has("space")) r.at("space").oneOf(["world", "local"]);
+  }
+  if (input.kind !== "material") return { ...input, passes };
+  name("slot");
+  r.at("alphaMode").oneOf(["opaque", "mask", "blend", "hash"]);
+  if (r.has("alphaCutoff")) r.at("alphaCutoff").number(0, 1);
+  if (r.has("side")) r.at("side").oneOf(["front", "back", "double"]);
+  if (r.has("shading")) r.at("shading").oneOf(["basic", "standard", "physical", "toon"]);
+  const { program, texture, detail, layers, uniforms } = input;
+  for (const field of ["texture", "detail", "layers"] as const) {
+    if (!r.has(field)) continue;
+    name(field);
+    if ((materialTextureKind(input[field]!) === "layers") !== (field === "layers"))
+      r.at(field).fail(
+        field === "layers" ? "expected a .layers.png texture" : "expected a 2D texture",
+      );
+    const read = field === "texture" ? "map" : field;
+    if (!(program ? program.spatial[read] : read === "map")) r.at(field).fail("unused texture");
+  }
+  if (!program) {
+    if (uniforms) r.at("uniforms").fail("expected a surface program");
+    return { ...input, passes };
+  }
+  if ((program.spatial.color || program.spatial.depth) && input.alphaMode !== "blend")
+    r.at("alphaMode").fail(program.sourceFile + ": opaque surface cannot read its own attachment");
+  const values = sampleSpatialMaterial(program, {
+    uniforms: uniforms ?? {},
+    time: 0,
+    map: Number(!!texture),
+    detail: Number(!!detail),
+    layers: Number(!!layers),
+  });
+  return { ...input, passes, uniforms: values.uniforms };
 }
 
 /** A single observer's claim on the next submitted frame. */
@@ -247,7 +371,12 @@ export interface RenderApi {
   /** The effective tier on the current device. */
   readonly quality: QualityTier;
   /** Persistent allocations deducted before the backend admits per-frame particle outputs. */
-  readonly effectUsage: { drawables: number; triangles: number; trailPoints: number };
+  readonly effectUsage: {
+    instances: number;
+    batches: number;
+    triangles: number;
+    trailPoints: number;
+  };
   setQuality(tier: QualityTier | "auto"): void;
   /** Called by the camera feature every frame. */
   setViews(views: readonly View[], targetViews?: readonly TargetView[]): void;
@@ -353,7 +482,7 @@ export interface RenderApi {
   /** Edit mode only: `space: "screen"` layers are not drawn. Always false in a running game. */
   readonly screenLayersHidden?: boolean;
   setScreenLayersHidden?(hidden: boolean): void;
-  /** Registers a RenderGraph feature pass; returns an idempotent disposer that removes it. */
+  /** The returned disposer removes only this registration. Closing the renderer releases all live features. */
   addFeature(feature: RenderFeature): () => void;
   /** Removes a previously registered RenderGraph feature by `id`. */
   removeFeature(id: string): boolean;
@@ -417,7 +546,7 @@ export abstract class RenderBase implements RenderApi {
   protected clearColor = 0x000000;
   /** What the device can handle; backends set it once they know. */
   protected deviceQuality: QualityTier = "low";
-  readonly effectUsage = { drawables: 0, triangles: 0, trailPoints: 0 };
+  readonly effectUsage = { instances: 0, batches: 0, triangles: 0, trailPoints: 0 };
   private chosenQuality: QualityTier | undefined;
   private maxPixelRatio: number;
   private _requestedPixelRatio: number;
@@ -431,7 +560,8 @@ export abstract class RenderBase implements RenderApi {
     { view: View; age: number; resource: unknown; pending: boolean }
   >();
   private defaultViews: readonly View[] | undefined;
-  private readonly features: RenderFeature[] = [];
+  private readonly registered = new Map<string, { feature: RenderFeature }>();
+  private features: readonly RenderFeature[] | undefined = [];
   private _featureVersion = 0;
   private _globalParamsDef: GlobalShaderParamsDef | undefined;
   private _globalParamsBuffer = new Float32Array(0);
@@ -710,7 +840,10 @@ export abstract class RenderBase implements RenderApi {
       if (!collecting) return;
       collecting = false;
       this.collectors--;
-      if (this.collectors === 0) Object.assign(this.stats, emptyStats());
+      if (this.collectors === 0) {
+        delete this.stats.textureUploads;
+        Object.assign(this.stats, emptyStats());
+      }
     };
   }
 
@@ -900,6 +1033,8 @@ export abstract class RenderBase implements RenderApi {
   }
 
   addFeature(feature: RenderFeature): () => void {
+    if (!this.features)
+      throw new Error(`[render] cannot add feature "${feature.id}" after shutdown`);
     if (
       feature.postScope !== undefined &&
       feature.postScope !== "per-view" &&
@@ -909,36 +1044,52 @@ export abstract class RenderBase implements RenderApi {
         `[render] RenderFeature "${feature.id}" has invalid postScope "${String(feature.postScope)}"`,
       );
     }
-    const index = this.features.findIndex((f) => f.id === feature.id);
-    if (index >= 0) {
-      const prev = this.features[index]!;
-      this.features[index] = feature;
-      if (prev !== feature) prev.dispose?.();
-    } else {
-      this.features.push(feature);
-    }
-    this._featureVersion++;
+    // Registration identity outlives removal if a caller keeps the old disposer.
+    const { id } = feature;
+    const previous = this.registered.get(id);
+    const registration = { feature };
+    this.registered.set(id, registration);
+    this.publishFeatures();
+    if (previous && previous.feature !== feature) previous.feature.dispose?.();
     return () => {
-      const current = this.features.indexOf(feature);
-      if (current >= 0) {
-        this.features.splice(current, 1);
-        this._featureVersion++;
-        feature.dispose?.();
-      }
+      if (this.registered.get(id) === registration) this.removeFeature(id);
     };
   }
 
   removeFeature(id: string): boolean {
-    const index = this.features.findIndex((f) => f.id === id);
-    if (index < 0) return false;
-    const [removed] = this.features.splice(index, 1);
-    this._featureVersion++;
-    removed?.dispose?.();
+    const removed = this.registered.get(id);
+    if (!removed) return false;
+    this.registered.delete(id);
+    this.publishFeatures();
+    removed.feature.dispose?.();
     return true;
   }
 
+  private publishFeatures(): void {
+    this.features = Array.from(this.registered.values(), ({ feature }) => feature);
+    this._featureVersion++;
+  }
+
   protected get renderFeatures(): readonly RenderFeature[] {
-    return this.features;
+    return this.features ?? [];
+  }
+
+  protected disposeFeatures(): void {
+    const features = this.features;
+    if (!features) return;
+    this.features = undefined;
+    this.registered.clear();
+    if (!features.length) return;
+    this._featureVersion++;
+    const failures: unknown[] = [];
+    for (const feature of features) {
+      try {
+        feature.dispose?.();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, "[render] feature cleanup failed");
   }
 
   get globalShaderParams(): GlobalShaderParamsDef | undefined {
@@ -1032,7 +1183,28 @@ export abstract class RenderBase implements RenderApi {
   ): Effect.Effect<void, PlatformError> | Preparation<readonly RenderProof[]> {
     if (request === "startup") return this.prepareCurrent(onProgress, request);
     if (typeof request !== "object") return this.prepareCurrent(request, "current");
-    return this.prepareVariants(request, onProgress);
+    return Effect.gen({ self: this }, function* () {
+      const variants: RenderVariant[] = [];
+      const ids = new Set<string>();
+      for (const input of request.variants) {
+        const variant = yield* Effect.try({
+          try: () => {
+            if (ids.has(input.id)) throw new Error("Duplicate variant id " + input.id);
+            return renderVariant(input, input.path);
+          },
+          catch: (cause) =>
+            new PreparationFailure({
+              subject: input.id || "render",
+              reason: "capability",
+              detail: this.backend + " " + input.path + ": " + String(cause),
+              cause,
+            }),
+        });
+        ids.add(variant.id);
+        variants.push(variant);
+      }
+      return yield* this.prepareVariants({ variants }, onProgress);
+    });
   }
 
   protected prepareVariants(

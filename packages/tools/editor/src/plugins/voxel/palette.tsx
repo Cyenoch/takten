@@ -1,5 +1,11 @@
 import * as stylex from "@stylexjs/stylex";
-import { voxelUsage, type VoxelChange, type VoxelGrid, type VoxelSelector } from "@takten/voxel";
+import {
+  voxelColor,
+  voxelUsage,
+  type VoxelChange,
+  type VoxelGrid,
+  type VoxelSelector,
+} from "@takten/voxel";
 import {
   useLayoutEffect,
   useMemo,
@@ -133,7 +139,9 @@ export function Palette({
   const [steps, setSteps] = useState(5);
   // Taking another sample, even from the same swatch, starts a new edit.
   const [draft, setDraft] = useState<{ paint: typeof paint; color: string }>();
-  const rgb = draft?.paint === paint ? draft.color : (doc.palette[fg] ?? "#FFFFFF");
+  const swatch = doc.palette[fg];
+  const rgb = draft?.paint === paint ? draft.color : (usage?.color ?? "#FFFFFF");
+  const edited = typeof swatch === "object" ? { ...swatch, color: rgb } : rgb;
   const groups = doc.paletteGroups ?? [];
   const lock = doc.lockedSwatches?.includes(fg) ?? false;
   const nextId = uniqueId(colors, "paint");
@@ -171,7 +179,8 @@ export function Palette({
         {label && <FieldLabel>{label}</FieldLabel>}
         <div {...stylex.props(paletteStyles.slots)}>
           {shown.map((id) => {
-            const label = id + " " + doc.palette[id];
+            const hex = voxelColor(doc.palette[id]!);
+            const label = id + " " + hex;
             return (
               <Button
                 key={id}
@@ -184,7 +193,7 @@ export function Palette({
                 onClick={() => pick(id)}
                 onKeyDown={navigateSwatches}
               >
-                <span {...stylex.props(paletteStyles.well(doc.palette[id]!))}>
+                <span {...stylex.props(paletteStyles.well(hex))}>
                   {(id === fg || id === bg) && (
                     <span {...stylex.props(paletteStyles.tick)}>{id === fg ? "A" : "B"}</span>
                   )}
@@ -198,7 +207,7 @@ export function Palette({
   }
   const change = (value: string) => setDraft({ paint, color: value.toUpperCase() });
   const id = name.trim() || nextId;
-  const duplicates = rows.filter((row) => row.color === doc.palette[fg] && row.id !== fg);
+  const duplicates = rows.filter((row) => row.color === usage?.color && row.id !== fg);
   const grouped = new Set(groups.flatMap((g) => g.swatches));
   const remaining = colors.filter((id) => !grouped.has(id));
   const cellLabel = usage?.cells === 1 ? words.cell.toLowerCase() : words.cells;
@@ -314,8 +323,8 @@ export function Palette({
           onDrag={() => dragValue(rgb, change)}
         />
         <Button
-          disabled={!fg || lock || rgb === doc.palette[fg]}
-          onClick={() => preview({ kind: "swatch", id: fg, color: rgb })}
+          disabled={!fg || lock || rgb === usage?.color}
+          onClick={() => preview({ kind: "swatch", id: fg, color: edited })}
         >
           {words.review}
         </Button>
@@ -347,7 +356,7 @@ export function Palette({
               <Button
                 style={paletteStyles.create}
                 disabled={colors.includes(id)}
-                onClick={() => preview({ kind: "swatch", id, color: rgb })}
+                onClick={() => preview({ kind: "swatch", id, color: edited })}
               >
                 {words.duplicate}
               </Button>
@@ -356,7 +365,7 @@ export function Palette({
                 disabled={colors.includes(id) || !used.has(fg)}
                 onClick={() =>
                   preview(
-                    { kind: "swatch", id, color: rgb },
+                    { kind: "swatch", id, color: edited },
                     { kind: "remap", select, mapping: { [fg]: id } },
                   )
                 }
@@ -378,7 +387,7 @@ export function Palette({
                   kind: "ramp",
                   group,
                   from: rgb,
-                  to: doc.palette[bg]!,
+                  to: voxelColor(doc.palette[bg]!),
                   ids: Array.from({ length: steps }, (_, i) => group + "." + i),
                 });
               }}

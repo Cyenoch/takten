@@ -110,14 +110,6 @@ export function checkEffectTarget(
   const program = doc.layers.findIndex(({ source }) => "program" in source);
   if (doc.space === "spatial" && program >= 0 && !configured.visualEffects?.programs)
     fail("particlesPlugin()", program);
-  const index = doc.layers.findIndex(({ source }) => "model" in source);
-  if (index >= 0 && !models) {
-    problem(
-      file,
-      `/layers/${index}/source/model`,
-      `${target} layer "${doc.layers[index]!.id}" requires @takten/media/models`,
-    );
-  }
   const compute =
     platformOf(target) === "web" &&
     !!configured.visualEffects?.particleCompute &&
@@ -214,7 +206,21 @@ export function checkEffectTarget(
         }),
     };
   }
-  return { ...effect, doc: selected, dependencies, executable };
+  const result = { ...effect, doc: selected, dependencies, executable };
+  for (const { output } of recipeOutputs(selected, effect.libraries)) {
+    const asset = output.kind === "mesh" ? output.model : output.texture;
+    if (asset && !isAddress(asset)) dependencies.add(splitReference(asset).file);
+  }
+  if (!models) {
+    const use = effectModelSources(result).next().value;
+    if (use)
+      problem(
+        use.library ?? file,
+        use.path + "/model",
+        `${target} layer "${use.id}" requires @takten/media/models`,
+      );
+  }
+  return result;
 }
 
 function problem(file: string, path: string, message: string): never {
@@ -272,10 +278,10 @@ export function compileVisualEffects(
     const particleFiles = new Map<string, Set<string>>();
     const ancestors: Set<string>[] = [];
     let layerIndex: number | undefined;
-    const include = (name: string, pointer: string) => {
+    const include = (name: string, pointer: string, owner = file) => {
       if (isAddress(name)) return;
       const asset = splitReference(name).file;
-      if (!files.has(asset)) problem(file, pointer, `missing effect dependency "${asset}"`);
+      if (!files.has(asset)) problem(owner, pointer, `missing effect dependency "${asset}"`);
       dependencies.add(asset);
       for (const files of ancestors) files.add(asset);
     };
@@ -350,6 +356,11 @@ export function compileVisualEffects(
       // Frame sequences and graph inputs belong to the composition, outside the last particle chain.
       ancestors.length = 0;
       const baseDependencies = new Set(dependencies);
+      // Check every authored alternative here. Publication retains only the selected profiles.
+      for (const { output, path, library } of recipeOutputs(doc, libraries)) {
+        if (output.kind === "mesh") include(output.model, path + "/model", library);
+        else if (output.texture) include(output.texture, path + "/texture", library);
+      }
       for (const ref of references.get(file) ?? [])
         if (ref.path.includes("/billboard/frames/")) include(ref.asset, ref.path);
       for (const graphs of variants)
@@ -372,11 +383,45 @@ export function compileVisualEffects(
   return { effects, namedByData: named };
 }
 
+function* recipeOutputs(doc: VfxDoc, libraries: ReadonlyMap<string, VfxLibrary>) {
+  for (const { source, id } of doc.layers) {
+    if (!("program" in source)) continue;
+    for (const ref of [source.program, source.fallback]) {
+      if (!ref) continue;
+      const owner = ref.library ? libraries.get(ref.library) : doc;
+      const def = owner?.definitions?.[ref.id];
+      if (def?.kind !== "emitter" || !def.recipe) continue;
+      for (const [i, output] of def.recipe.outputs.entries())
+        yield {
+          id,
+          output,
+          path: `/definitions/${ref.id}/recipe/outputs/${i}`,
+          library: ref.library,
+        };
+    }
+  }
+}
+
+function* effectModelSources({ doc, libraries }: CompiledEffect) {
+  for (const [index, { source, id }] of doc.layers.entries()) {
+    if ("model" in source)
+      yield { id, source, path: `/layers/${index}/source`, library: undefined };
+  }
+  for (const { id, output, path, library } of recipeOutputs(doc, libraries)) {
+    if (output.kind === "mesh")
+      yield {
+        id,
+        source: { model: output.model, slot: output.slot, scene: undefined },
+        path,
+        library,
+      };
+  }
+}
+
 export function effectModels(effects: Iterable<CompiledEffect>) {
   const owners = new Map<string, Set<CompiledEffect>>();
   for (const effect of effects) {
-    for (const { source } of effect.doc.layers) {
-      if (!("model" in source)) continue;
+    for (const { source } of effectModelSources(effect)) {
       const users = owners.get(source.model) ?? new Set<CompiledEffect>();
       users.add(effect);
       owners.set(source.model, users);
@@ -391,9 +436,10 @@ export async function checkEffectModel(
   effects: Iterable<CompiledEffect>,
 ) {
   const descriptor = readModelDescriptor3D(model, await converted.file.content.json());
-  for (const { file, doc } of effects) {
-    for (const [index, { id, source }] of doc.layers.entries()) {
-      if (!("model" in source) || source.model !== model) continue;
+  for (const effect of effects) {
+    for (const use of effectModelSources(effect)) {
+      const { id, source, path } = use;
+      if (source.model !== model) continue;
       try {
         rigidGeometry(`layer "${id}" model "${model}"`, descriptor, source);
       } catch (error) {
@@ -404,7 +450,7 @@ export async function checkEffectModel(
             : source.slot
               ? "slot"
               : "model";
-        problem(file, `/layers/${index}/source/${field}`, error.message);
+        problem(use.library ?? effect.file, `${path}/${field}`, error.message);
       }
     }
   }

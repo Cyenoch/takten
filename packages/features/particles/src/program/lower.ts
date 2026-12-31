@@ -61,6 +61,8 @@ export function lowerParticles(
   const plans: ComputePlan[] = [];
   const producers = new Set<string>();
   for (const { def, path, global, spawn, event, render, integrations, emission } of emitters) {
+    if (def.outputs || def.collision || emission.axis)
+      return path + ": spatial bindings, contacts and directed cones require the CPU";
     const lifetime = def.lifetime * 60;
     if (
       Math.abs(lifetime - Math.round(lifetime)) > 1e-9 ||

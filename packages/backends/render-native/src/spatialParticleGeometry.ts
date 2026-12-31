@@ -2,7 +2,7 @@ import type { ParticleBinding3D, ParticleRows3D, RibbonPoint3D } from "@takten/g
 import type { Affine3D, Vec3 } from "@takten/math";
 import type { View3D } from "@takten/render";
 
-import { linearColorChannels3D as colorChannel } from "@takten/graphics3d";
+import { sampleParticleRibbon3D, linearColorChannels3D as colorChannel } from "@takten/graphics3d";
 import type { NativeSpatialGpu } from "./spatialGpu";
 import type { Visibility } from "./spatialVisibility";
 
@@ -21,19 +21,6 @@ export function vector(rows: ParticleRows3D, row: number, key: string) {
 }
 
 type Ribbon = Extract<ParticleBinding3D, { kind: "strip" | "ribbon" }>;
-
-function section(binding: Ribbon, row: number): RibbonPoint3D {
-  if (binding.kind === "strip") return binding.points[row]!;
-  const { particles, edge, segment, color, opacity } = binding;
-  const from = particles.worldPosition(row);
-  return {
-    from,
-    to: edge === undefined ? from : vector(particles, row, edge),
-    segment: scalar(particles, row, segment ?? 0),
-    color: scalar(particles, row, color ?? 0xffffff),
-    opacity: scalar(particles, row, opacity ?? 1),
-  };
-}
 
 function distance(a: Readonly<Vec3>, b: Readonly<Vec3>) {
   return Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2);
@@ -200,7 +187,7 @@ export class ParticleGeometry {
       points.length = widths.length = offsets.length = total = 0;
     };
     for (let row = start; row < end; row++) {
-      const point = section(binding, row);
+      const point = sampleParticleRibbon3D(binding, row);
       const previous = points.at(-1);
       if (previous) {
         const a = distance(point.from, previous.from);
