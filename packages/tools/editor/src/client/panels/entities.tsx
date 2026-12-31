@@ -60,10 +60,12 @@ import {
   entityRows,
   entitySearchTarget,
   entityViewFlags,
+  flagsForFile,
   isEntityHidden,
   isEntityHiddenDirect,
   isEntityLocked,
   isEntityLockedDirect,
+  leaveSolo,
   parseEntitySearch,
   planHierarchyReparent,
   queryErrorSlice,
@@ -79,6 +81,7 @@ import {
   toggleEntityHidden,
   toggleEntityLocked,
   toggleSubtreeFolds,
+  visibilityGroupOf,
   visibleRowIdFor,
   type EntityRow,
 } from "../tree";
@@ -110,9 +113,6 @@ const styles = stylex.create({
     paddingInline: size.inset,
     paddingBlock: space.xs,
     backgroundColor: color.accentSoft,
-    borderBottomWidth: 1,
-    borderBottomStyle: "solid",
-    borderBottomColor: color.line,
     fontSize: size.small,
     color: color.ink,
   },
@@ -123,6 +123,7 @@ const styles = stylex.create({
     gap: space.s,
     minWidth: 0,
   },
+  groupPill: { flexWrap: "nowrap" },
   filterPillClear: {
     flexShrink: 0,
     height: 20,
@@ -781,9 +782,24 @@ function HierarchyMenuItems({
 
   const allHidden = activeIds.every((id) => isEntityHiddenDirect(file, id));
   const allLocked = activeIds.every((id) => isEntityLockedDirect(file, id));
+  const group = !live && singleId ? visibilityGroupOf(resolved, singleId) : undefined;
+  const solo = flagsForFile(file).solo;
   const viewGroup: MenuEntry[] = [
     ...(actionEntry("viewport.frame", t.viewport.frame)
       ? [actionEntry("viewport.frame", t.viewport.frame)!]
+      : []),
+    ...(group && singleId
+      ? [
+          {
+            id: "hierarchy.soloGroup",
+            title:
+              solo?.kind === "group" && solo.target === group
+                ? panelsUxText.hierarchy.exitSolo
+                : panelsUxText.hierarchy.soloGroup,
+            icon: "visibility" as const,
+            run: () => soloEntityVisibility(file, resolved, singleId, "group"),
+          },
+        ]
       : []),
     {
       id: "hierarchy.toggleHidden",
@@ -864,6 +880,7 @@ export function EntitiesPanel() {
   const activeFile = open.kind === "ok" ? open.file : null;
   const flagsByFile = useStore(entityViewFlags, (s) => s.byFile);
   const fileFlags = activeFile ? flagsByFile[activeFile] : undefined;
+  const solo = open.kind === "ok" && !open.live ? fileFlags?.solo : null;
   const hiddenCount = fileFlags?.hidden.size ?? 0;
   const lockedCount = fileFlags?.locked.size ?? 0;
 
@@ -1177,7 +1194,7 @@ export function EntitiesPanel() {
         const row = rows[virtualRow.index];
         if (!row) return null;
         const hiddenDirect = isEntityHiddenDirect(file, row.id);
-        const hidden = isEntityHidden(file, open.resolved, row.id);
+        const hidden = isEntityHidden(file, open.resolved, row.id, open.live);
         const lockedDirect = isEntityLockedDirect(file, row.id);
         const locked = isEntityLocked(file, open.resolved, row.id);
         const isRowDrop = dropState?.rowId === row.id;
@@ -1298,12 +1315,14 @@ export function EntitiesPanel() {
               )}
               <IconButton
                 small
-                icon={hidden ? EYE_OFF_ICON : "visibility"}
+                icon={hiddenDirect ? EYE_OFF_ICON : "visibility"}
                 label={
-                  hidden ? panelsUxText.hierarchy.showEntity : panelsUxText.hierarchy.hideEntity
+                  hiddenDirect
+                    ? panelsUxText.hierarchy.showEntity
+                    : panelsUxText.hierarchy.hideEntity
                 }
                 pressed={hiddenDirect}
-                style={hidden ? styles.activeToggle : styles.hoverReveal}
+                style={hiddenDirect ? styles.activeToggle : styles.hoverReveal}
                 onClick={(event) => {
                   event.stopPropagation();
                   if (event.altKey) soloEntityVisibility(file, open.resolved, row.id);
@@ -1314,7 +1333,9 @@ export function EntitiesPanel() {
                 small
                 icon="lock"
                 label={
-                  locked ? panelsUxText.hierarchy.unlockEntity : panelsUxText.hierarchy.lockEntity
+                  lockedDirect
+                    ? panelsUxText.hierarchy.unlockEntity
+                    : panelsUxText.hierarchy.lockEntity
                 }
                 pressed={lockedDirect}
                 style={locked ? styles.activeToggle : styles.hoverReveal}
@@ -1433,21 +1454,32 @@ export function EntitiesPanel() {
           </Button>
         </div>
       )}
-      {(hiddenCount > 0 || lockedCount > 0) && (
-        <div data-entity-filter-pill="" {...stylex.props(styles.filterPill)}>
-          <span {...stylex.props(styles.filterPillText)}>
-            {hiddenCount > 0 && <span>{panelsUxText.hierarchy.hiddenCount(hiddenCount)}</span>}
-            {hiddenCount > 0 && lockedCount > 0 && <span aria-hidden>·</span>}
-            {lockedCount > 0 && <span>{panelsUxText.hierarchy.lockedCount(lockedCount)}</span>}
+      {solo?.kind === "group" ? (
+        <div data-entity-filter-pill="" {...stylex.props(styles.filterPill, styles.groupPill)}>
+          <span title={solo.target} {...stylex.props(styles.filterOptionLabel)}>
+            {panelsUxText.hierarchy.groupSolo} · {solo.target}
           </span>
-          <Button
-            look="quiet"
-            style={styles.filterPillClear}
-            onClick={() => clearEntityFlags(file, "all")}
-          >
-            {panelsUxText.hierarchy.clearAllFilters}
+          <Button look="quiet" style={styles.filterPillClear} onClick={() => leaveSolo(file)}>
+            {panelsUxText.hierarchy.exitSolo}
           </Button>
         </div>
+      ) : (
+        (hiddenCount > 0 || lockedCount > 0) && (
+          <div data-entity-filter-pill="" {...stylex.props(styles.filterPill)}>
+            <span {...stylex.props(styles.filterPillText)}>
+              {hiddenCount > 0 && <span>{panelsUxText.hierarchy.hiddenCount(hiddenCount)}</span>}
+              {hiddenCount > 0 && lockedCount > 0 && <span aria-hidden>·</span>}
+              {lockedCount > 0 && <span>{panelsUxText.hierarchy.lockedCount(lockedCount)}</span>}
+            </span>
+            <Button
+              look="quiet"
+              style={styles.filterPillClear}
+              onClick={() => clearEntityFlags(file, "all")}
+            >
+              {panelsUxText.hierarchy.clearAllFilters}
+            </Button>
+          </div>
+        )
       )}
       {error && (
         <p {...stylex.props(styles.queryError)} role="status">

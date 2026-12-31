@@ -813,7 +813,6 @@ export class PlayRun {
     this.inspectedDocuments = content.simulation
       ? editor.connection.state.documents
       : content.documents;
-    this.spatialSelection = new SpatialSelection(editor);
     this.uiDebug = uiDebug ?? createUiDebug();
     this.uiPick = uiPick ?? createUiPickStore();
     const pixel = () => {
@@ -837,6 +836,11 @@ export class PlayRun {
       () => ({ entities: this.entities }),
       () => editor.running.state.resolved,
       () => editor.extensions.state,
+      "play",
+    );
+    this.spatialSelection = new SpatialSelection(
+      editor,
+      (id) => this.state.state.mode === "paused" && this.shapes.isEligible(id),
     );
 
     this.scope = scope;

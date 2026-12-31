@@ -118,7 +118,7 @@ function controls(
   group.add(gesture.proxy, transform.getHelper(), inspectionLight);
   const events = new AbortController();
   const { signal } = events;
-  const selection = new SpatialSelection(view.editor);
+  const selection = new SpatialSelection(view.editor, (id) => view.shapes.isEligible(id));
   const terrain = view.spatial?.terrain;
   let pressed: PointerEvent | undefined;
   let mod = false;
@@ -237,6 +237,7 @@ function controls(
           y,
           add,
           (entity) => view.authorable(entity),
+          view.app,
         ),
       );
     },
@@ -768,7 +769,7 @@ export class SpatialView {
     }
     active.inspectionLight.visible = this.settings.state.mode === "3d" && !lit;
     const [id] = editor.ui.state.selection;
-    const entity = id ? view.entity(id) : undefined;
+    const entity = id && view.shapes.isEligible(id) ? view.entity(id) : undefined;
     const selected = entity !== undefined ? this.roots.get(entity) : undefined;
     if (this.terrain && this.settings.state.mode === "3d") {
       // Batched instances retain their individual mesh as an invisible placement.
@@ -790,7 +791,7 @@ export class SpatialView {
       if (terrainAvailable) this.terrain.draw(active.group);
       else this.terrain.exit();
     }
-    if (selected && id && view.shapes.isEligible(id) && !this.terrain?.enabled) {
+    if (selected && !this.terrain?.enabled) {
       this.outline.box.setFromObject(selected);
       active.group.add(this.outline);
     } else this.outline.removeFromParent();

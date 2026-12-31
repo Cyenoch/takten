@@ -8,6 +8,7 @@ import { Platform, type PlatformApi } from "@takten/platform";
 import { FRAME_ORDER, Render, worldOfCamera, type DebugDraw, type RenderApi } from "@takten/render";
 import { PixiRender } from "@takten/render-pixi";
 import { UiApi } from "@takten/ui";
+import { currentSceneContext, presentationPartId } from "@takten/scene/runtime";
 import {
   compileChanges,
   compilePrefab,
@@ -33,14 +34,14 @@ import { NO_VALUES, poseValues, withPose, type Pose } from "../pose";
 import { collisionOptions, prepareEditDocuments } from "../projectDocuments";
 import { closeEditorScope, openScopedEditor, runEditorPromise } from "../runtime";
 import { Store } from "../store";
-import { entityViewFlags } from "../tree";
+import { entityViewFlags, flagsForFile, type EntityViewFlags } from "../tree";
 import {
   createViewportWheelClassifier,
   normalizeWheelDelta,
   viewportWheelZoomFactor,
   type WheelBehavior,
 } from "../../ui/zoom";
-import { assetResolver, createEditorLiveTablesPlugin } from "./assetResolver";
+import { assetResolver, createEditorLiveTablesPlugin, editModelRequests } from "./assetResolver";
 import type { Box } from "./align";
 import type { EditCamera } from "./camera";
 import { AppDataFiles } from "./dataFiles";
@@ -173,14 +174,16 @@ export class EditView implements Viewport {
     return this.spatial?.planar ?? true;
   }
   authorable(entity: EntityId) {
-    const id = this.entityToDocId.get(entity);
+    const id = this.instance?.stableIds.get(entity);
     return id && this.shapes.isEligible(id) ? id : undefined;
   }
   /** The world as the game's own startup leaves it. */
   private empty!: Uint8Array;
   private instance: SceneInstance | null = null;
+  private readonly waitingModels = new Set<string>();
   private shown: {
     readonly documents: DocumentSet;
+    readonly flags: EntityViewFlags;
     readonly file: string | null;
     readonly lighting: boolean;
     readonly pose: Pose | null;
@@ -235,7 +238,6 @@ export class EditView implements Viewport {
       this.markDirty(false);
     };
   }
-  private entityToDocId = new Map<EntityId, string>();
   /** Corners, in the world, of what the game's own camera shows: where its screen layers are drawn. */
   private gameFrame: readonly Vec2[] = [];
   private screenLayerCache: {
@@ -740,7 +742,7 @@ export class EditView implements Viewport {
     this.render?.setScreenLayerTransform?.(undefined);
     this.render?.setScreenLayersHidden?.(false);
     this.render?.setEntityVisibilityFilter?.(undefined);
-    this.entityToDocId.clear();
+    this.render?.setEntityVisibilityFilter?.(undefined, "presentation");
     this.tool?.active.dispose?.();
     for (const handles of this.handles.values()) handles.dispose?.();
     this.emptyHintEl?.remove();
@@ -819,9 +821,15 @@ export class EditView implements Viewport {
     this.listen(signal);
     const { editor, camera } = this;
     this.render.setEntityVisibilityFilter?.((entity) => {
-      const docId = this.entityToDocId.get(entity);
+      const docId = this.instance?.stableIds.get(entity);
       return docId === undefined || this.shapes.isVisible(docId);
     });
+    this.render.setEntityVisibilityFilter?.((entity) => {
+      const scene = currentSceneContext(this.app)?.instance;
+      if (!scene || scene.file !== this.spawned?.file) return true;
+      const id = presentationPartId(this.app, scene, entity);
+      return id === undefined || this.shapes.isVisible(id);
+    }, "presentation");
     const settle = () => this.markDirty(true);
     const redraw = () => this.markDirty(false);
     this.stopStores = [
@@ -910,11 +918,12 @@ export class EditView implements Viewport {
     const { shown } = this;
     const sameFile = shown?.file === file;
     const sameDocument = sameFile && shown?.documents === documents && shown?.lighting === lighting;
+    const flags = flagsForFile(file);
     // Its values can be from a data file.
     const samePose = shown?.pose === pose && (!pose || shown?.data === data);
-    if (sameDocument && samePose) return;
+    if (sameDocument && samePose && shown?.flags === flags) return;
     this.spatial?.cancel();
-    this.shown = { documents, file, lighting, pose, data };
+    this.shown = { documents, file, lighting, pose, data, flags };
     this.leavePose(sameDocument && pose !== null);
     if (!sameFile) {
       if (shown?.file) this.spatial?.remember(shown.file);
@@ -947,6 +956,9 @@ export class EditView implements Viewport {
       const next = this.editor.validDocument(file);
       if (!sameDocument || this.spawned !== next) {
         this.show(next, documents);
+        this.watchAssets();
+      } else if (this.waitingModels.size && shown?.flags !== flags) {
+        editModelRequests(next, assetResolver(this.editor.project, this.app), this.waitingModels);
         this.watchAssets();
       }
       if (pose) {
@@ -981,7 +993,7 @@ export class EditView implements Viewport {
       documents,
       registry,
       mergedPreview: true,
-      resolveAsset: assetResolver(project, this.app),
+      resolveAsset: editModelRequests(next, assetResolver(project, this.app), this.waitingModels),
     };
     const { instance, spawned } = this;
     const sameEntities =
@@ -993,7 +1005,6 @@ export class EditView implements Viewport {
       try {
         this.instance = patchScene(world, instance, compileChanges(spawned, next, options));
         this.spawned = next;
-        this.syncEntityMap();
         return;
       } catch (error) {
         log.warn("{file} is spawned again because patching failed: {error}", { file, error });
@@ -1005,17 +1016,10 @@ export class EditView implements Viewport {
       const compile = documentKind(file) === "prefab" ? compilePrefab : compileScene;
       this.instance = spawnScene(world, compile(file, options));
       this.spawned = next;
-      this.syncEntityMap();
     } catch (error) {
       this.clear();
       throw error;
     }
-  }
-
-  private syncEntityMap(): void {
-    this.entityToDocId = new Map(
-      [...(this.instance?.entities ?? [])].map(([id, entity]) => [entity, id]),
-    );
   }
 
   private enterPose(pose: Pose): void {
@@ -1045,7 +1049,7 @@ export class EditView implements Viewport {
   /** Also removes what a document that failed halfway has left, and makes the next one use the same slots. */
   private clear(): void {
     this.spatial?.closeDocument();
-    this.entityToDocId.clear();
+    this.waitingModels.clear();
     this.app.world.restore(this.empty);
     this.instance = null;
     this.spawned = null;

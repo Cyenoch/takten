@@ -3,6 +3,9 @@ export const panelsUxText = {
   hierarchy: {
     showEntity: "Show Entity",
     hideEntity: "Hide Entity (Alt+Click to isolate)",
+    soloGroup: "Solo Visibility Group",
+    groupSolo: "Group Solo",
+    exitSolo: "Exit Solo",
     lockEntity: "Lock Entity (disable viewport picking)",
     unlockEntity: "Unlock Entity",
     expandAll: "Expand All",

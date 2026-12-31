@@ -11,6 +11,7 @@ import {
   type ComponentRegistry,
   type JsonValue,
   type ResolvedDocument,
+  type ResolvedEntity,
   type SourceDocument,
 } from "@takten/scene";
 
@@ -34,11 +35,10 @@ export interface EntityRow {
   readonly isContext: boolean;
 }
 
-/** Active solo state on a document so Alt+Click unsolo restores exact prior hidden flags. */
-export interface EntitySoloState {
-  readonly target: string;
-  readonly prevHidden: ReadonlySet<string>;
-}
+/** A branch temporarily replaces manual hiding. A group narrows the existing view. */
+export type EntitySoloState =
+  | { readonly kind: "branch"; readonly target: string; readonly prevHidden: ReadonlySet<string> }
+  | { readonly kind: "group"; readonly target: string; readonly members: ReadonlySet<string> };
 
 /** Editor-only per-file visibility & lock state; strictly transient and never touches ECS world state. */
 export interface EntityViewFlags {
@@ -102,24 +102,26 @@ export function pruneEntityViewFlags(
   };
   const nextHidden = pruneSet(current.hidden);
   const nextLocked = pruneSet(current.locked);
-  const nextPrevHidden = current.solo ? pruneSet(current.solo.prevHidden) : null;
-  const soloTargetMissing = current.solo !== null && !resolved.entities.has(current.solo.target);
-  const resolvedHidden = soloTargetMissing
-    ? (nextPrevHidden ?? current.solo.prevHidden)
-    : (nextHidden ?? current.hidden);
-  const nextSolo = soloTargetMissing
-    ? null
-    : current.solo
-      ? nextPrevHidden
-        ? { ...current.solo, prevHidden: nextPrevHidden }
-        : current.solo
-      : null;
-  if (!nextHidden && !nextLocked && !nextPrevHidden && !soloTargetMissing) return;
-  updateFileFlags(file, () => ({
-    hidden: resolvedHidden,
-    locked: nextLocked ?? current.locked,
-    solo: nextSolo,
-  }));
+  let hidden = nextHidden ?? current.hidden;
+  let solo = current.solo;
+  if (solo?.kind === "branch") {
+    const prior = pruneSet(solo.prevHidden);
+    if (!resolved.entities.has(solo.target)) {
+      hidden = prior ?? solo.prevHidden;
+      solo = null;
+    } else if (prior) solo = { ...solo, prevHidden: prior };
+  } else if (solo) {
+    const members = groupMembers(resolved, solo.target);
+    if (!members.size) solo = null;
+    else if (
+      members.size !== solo.members.size ||
+      Array.from(solo.members).some((id) => !members.has(id))
+    ) {
+      solo = { ...solo, members };
+    }
+  }
+  if (!nextHidden && !nextLocked && solo === current.solo) return;
+  updateFileFlags(file, () => ({ hidden, locked: nextLocked ?? current.locked, solo }));
 }
 
 export interface ViewFlagsLifecycleEditor {
@@ -146,6 +148,7 @@ export function bindDocumentViewFlagsLifecycle(editor: ViewFlagsLifecycleEditor)
 
   let prevFile: string | null = editor.ui.state.file;
   let prevDocs = editor.connection.state.documents;
+  let previous: ResolvedDocument | undefined;
 
   const reconcile = () => {
     const nextFile = editor.ui.state.file;
@@ -163,7 +166,9 @@ export function bindDocumentViewFlagsLifecycle(editor: ViewFlagsLifecycleEditor)
         clearDocumentViewFlags(nextFile);
       } else {
         try {
-          pruneEntityViewFlags(nextFile, editor.sourceDocument(nextFile));
+          const resolved = editor.sourceDocument(nextFile);
+          if (resolved !== previous) pruneEntityViewFlags(nextFile, resolved);
+          previous = resolved;
         } catch (error) {
           if (!(error instanceof DocumentError)) throw error;
         }
@@ -224,8 +229,13 @@ export function isEntityHidden(
   file: string | null,
   resolved: HierarchyFlagContext,
   id: string,
+  live = false,
 ): boolean {
-  return hasHierarchyFlag(flagsForFile(file).hidden, resolved, id);
+  const { hidden, solo } = flagsForFile(file);
+  return (
+    (!live && solo?.kind === "group" && !solo.members.has(id)) ||
+    hasHierarchyFlag(hidden, resolved, id)
+  );
 }
 
 /** True when `id`, any parent ancestor, or its outermost prefab root is locked in the editor. */
@@ -242,8 +252,9 @@ export function isViewportVisible(
   file: string | null,
   resolved: HierarchyFlagContext,
   id: string,
+  live = false,
 ): boolean {
-  return !isEntityHidden(file, resolved, id);
+  return !isEntityHidden(file, resolved, id, live);
 }
 
 /** Common viewport edit eligibility policy: eligible for picking, active outlines, and edit handles when visible and unlocked. */
@@ -251,8 +262,9 @@ export function isViewportEditable(
   file: string | null,
   resolved: HierarchyFlagContext,
   id: string,
+  live = false,
 ): boolean {
-  return !isEntityHidden(file, resolved, id) && !isEntityLocked(file, resolved, id);
+  return !isEntityHidden(file, resolved, id, live) && !isEntityLocked(file, resolved, id);
 }
 
 export function toggleEntityHidden(file: string, id: string): void {
@@ -260,7 +272,7 @@ export function toggleEntityHidden(file: string, id: string): void {
     const hidden = new Set(current.hidden);
     if (hidden.has(id)) hidden.delete(id);
     else hidden.add(id);
-    return { ...current, hidden, solo: null };
+    return { ...current, hidden, solo: current.solo?.kind === "group" ? current.solo : null };
   });
 }
 
@@ -271,7 +283,7 @@ export function setEntityHidden(file: string, ids: readonly string[], hiddenValu
       if (hiddenValue) hidden.add(id);
       else hidden.delete(id);
     }
-    return { ...current, hidden, solo: null };
+    return { ...current, hidden, solo: current.solo?.kind === "group" ? current.solo : null };
   });
 }
 
@@ -295,22 +307,63 @@ export function setEntityLocked(file: string, ids: readonly string[], lockedValu
   });
 }
 
-/**
- * Alt+Click Eye isolate/solo: hides every entity outside `id`'s ancestor/descendant chain while
- * preserving prior manual hidden flags in explicit solo state so Alt+Click again restores them.
- */
+/** Match the per-component precedence of the editor's merged scene. */
+export function previewComponent(entity: ResolvedEntity, name: string) {
+  return entity.presentation?.[name] ?? entity.components[name];
+}
+
+const spatialDrawables = ["Primitive3D", "Model3D", "Terrain3D", "Billboard3D"];
+
+function drawableGroup(entity: ResolvedEntity) {
+  const chunk = previewComponent(entity, "VisibilityRange3D")?.chunk;
+  if (typeof chunk !== "string") return;
+  return spatialDrawables.some((name) => previewComponent(entity, name)) ? chunk : undefined;
+}
+
+/** References in a resolved document already identify the particular prefab occurrence. */
+export function visibilityGroupOf(resolved: Pick<ResolvedDocument, "entities">, id: string) {
+  const entity = resolved.entities.get(id);
+  const group = entity && drawableGroup(entity);
+  return group && resolved.entities.has(group) ? group : undefined;
+}
+
+function groupMembers(resolved: Pick<ResolvedDocument, "entities">, target: string) {
+  const members = new Set<string>();
+  if (resolved.entities.has(target)) {
+    for (const part of resolved.entities.values()) {
+      if (drawableGroup(part) === target) members.add(part.id);
+    }
+  }
+  return members;
+}
+
+export function leaveSolo(file: string) {
+  updateFileFlags(file, (current) => ({
+    ...current,
+    hidden: current.solo?.kind === "branch" ? current.solo.prevHidden : current.hidden,
+    solo: null,
+  }));
+}
+
 export function soloEntityVisibility(
   file: string,
   resolved: Pick<ResolvedDocument, "entities">,
   id: string,
+  kind: EntitySoloState["kind"] = "branch",
 ): void {
   if (!resolved.entities.has(id)) return;
   const current = flagsForFile(file);
-  if (current.solo?.target === id) {
-    const restored = new Set(
-      [...current.solo.prevHidden].filter((otherId) => resolved.entities.has(otherId)),
-    );
-    updateFileFlags(file, (latest) => ({ ...latest, hidden: restored, solo: null }));
+  const target = kind === "group" ? visibilityGroupOf(resolved, id) : id;
+  if (!target) return;
+  if (current.solo?.kind === kind && current.solo.target === target) return leaveSolo(file);
+  const prevHidden = current.solo?.kind === "branch" ? current.solo.prevHidden : current.hidden;
+  if (kind === "group") {
+    const members = groupMembers(resolved, target);
+    updateFileFlags(file, (latest) => ({
+      ...latest,
+      hidden: prevHidden,
+      solo: { kind, target, members },
+    }));
     return;
   }
 
@@ -339,13 +392,10 @@ export function soloEntityVisibility(
     if (keepVisible.has(entity.id)) continue;
     if (entity.parent === null || keepVisible.has(entity.parent)) topOthers.push(entity.id);
   }
-  const originPrevHidden = current.solo
-    ? current.solo.prevHidden
-    : new Set([...current.hidden].filter((otherId) => resolved.entities.has(otherId)));
   updateFileFlags(file, (latest) => ({
     ...latest,
     hidden: new Set<string>(topOthers),
-    solo: { target: id, prevHidden: originPrevHidden },
+    solo: { kind, target, prevHidden },
   }));
 }
 

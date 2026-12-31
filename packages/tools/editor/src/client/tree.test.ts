@@ -1,10 +1,14 @@
 import {
   ComponentRegistry,
+  decodeDocument,
   DocumentError,
+  resolveDocument,
   type ResolvedDocument,
   type ResolvedEntity,
   type SourceDocument,
 } from "@takten/scene";
+import { Primitive3D, VisibilityRange3D } from "@takten/graphics3d";
+import { Transform3D } from "@takten/transform";
 import { afterEach, expect, test } from "bun:test";
 import { Effect, Exit, Scope } from "effect";
 
@@ -37,6 +41,7 @@ import {
   stepShiftSelection,
   toggleEntityHidden,
   toggleSubtreeFolds,
+  visibilityGroupOf,
   visibleRowIdFor,
 } from "./tree";
 
@@ -103,6 +108,104 @@ test("entity search target uses live text instead of stale selection, and error 
 
 afterEach(() => {
   resetAllEntityViewFlags();
+});
+
+test("group solo follows resolved references across branches of just one nested instance", () => {
+  const registry = new ComponentRegistry()
+    .register(Transform3D)
+    .register(Primitive3D)
+    .register(VisibilityRange3D);
+  const file = "scenes/main.scene";
+  const part = { domain: "presentation", Transform3D: {} };
+  const member = (parent: string, chunk: string) => ({
+    ...part,
+    parent,
+    Primitive3D: {},
+    VisibilityRange3D: { chunk },
+  });
+  const room = (group: string) =>
+    decodeDocument(
+      {
+        root: "room",
+        entities: {
+          room: part,
+          other: { ...part, parent: "room" },
+          desk: member("room", group),
+          wall: member("room", "other"),
+          chair: member("wall", "room"),
+        },
+      },
+      "room.prefab",
+      registry,
+    );
+  const documents = new Map([
+    [
+      file,
+      decodeDocument(
+        { entities: { a: { prefab: "house" }, b: { prefab: "house" } } },
+        file,
+        registry,
+      ),
+    ],
+    [
+      "house.prefab",
+      decodeDocument(
+        { root: "floor", entities: { floor: { prefab: "room" } } },
+        "house.prefab",
+        registry,
+      ),
+    ],
+    ["room.prefab", room("room")],
+  ]);
+  const original = JSON.stringify([...documents]);
+  const resolved = resolveDocument(documents, registry, file);
+  expect(resolved.diagnostics).toEqual([]);
+  const chair = "a/floor/chair";
+  const desk = "a/floor/desk";
+  expect(visibilityGroupOf(resolved, chair)).toBe("a/floor/room");
+  expect(visibilityGroupOf(resolved, "a/floor/room")).toBeUndefined();
+  setEntityHidden(file, ["b/floor/desk"], true);
+  setEntityLocked(file, [desk], true);
+  soloEntityVisibility(file, resolved, chair, "group");
+  const visible = (doc: ResolvedDocument) =>
+    [...doc.entities.keys()].filter((id) => isViewportVisible(file, doc, id));
+  expect(visible(resolved)).toEqual([chair, desk]);
+  expect(isViewportVisible(file, resolved, "a/floor/wall", true)).toBe(true);
+  expect(isViewportEditable(file, resolved, chair)).toBe(true);
+  expect(isViewportEditable(file, resolved, desk)).toBe(false);
+  const modified = resolveDocument(
+    new Map(documents).set("room.prefab", room("other")),
+    registry,
+    file,
+    resolved,
+  );
+  pruneEntityViewFlags(file, modified);
+  expect(visible(modified)).toEqual([chair]);
+  pruneEntityViewFlags(file, resolved);
+  expect(visible(resolved)).toEqual([chair, desk]);
+  soloEntityVisibility(file, resolved, "b/floor/chair", "group");
+  expect(visible(resolved)).toEqual(["b/floor/chair"]);
+  soloEntityVisibility(file, resolved, "a/floor/wall");
+  soloEntityVisibility(file, resolved, desk, "group");
+  expect(visible(resolved)).toEqual([chair, desk]);
+  soloEntityVisibility(file, resolved, chair, "group");
+  expect(isViewportVisible(file, resolved, "b/floor/desk")).toBe(false);
+  expect(isViewportVisible(file, resolved, "a/floor/wall")).toBe(true);
+  setEntityHidden(file, ["a/floor/wall"], true);
+  soloEntityVisibility(file, resolved, desk, "group");
+  expect(visible(resolved)).toEqual([desk]);
+  pruneEntityViewFlags(
+    file,
+    doc([
+      [desk, null],
+      ["b/floor/desk", null],
+      ["new", null],
+    ]),
+  );
+  expect(isViewportVisible(file, resolved, "new")).toBe(true);
+  expect(isEntityLocked(file, resolved, desk)).toBe(true);
+  expect(isEntityHidden(file, resolved, "b/floor/desk")).toBe(true);
+  expect(JSON.stringify([...documents])).toBe(original);
 });
 
 test("Shift+ArrowDown then Shift+ArrowUp contracts selection back toward anchor and supports crossing anchor", () => {

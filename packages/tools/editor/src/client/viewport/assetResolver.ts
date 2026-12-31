@@ -1,13 +1,48 @@
 import { Assets, resolveFileAsset } from "@takten/assets";
 import type { DataSet } from "@takten/commands";
 import type { App } from "@takten/core";
-import type { ResolveAsset } from "@takten/scene";
+import type { ResolveAsset, ResolvedDocument } from "@takten/scene";
 import { tablesPlugin, type MainTableSnapshot } from "@takten/tables";
 import { pinText } from "@takten/text";
 
 import type { ContentMeta, EditorContentSnapshot } from "../../contentTypes";
 import type { EditableProject } from "../../project";
 import { buildLiveMainTableState, type LiveMainTableState } from "../contentSnapshot";
+import { flagsForFile, isViewportVisible, previewComponent } from "../tree";
+
+/** Keep real handles for excluded models and start their I/O when any occurrence needs them. */
+export function editModelRequests(
+  document: ResolvedDocument,
+  resolve: ResolveAsset,
+  waiting: Set<string>,
+): ResolveAsset {
+  const { file, entities } = document;
+  const isolated = flagsForFile(file).solo?.kind === "group";
+  if (!isolated && !waiting.size) return resolve;
+  const demand = new Map<string, boolean>();
+  for (const part of entities.values()) {
+    const model = previewComponent(part, "Model3D");
+    if (!model) continue;
+    const visible = isViewportVisible(file, document, part.id);
+    // The renderer requests the exact level itself when a coarse model is present.
+    const base = previewComponent(part, "VisibilityRange3D")?.base;
+    for (const path of [base || model.source, model.skin]) {
+      if (typeof path === "string" && path && !demand.get(path)) demand.set(path, visible);
+    }
+  }
+  for (const path of waiting) {
+    const needed = demand.get(path);
+    if (needed) resolve("model3d", path);
+    if (needed !== false) waiting.delete(path);
+  }
+  return (kind, path, deferred) => {
+    if (kind === "model3d" && !deferred && demand.get(path) === false) {
+      waiting.add(path);
+      return resolve(kind, path, true);
+    }
+    return resolve(kind, path, deferred);
+  };
+}
 
 export interface EditorLiveTablesSource {
   readonly contentSnapshot?: { readonly state: EditorContentSnapshot };
