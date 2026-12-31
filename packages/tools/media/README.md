@@ -411,3 +411,38 @@ It is off unless a project lists images, because both files have to ship. It sav
 The mp3 code is compiled from LAME and mpg123 (LGPL). It runs in the tools only and is in no game.
 
 The test font is a subset of ZCOOL KuaiLe, under the Open Font License in `tests/fixtures/OFL.txt`.
+
+### Directional sprites
+
+Use `takten motion bake request.json`, MCP `motion.bake` or Animate → Review. Register `@takten/media/models` and the Sprite authoring components. Use a stable action ID from `motion.inspect`. A model alone excludes equipment. To resolve prefab overrides and the reviewed socket chain add `"placement":{"file":"scenes/owl.scene","actor":"owl","attachments":["hat/item"]}` alongside the asset-relative model.
+
+```json
+{
+  "model": "owl.voxel",
+  "name": "owl",
+  "recipe": {
+    "actions": [{ "id": "cheer", "samples": 18, "loop": true }],
+    "headings": [0, 45, 90, 135, 180, 225, 270, 315],
+    "width": 128,
+    "height": 96,
+    "padding": 2,
+    "camera": "front"
+  }
+}
+```
+
+For a static model with no takes, use `{"id":"rest","samples":1,"loop":true}`. This creates a one-second hold per heading. Positive degrees turn +Z toward +X about +Y. Zero keeps the model or placement facing. The optional model-local `pivot` defaults to the origin, including the source grid pivot for voxels. One orthographic projection fits the entire ordered set with `padding` plus optional `outline` reserved in pixels on every edge. Copy `frame.anchor` (pixels from the top left) and `frame.pixelsPerMeter` into `recipe.lock` to compare edits at a fixed scale. The generated clip sets normalized Sprite anchors.
+
+Loops exclude the terminal sample. For a one-shot use `"loop":false,"terminalHold":0.1` to include both endpoints and hold the final image for 0.1 seconds. Set `stepRate` to the game rate (default 60). The animation compiler rounds cumulative boundaries to thousandths of a step. The 0.6 s Cheer example spans 36,000 ticks with 2,000 ticks per image. Optional action `rootMotion` uses the gameplay node and extraction axes, leaving applied movement to the actor.
+
+Set `start` to the zero-based frame in action → heading → time order and `limit` to 1–4. Continue with `cursor: nextCursor`. A single request fits all frames before drawing the requested range. `budget` can lower the pixel, geometry work and output byte limits. To export from any client repeat the preview request with its `expectedRevision` and `publish: {candidateHash, previous}` (use null for the first generation). Keep the resulting `sprite-bakes/<name>.spritebake` in the project. It contains the recipe, source and pixel digests, frame mapping, PNGs and ordinary clips. The normal build imports paths such as `sprites/owl/0-0.clip.json` and `sprites/owl/0-0/0.png` through the animation compiler and atlas. Keep the private cache out of version control.
+
+Each action accepts `contacts` such as `[{"socket":"heel","support":"floor","from":0,"to":9,"axis":[1,0,0],"trialTravel":6,"tolerance":0.01,"condition":"straight"}]`. Indices are inclusive. On a loop, 16–1 covers the last two and first two samples of an 18-image cycle. Use separate intervals for heel, toe and overlapping feet. The support normal defaults to +Y. Distance and signed height are in model meters, time in unwrapped seconds, projected displacement in unrounded pixels. Supply `motion` in interval order with column-major 4×4 `actor` and `supportMatrix` transforms for applied movement, plus optional `occluded`. Otherwise the trial translates along the support-plane axis. `contactPage: {index:0,start:0}` returns up to 32 observations for the selected heading.
+
+The travel suggestion subtracts the median pairwise along-axis slope per cycle from trial travel. Four distinct times, a strict majority within tolerance (meters per cycle), straight uninterrupted travel and agreement between simultaneous supports are required. Raw peaks include isolated misses. The residual removes only the fitted trend. At 2.451 px/m, a 14.25 m stride tested at 6 m misses by 10.11 px at sample 9 of 18. A single 1.5 m miss at sample 7 is 3.68 px even when travel is correct.
+
+#### Inspect held sprites in play
+
+In a Web development build opened with `?debug`, call `engineDevice.attach("stride")` before the action. Save the JSON string returned by `engineDevice.stop()` as a project-relative file such as `captures/walk.trace`. For an instrumented mini-game use the same capture controls. Select the world and entity in `frames[].sprites`. Capture records regular Pixi sprites on the main view, including both material paths. Each sample includes the submitted transform, logical anchor, trim rectangle and camera when available. Shader-specific displacement inside a draw is outside this measurement. The trace names the exact accepted file digests used by the run. A changed or missing generation prevents comparison.
+
+Repeat the accepted bake request with the heading selected by `start` and add `"replay":{"file":"captures/walk.trace","world":"game","entity":65537,"support":"fixed","contact":0}`. For a moving platform replace `"fixed"` with `{"world":"game","entity":65538}`. Use the actual IDs in the trace. The contact index selects one confirmed interval. Review `atChanges` for changes of held image and `displayed` for every submitted frame. Values measure displacement in support coordinates. Each observation includes its step, display timestamp, world contact and, where available, reconstructed packed and screen coordinates. `delivery` isolates an atlas origin offset in logical pixels. `missing` reports unavailable evidence, including gaps, corrected predictions, other actions and times outside the plant. Pass `next` as `replay.start` to read the next 32 rows. A screen coordinate is a projection of the recorded submission. Visibility after occlusion requires checking the image.

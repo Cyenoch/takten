@@ -12,6 +12,7 @@ import {
   devRenderer,
   editorAuthoringSource,
   hashCode,
+  isSpriteManifest,
   loadAuthoring,
   managedLocaleFiles,
   resolveCodeSubpackages,
@@ -1186,7 +1187,7 @@ export const mountEditorPage = ({
       const folder = assetsFolder(project);
       const { documents } = session;
       const isAsset = (path: string) =>
-        `${path}/`.startsWith(folder) && !documents.isDocument(path);
+        isSpriteManifest(path) || (`${path}/`.startsWith(folder) && !documents.isDocument(path));
       const prevAssets = assets;
       const hasAsset = [...projectPaths].some((path) => path === "" || isAsset(path));
       if (projectPaths.size > 0) await publishAssets(hasAsset);

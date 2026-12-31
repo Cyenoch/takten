@@ -316,6 +316,14 @@ export class SessionHub {
         });
       }
       switch (request.type) {
+        case "publishSprites": {
+          const receipt = await documents.publishSprites(
+            request,
+            AbortSignal.any([this.lifetime.signal, lifetime.signal]),
+          );
+          this.broadcastStatus();
+          return receipt;
+        }
         case "publishBake":
           return documents.publishBake(
             request.input,

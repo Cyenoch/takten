@@ -132,6 +132,7 @@ export const styles = stylex.create({
     gridTemplateColumns: "repeat(auto-fit, minmax(60px, 1fr))",
     gap: space.s,
   },
+  plant: { display: "grid", gridTemplateColumns: "minmax(0,1fr)", gap: space.s, minWidth: 0 },
   stage: {
     position: "relative",
     minWidth: 0,

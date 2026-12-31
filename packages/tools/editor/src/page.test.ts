@@ -2127,6 +2127,83 @@ test("editor startup isolates runtime throws during plugins/editor module evalua
   }
 });
 
+test("republishing a sprite set refreshes the same logical paths during an unsaved edit", async () => {
+  const dir = join(root, "sprite-publication");
+  const files = {
+    ...FILES,
+    "takten.json": JSON.stringify({ name: "sprites", plugins: [{ use: "@takten/media/models" }] }),
+    "src/authoring.ts":
+      FILES["src/authoring.ts"] +
+      'import {authoring as camera} from "@takten/camera/authoring"; import {authoring as graphics} from "@takten/graphics3d/authoring"; registry.use(camera, graphics);',
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(dir, path), text);
+  for (const path of ["assets/owl.voxel", "motions/owl.motion3d.json"]) {
+    await Bun.write(
+      join(dir, path),
+      Bun.file(join(import.meta.dir, "../../cli/tests/fixtures/motion", path.split("/")[1]!)),
+    );
+  }
+  const env = await createEditorTestHost(dir);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  const { origin } = new URL(url);
+  const { client, close } = await env.openSession();
+  const bake = async (input: object) => {
+    const reply = await fetch(origin + "/api/models/motion/bake", {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        Authorization: "Bearer " + token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    });
+    if (!reply.ok) throw new Error(await reply.text());
+    return (await reply.json()) as {
+      revision: string;
+      candidateHash: string;
+      previous: string | null;
+      frames: { texture: string }[];
+    };
+  };
+  try {
+    const file = "scenes/main.scene";
+    await client.run("entity.create", { file, entity: "pending" });
+    const pngs: Uint8Array[] = [];
+    for (const heading of [0, 90]) {
+      const request = {
+        model: "owl.voxel",
+        name: "owl",
+        recipe: {
+          actions: [{ id: "cheer", samples: 2, loop: true }],
+          headings: [heading],
+          width: 128,
+          height: 96,
+          padding: 2,
+          camera: "front",
+        },
+      };
+      const { revision, candidateHash, previous, frames } = await bake(request);
+      const before = client.state.assets;
+      const path = frames[0]!.texture;
+      expect(path).toBe("sprites/owl/0-0/0.png");
+      await bake({ ...request, expectedRevision: revision, publish: { candidateHash, previous } });
+      const deadline = Date.now() + 5000;
+      while (client.state.assets === before && Date.now() < deadline) await Bun.sleep(10);
+      expect(client.state.assets).not.toBe(before);
+      expect(client.state.assets).toContain(path);
+      expect(client.state.status.unsaved).toContain(file);
+      const image = await fetch(origin + "/assets/" + path);
+      expect(image.status).toBe(200);
+      pngs.push(new Uint8Array(await image.arrayBuffer()));
+    }
+    expect(pngs[1]).not.toEqual(pngs[0]);
+  } finally {
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
 test("Assets previews material PNGs while Play reads their imported texels", async () => {
   const dir = join(root, "material-previews");
   for (const [path, text] of Object.entries({ ...FILES, "takten.json": '{"name":"materials"}' }))

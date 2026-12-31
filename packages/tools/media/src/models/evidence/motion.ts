@@ -1,9 +1,9 @@
-import { NodeIO, type Primitive } from "@gltf-transform/core";
+import type { Primitive, Root } from "@gltf-transform/core";
 import { sampleMotion, type MotionDocument, type MotionVector } from "@takten/animation/motion";
-import type { Affine3D } from "@takten/math";
+import { affine3D, type Affine3D } from "@takten/math";
 import { instances, positions, skinPose, type TextureCache } from "../gltfGeometry";
-import { inspectMotion } from "../motion";
-import { extensions } from "../profile";
+import { openMotion, type MotionInspection } from "../motion";
+import type { MotionPose } from "@takten/animation/motion";
 import { fitFrame, tileSize } from "./frame";
 import { sheet } from "./image";
 import type { MotionStripOptions } from "./index";
@@ -11,16 +11,12 @@ import { rasterize, readPaint, type Draw } from "./raster";
 
 function frontFace(m: Affine3D, doubleSided: boolean): Draw["frontFace"] {
   if (doubleSided) return "both";
-  // Use the composed basis, including any reflection inherited from a parent.
-  const determinant =
-    m.m00 * (m.m11 * m.m22 - m.m12 * m.m21) +
-    m.m01 * (m.m12 * m.m20 - m.m10 * m.m22) +
-    m.m02 * (m.m10 * m.m21 - m.m11 * m.m20);
+  const determinant = affine3D.determinant(m);
   return determinant < 0 ? "cw" : "ccw";
 }
 
 async function sampleRow(glb: Uint8Array, clip: string, { times, scene }: MotionStripOptions) {
-  const inspection = await inspectMotion(glb, "motion.glb");
+  const { inspection, document } = await openMotion(glb, "motion.glb");
   const take = inspection.clips[clip];
   if (!take)
     throw new Error(`clip: unknown "${clip}", choose ${Object.keys(inspection.clips).join(", ")}`);
@@ -37,13 +33,7 @@ async function sampleRow(glb: Uint8Array, clip: string, { times, scene }: Motion
     clips: inspection.clips,
     sockets: {},
   };
-  const root = (await new NodeIO().registerExtensions(extensions).readBinary(glb)).getRoot();
-  const nodes = root.listNodes();
-  const names = new Map(
-    Object.entries(inspection.targets).map(([id, target]) => [nodes[target.index]!, id]),
-  );
-  const paints = new Map<Primitive, Draw["paint"]>();
-  const textures: TextureCache = new Map();
+  const draw = motionGeometry(document.getRoot(), inspection);
   const frames: Draw[][] = [];
   let remaining = 4_194_304;
   for (const time of times) {
@@ -51,23 +41,47 @@ async function sampleRow(glb: Uint8Array, clip: string, { times, scene }: Motion
     // every sample can cross a STEP boundary when approaching it from the left.
     const end = take.duration;
     const pose = sampleMotion(doc, clip, time > end && Math.fround(time) === end ? end : time);
+    frames.push(
+      await draw(pose, selected, (amount) => {
+        remaining -= amount;
+        if (remaining < 0)
+          throw new Error(
+            "motion strip: geometry exceeds 4,194,304 vertex or index samples per row",
+          );
+      }),
+    );
+  }
+  return { frames, scene: selected, clip, digest: inspection.digest };
+}
+
+export function motionGeometry(root: Root, inspection: MotionInspection) {
+  const nodes = root.listNodes();
+  const names = new Map(
+    Object.entries(inspection.targets).map(([id, target]) => [nodes[target.index]!, id]),
+  );
+  const paints = new Map<Primitive, Draw["paint"]>();
+  const textures: TextureCache = new Map();
+  return async (
+    pose: MotionPose,
+    selected: string,
+    charge: (count: number) => void,
+    basis?: Affine3D,
+  ) => {
+    const worldOf = (id: string) =>
+      basis ? affine3D.multiply(affine3D.identity(), basis, pose.world[id]!) : pose.world[id]!;
     const draws: Draw[] = [];
     for (const [node, id] of names) {
       const mesh = node.getMesh();
       if (!mesh || !inspection.targets[id]!.scenes.includes(selected)) continue;
-      const skin = skinPose(node, (joint) => pose.world[names.get(joint)!]!);
+      const skin = skinPose(node, (joint) => worldOf(names.get(joint)!));
       for (const primitive of mesh.listPrimitives()) {
         if (!paints.has(primitive)) paints.set(primitive, await readPaint(primitive, textures));
         const paint = paints.get(primitive)!;
         const doubleSided = primitive.getMaterial()?.getDoubleSided() ?? false;
         const indices = primitive.getIndices();
         const count = primitive.getAttribute("POSITION")!.getCount();
-        for (const world of instances(node, pose.world[id]!)) {
-          remaining -= Math.max(count, indices?.getCount() ?? 0);
-          if (remaining < 0)
-            throw new Error(
-              "motion strip: geometry exceeds 4,194,304 vertex or index samples per row",
-            );
+        for (const world of instances(node, worldOf(id))) {
+          charge(Math.max(count, indices?.getCount() ?? 0));
           draws.push({
             points: positions(primitive, world, skin, pose.local[id]!.weights),
             frontFace: frontFace(world, doubleSided),
@@ -77,9 +91,8 @@ async function sampleRow(glb: Uint8Array, clip: string, { times, scene }: Motion
         }
       }
     }
-    frames.push(draws);
-  }
-  return { frames, scene: selected, clip, digest: inspection.digest };
+    return draws;
+  };
 }
 
 /** The same orthographic projection fits every posed vertex in both rows. */

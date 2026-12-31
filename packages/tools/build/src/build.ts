@@ -107,6 +107,12 @@ import {
   type StagedBundleArtifact,
 } from "./roomContainer";
 import { sceneDataPath } from "./runtime/sceneData";
+import {
+  isSpriteManifest,
+  pinSpriteInputs,
+  prepareSprites,
+  spriteDigests,
+} from "./spriteGeneration";
 import { compileScenes, compileServerDocuments } from "./scenes";
 import { compileProjectShaders, isManagedShaderFile, type CompiledProjectShaders } from "./shaders";
 import { resolveCodeSubpackages, runtimeSubpackage } from "./subpackages";
@@ -781,6 +787,7 @@ const createBuildService = (
         validateAssets: false,
       });
       await runImports(project, mode, onRefused, recordImport);
+      await prepareSprites(project);
       if (tables) {
         tables = finalizeProjectTablesAssets(project, tables, {
           ...contracts,
@@ -939,7 +946,7 @@ const createBuildService = (
     }, Effect.scoped);
 
     const generateUnlocked = (
-      project: Project,
+      opened: Project,
       onRefused?: OnRefused,
       target: Target | "dev" = "dev",
     ): Effect.Effect<
@@ -950,6 +957,10 @@ const createBuildService = (
       unknown
     > =>
       Effect.gen(function* () {
+        const project = yield* Effect.try({
+          try: () => pinSpriteInputs(opened),
+          catch: (cause) => cause,
+        });
         const generation = target === "dev" ? yield* beginGeneration(project) : undefined;
         const {
           i18n,
@@ -1113,6 +1124,12 @@ const createBuildService = (
           engineFiles.push(file);
           return;
         }
+        if (isSpriteManifest(file)) {
+          inputs.add("assetPaths");
+          inputs.add("assetContent");
+          inputs.add("documents");
+          return;
+        }
         if (file === "takten.json") {
           inputs.add("migrations");
           inputs.add("shaders");
@@ -1202,7 +1219,11 @@ const createBuildService = (
       recordImport?: RecordImport,
     ): Effect.Effect<StagedBuild<T>, unknown> =>
       Effect.gen(function* () {
-        const project = yield* currentProject();
+        const opened = yield* currentProject();
+        const project = yield* Effect.try({
+          try: () => pinSpriteInputs(opened),
+          catch: (cause) => cause,
+        });
         if (deviceFrames && (release || !isMiniGameTarget(target)))
           return yield* Effect.fail(
             new Error("[trace] device frames require a development mini-game package"),
@@ -1486,6 +1507,7 @@ const createBuildService = (
                 )?.contentHashFrom(project.config.startScene);
                 if (!contentHash) throw new Error("[trace] missing project content identity");
                 deviceContent = {
+                  ...spriteDigests(batchModels?.sprites),
                   contentHash,
                   codeHash: (await hashCode(project, new Map(), batchModMap)).hash,
                   revision: savedBuildInputs(project).receipt.revision,
@@ -1859,7 +1881,11 @@ const createBuildService = (
       ensureTypes: (onRefused, requested = ALL_TYPE_TARGETS, onWritten, onDocumentProblems) =>
         Effect.gen(function* () {
           if (requested.size === 0) return [];
-          const project = yield* currentProject();
+          const opened = yield* currentProject();
+          const project = yield* Effect.try({
+            try: () => pinSpriteInputs(opened),
+            catch: (cause) => cause,
+          });
           return yield* withSharedEffect(
             Effect.gen(function* () {
               const targets = linkedTargets(project, requested);

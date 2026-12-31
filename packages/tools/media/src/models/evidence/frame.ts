@@ -6,7 +6,7 @@ export const modelViews = ["front", "side", "top", "back", "left", "bottom", "is
 const diagonal = 1 / Math.sqrt(3),
   u = 1 / Math.sqrt(2),
   v = 1 / Math.sqrt(6);
-const bases: Record<ModelView, readonly [Vector, Vector, Vector]> = {
+export const bases: Record<ModelView, readonly [Vector, Vector, Vector]> = {
   front: [
     [1, 0, 0],
     [0, 1, 0],

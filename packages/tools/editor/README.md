@@ -369,6 +369,10 @@ Select a joint, move the playhead and adjust a local transform under **Pose**. *
 
 **Game** links a take to a game clip or state machine and previews its parameters. The [runtime guide](../../features/animation/README.md#game-clips-for-3d-models) describes masks, cues, root movement and fixed-step playback.
 
+In **Review**, choose **Sprite** for the game-size image or **Source** for the same pose rendered at twice the resolution. Choose the heading, integer zoom and background. **Placement** includes the listed attachments. **Lock framing** holds the scale and pivot across edits. **Publish** writes the full eight-direction set for this take. Use **Previous** at the same sample to compare with the accepted image. The [media guide](../media/README.md#directional-sprites) describes the generated paths and timing.
+
+Use **Add plant** for each supporting socket. Enter the support name and inclusive sample range, then inspect the peak on the timeline. For a straight stride along +X, enter the trial distance per cycle in meters and confirm **Steady +X**. Choose the peak to select the socket target and its ancestors. Adjust the pose and choose **Key pose** to accept. Return to **Review** to compare at the same time or choose **Undo**. Use **?** for the sampling conventions and Escape to return focus. Leave contacts empty for props and airborne actions.
+
 #### 3D physics
 
 Register `physics3dAuthoring(geometry)` from `@takten/physics3d/authoring` with the same catalog as the game. Choose a physics preset or select a collider in the hierarchy. Its marker works even without a mesh. **Body** selects the owning rigid body.

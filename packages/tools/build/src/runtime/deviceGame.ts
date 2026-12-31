@@ -47,6 +47,7 @@ export const startDeviceGame = Effect.fn("Dev.miniGame")(function* (
       launch,
       buildId,
       revision: hashes.revision,
+      ...(hashes.spriteGenerations && { spriteGenerations: hashes.spriteGenerations }),
       host: platform.name,
       now: () => platform.clock.now(),
       recording: () => recorder.recording(),

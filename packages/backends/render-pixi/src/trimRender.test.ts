@@ -288,6 +288,17 @@ test("ShadedSprite and MeshNode emit trimmed quad geometry with logical untrimme
     expect(shadedSprite).toBeDefined();
     expect(customMesh).toBeDefined();
 
+    const recorded = new Set<number>();
+    drawList.visitDrawnSprites(({ entity, texture, anchor, trim, matrix }) => {
+      recorded.add(entity);
+      expect(texture).toBe(1);
+      expect(anchor).toEqual([32, 24]);
+      expect(trim).toEqual([10, 14, 20, 12]);
+      expect(matrix).toMatchObject({ a: -2, d: 2, tx: 100, ty: 200 });
+      return true;
+    });
+    expect(recorded).toEqual(new Set([eBatched, eMesh]));
+
     // 1) Verify MeshNode (over-16-float path) positions shrunk to trimmed rect & UVs in logical [0..1]
     const meshPos = Array.from(customMesh.geometry.positions);
     const meshUvs = Array.from(customMesh.geometry.uvs);
@@ -419,6 +430,21 @@ test("SpriteSync outlines, afterimages, NormalPass, and slices fallback handle t
     sliceSync.update(1);
     drawList.finish();
 
+    const submitted: unknown[] = [];
+    drawList.visitDrawnSprites((sprite) => {
+      submitted.push(sprite);
+      return true;
+    });
+    expect(submitted).toContainEqual(
+      expect.objectContaining({
+        entity: eSprite,
+        world: "game",
+        texture: 1,
+        anchor: [32, 24],
+        trim: [10, 14, 20, 12],
+        matrix: expect.objectContaining({ tx: 50, ty: 60 }),
+      }),
+    );
     expect(normalPass.prepare([0])).toBe(true);
     const meshes = containers
       .flatMap((c) => c.children)

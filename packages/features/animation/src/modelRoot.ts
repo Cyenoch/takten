@@ -189,24 +189,9 @@ export class ModelRoot {
 
   strip(pose: PoseHierarchy): void {
     const node = pose.byIndex.get(this.root.index)!;
-    const { x, y, z, yaw } = this.policy;
     for (const at of this.chain) pose.byIndex.get(at.index)!.compose();
     const matrix = node.global;
-    if (yaw) {
-      const angle = this.initialYaw - heading(matrix, this.location);
-      const c = detCos(angle);
-      const s = detSin(angle);
-      const { m00, m01, m02, m20, m21, m22 } = matrix;
-      matrix.m00 = c * m00 + s * m20;
-      matrix.m01 = c * m01 + s * m21;
-      matrix.m02 = c * m02 + s * m22;
-      matrix.m20 = c * m20 - s * m00;
-      matrix.m21 = c * m21 - s * m01;
-      matrix.m22 = c * m22 - s * m02;
-    }
-    if (x) matrix.m03 = this.initial.m03;
-    if (y) matrix.m13 = this.initial.m13;
-    if (z) matrix.m23 = this.initial.m23;
+    stripRoot(matrix, this.initial, this.policy, this.location, this.initialYaw);
     if (node.parent)
       affine3D.multiply(matrix, affine3D.invert(this.scratch, node.parent.global), matrix);
     Object.assign(node.local, affine3D.decompose(matrix));
@@ -244,4 +229,29 @@ export class ModelRoot {
     }
     return out;
   }
+}
+
+/** Apply the playback extraction convention to an evaluated model-space transform. */
+export function stripRoot(
+  matrix: Affine3D,
+  initial: Affine3D,
+  { x, y, z, yaw }: NonNullable<ModelBindingData["rootMotion"]>,
+  location: string,
+  initialYaw = yaw ? heading(initial, location) : 0,
+) {
+  if (yaw) {
+    const angle = initialYaw - heading(matrix, location);
+    const c = detCos(angle);
+    const s = detSin(angle);
+    const { m00, m01, m02, m20, m21, m22 } = matrix;
+    matrix.m00 = c * m00 + s * m20;
+    matrix.m01 = c * m01 + s * m21;
+    matrix.m02 = c * m02 + s * m22;
+    matrix.m20 = c * m20 - s * m00;
+    matrix.m21 = c * m21 - s * m01;
+    matrix.m22 = c * m22 - s * m02;
+  }
+  if (x) matrix.m03 = initial.m03;
+  if (y) matrix.m13 = initial.m13;
+  if (z) matrix.m23 = initial.m23;
 }

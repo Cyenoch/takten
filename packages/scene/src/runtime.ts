@@ -9,6 +9,7 @@ export {
   presentationPart,
   presentationPartId,
   presentationTransform3D,
+  authoredTransform3D,
   sceneEntitiesFor,
   type SceneBinding,
   type SceneEntities,

@@ -47,9 +47,18 @@ export interface SceneBinding {
 
 /** Authored world transform at a presentation table index, before the display World exists. */
 export function presentationTransform3D(scene: SceneData, index: number): Affine3D {
-  let plan = scene.presentation;
+  const plan = scene.presentation;
   if (!plan?.entities[index])
     throw new Error(`[scene] ${scene.file}: no presentation part ${index}`);
+  return authoredTransform3D(scene, index, plan);
+}
+
+/** Authored world transform, with the same defaults and parent order as spatial spawning. */
+export function authoredTransform3D(
+  scene: SceneData,
+  index: number,
+  plan?: SceneData["presentation"],
+): Affine3D {
   const chain: Pose3D[] = [];
   for (let at = index; at >= 0;) {
     const link = plan?.links[at];

@@ -5,6 +5,7 @@ import { Schema } from "effect";
 /** Identifies what a recording was made with. */
 export interface RunHashes {
   readonly revision?: string;
+  readonly spriteGenerations?: Readonly<Record<string, string>>;
   readonly contentHash: string;
   readonly codeHash: string;
 }

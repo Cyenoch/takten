@@ -125,7 +125,8 @@ export const runModelTool = Effect.fn("Models.run")(
         const { expectedRevision } = request.args;
         const snapshot = await client.request({
           type: "snapshot",
-          ...(expectedRevision && { expectedRevision }),
+          ...(expectedRevision &&
+            !(request.name === "motion.bake" && request.args.publish) && { expectedRevision }),
         });
         const { revision, source } = snapshot;
         if (
@@ -168,17 +169,26 @@ export const runModelTool = Effect.fn("Models.run")(
         const selection = await selectModel(root, client, snapshot, request, signal);
         signal.throwIfAborted();
         const report =
-          request.name === "voxel.inspect" ||
-          request.name === "voxel.preview" ||
-          request.name === "voxel.export"
-            ? await (await import("./voxel")).voxelReport(selection, request)
-            : await (
-                await import("./motion")
-              ).motionReport(
+          request.name === "motion.bake"
+            ? await (
+                await import("./sprites")
+              ).bakeSprites(
                 selection,
-                request,
+                request.args,
                 authoring ?? (await loadAuthoring(project, modules)),
-              );
+                client,
+              )
+            : request.name === "voxel.inspect" ||
+                request.name === "voxel.preview" ||
+                request.name === "voxel.export"
+              ? await (await import("./voxel")).voxelReport(selection, request)
+              : await (
+                  await import("./motion")
+                ).motionReport(
+                  selection,
+                  request,
+                  authoring ?? (await loadAuthoring(project, modules)),
+                );
         const result = {
           ...identity(selection),
           ...report.result,

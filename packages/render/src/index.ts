@@ -74,7 +74,7 @@ export {
   type BatchStats,
   type ViewCost,
 } from "./diagnostics";
-export type { DrawnPart } from "./drawnPart";
+export type { DrawnPart, DrawnSprite } from "./drawnPart";
 export {
   DepthOfField,
   bloomLevels,

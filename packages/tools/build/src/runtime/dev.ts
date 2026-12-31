@@ -99,6 +99,7 @@ export const runDev = Effect.fn("Dev.run")(function* (
           app,
           launch,
           revision: hashes.revision,
+          ...(hashes.spriteGenerations && { spriteGenerations: hashes.spriteGenerations }),
           host: platform.name,
           now: () => platform.clock.now(),
           recording: () => recorder.recording(),

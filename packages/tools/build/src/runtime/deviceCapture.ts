@@ -14,6 +14,7 @@ import {
 import { utf8ByteLength } from "@takten/ecs";
 import {
   Render,
+  showsLayer,
   isCanvasTextureHandle,
   isPortraitTextureHandle,
   type FrameDiagnosticHandle,
@@ -92,6 +93,7 @@ export interface CaptureSource {
   readonly launch: SceneLaunch;
   readonly host: string;
   readonly revision?: string;
+  readonly spriteGenerations?: Readonly<Record<string, string>>;
   readonly buildId?: string;
   readonly now: () => number;
   readonly recording: () => Recording;
@@ -227,7 +229,38 @@ export function startDeviceCapture(
     ].slice(0, limits.details);
     if (stats.uploadBytes > uploads.reduce((sum, entry) => sum + entry.bytes, 0))
       missing.push("unattributed upload bytes");
+    const sprites: NonNullable<DeviceFrame["sprites"]>[number][] = [];
+    const supports: typeof sprites = [];
+    const main = render.views.find((view) => view.kind === "2d");
+    if (source.spriteGenerations && assets && row.presents)
+      render.visitDrawnSprites?.(({ entity, world, texture, matrix, anchor, trim, layer }) => {
+        if (isCanvasTextureHandle(texture) || isPortraitTextureHandle(texture)) return true;
+        const path = assets.nameOf(texture);
+        if (!path || path.length > 512) return true;
+        const baked = path.startsWith("sprites/");
+        if (!baked && supports.length === limits.details) return true;
+        if (sprites.length === limits.details) {
+          missing.push("sprite detail limit");
+          return false;
+        }
+        const camera =
+          main && showsLayer(main, layer) && render.layers.defs[layer]?.space !== "screen"
+            ? main
+            : undefined;
+        (baked ? sprites : supports).push({
+          entity,
+          world,
+          texture: path,
+          matrix,
+          anchor,
+          ...(trim && { trim }),
+          ...(camera && { camera: { ...camera.matrix }, view: camera.camera }),
+        });
+        return true;
+      });
+    if (sprites.length) sprites.push(...supports.slice(0, limits.details - sprites.length));
     const sample: DeviceFrame = {
+      ...(sprites.length && { sprites }),
       frame,
       generation: row.deviceGeneration,
       epoch,
@@ -320,6 +353,7 @@ export function startDeviceCapture(
       version: 1,
       run,
       revision: source.revision,
+      ...(source.spriteGenerations && { spriteGenerations: source.spriteGenerations }),
       buildId: source.buildId,
       host,
       backend,

@@ -20,7 +20,10 @@ import { gameUsers, inspectRig, motionSource, supplied, validateUsers } from "./
 import { measurePoses } from "./samples";
 import { overlapProbe } from "./overlap";
 
-type MotionRequest = Extract<ModelRequest, { name: `motion.${string}` }>;
+type MotionRequest = Extract<
+  ModelRequest,
+  { name: "motion.inspect" | "motion.preview" | "motion.export" }
+>;
 function trackChanges(before: MotionDocument | undefined, after: MotionDocument, clip: string) {
   const left = before?.clips[clip]?.tracks ?? [];
   const right = after.clips[clip]!.tracks;
@@ -79,7 +82,7 @@ function editEvidence(selection: Selection, args: Args<"motion.preview">) {
   return { controls, guards: { contacts } };
 }
 
-function remap(
+export function remap(
   source: MotionDocument,
   inspection: MotionInspection,
   targets?: Record<string, number>,

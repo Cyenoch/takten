@@ -346,6 +346,7 @@ export const play = Effect.fn("Dev.play")(function* (
         app,
         launch: opened.launch,
         revision: hashes.revision,
+        ...(hashes.spriteGenerations && { spriteGenerations: hashes.spriteGenerations }),
         host: "web",
         now,
         recording: () => opened.recordedInputs(),

@@ -35,7 +35,7 @@ export {
 export { machineTypes } from "./machineTypes";
 export { resolveLayerBlend } from "./layerPlan";
 export { loadMachine, chooseTransition, Leaves, advanceFading } from "./machine";
-export { eachCue } from "./time";
+export { eachCue, toTicks, TICKS_PER_STEP } from "./time";
 export { deleteStates, renameParameter, renameState } from "./machineEdit";
 export {
   CLIP_SUFFIX,

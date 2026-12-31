@@ -45,6 +45,16 @@ export interface DeviceFrame {
     readonly draws: number;
     readonly material?: string;
   }[];
+  readonly sprites?: readonly {
+    readonly entity: number;
+    readonly world: "game" | "presentation";
+    readonly texture: string;
+    readonly matrix: Readonly<import("@takten/math").Mat2d>;
+    readonly anchor: readonly [number, number];
+    readonly trim?: readonly [number, number, number, number];
+    readonly camera?: Readonly<import("@takten/math").Mat2d>;
+    readonly view?: number;
+  }[];
   readonly splits: readonly {
     readonly passId: string;
     readonly drawIndex: number;
@@ -83,6 +93,7 @@ export interface DeviceTrace {
   readonly dpr: number;
   readonly buildId?: string;
   readonly revision?: string;
+  readonly spriteGenerations?: Readonly<Record<string, string>>;
   readonly codeHash: string;
   readonly contentHash: string;
   readonly layoutHash: string;

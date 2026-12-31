@@ -71,7 +71,7 @@ export * from "./precipitation";
 export * from "./weatherTracks";
 export { CutawayFoci } from "./cutaway";
 export { OutlineSelection3D, type OutlineStyle3D } from "./outlines";
-export { sampleModelAnimation3D, type ModelSample3D } from "./playback";
+export { modelClipTime, sampleModelAnimation3D, type ModelSample3D } from "./playback";
 
 const fields = new WeakMap<App, Map<string, Heightfield3D>>();
 /** Look up an optional survey before a scene has supplied its terrain. */

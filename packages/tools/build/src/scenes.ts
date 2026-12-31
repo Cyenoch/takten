@@ -69,6 +69,10 @@ export async function compileScenes(
   const effective = platform === "dev" ? base : resolveAssetsForTarget(project, platform, base);
   const sources = new Map(effective.map(({ path, file }) => [path, file]));
   const texts = new Map<string, Promise<string>>();
+  for (const { file, path, sprite } of effective) {
+    if (sprite && path.endsWith(".clip.json"))
+      texts.set(file, Promise.resolve(sprite.content.toString("utf8")));
+  }
   const selectedBytes = new Map<string, Uint8Array<ArrayBuffer>>();
   const capture = async (file: string) => {
     const known = selectedBytes.get(file);
@@ -102,7 +106,10 @@ export async function compileScenes(
     }
     return text;
   };
-  const projectFiles = filesIn(project, project.root, paths);
+  const bakedClips = effective
+    .filter((a) => a.sprite && a.path.endsWith(".clip.json"))
+    .map((a) => problemFile(project, project.assetsDir) + "/" + a.path);
+  const projectFiles = filesIn(project, project.root, [...paths, ...bakedClips]);
   const assetFiles = filesIn(project, project.assetsDir, [...sources.keys()]);
   const logicalFile = (path: string) =>
     path.startsWith(assetFiles.folder)
@@ -244,7 +251,7 @@ export async function compileScenes(
           variant,
         );
       }
-      return { assets: models, animations };
+      return { assets: models, animations, sprites: base.filter((asset) => asset.sprite) };
     },
   );
   const preparationInputs: string[] = [];

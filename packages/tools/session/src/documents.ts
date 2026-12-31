@@ -51,7 +51,7 @@ import {
 } from "./documents/diskSync";
 import { ManagedOwnership } from "./documents/ownership";
 import { withEditLedger } from "./documents/editLedger";
-import { publishBake } from "./documents/bake";
+import { publishBake, publishSprites } from "./documents/bake";
 import { stepOnDiskEffect, validateStepOnDisk } from "./documents/renameStep";
 import {
   deleteManagedFilesCore,
@@ -528,6 +528,12 @@ export class ProjectDocuments {
 
   snapshot(expectedRevision?: string): Promise<ProjectSnapshot> {
     return this.inspect(expectedRevision, (snapshot) => snapshot);
+  }
+
+  publishSprites(input: Extract<SessionRequest, { type: "publishSprites" }>, signal: AbortSignal) {
+    return this.exclusive(() =>
+      publishSprites(this.project, this.assetsDir, input, () => this.capture().snapshot, signal),
+    );
   }
 
   publishBake(input: BakePublication, signal: AbortSignal) {

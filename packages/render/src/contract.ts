@@ -22,7 +22,7 @@ import {
   type RenderFrameDiagnostic,
   type RenderResources,
 } from "./diagnostics";
-import type { DrawnPart } from "./drawnPart";
+import type { DrawnPart, DrawnSprite } from "./drawnPart";
 import type { RenderFeature } from "./graph";
 import type { Layers } from "./layers";
 import {
@@ -327,6 +327,8 @@ export interface RenderApi {
    * after-images and endless tilings are not in it, and a backend that draws nothing has none.
    */
   drawnParts(): readonly DrawnPart[];
+  /** Inspect regular sprites from both Worlds on demand. Return false to stop. */
+  visitDrawnSprites?(visit: (sprite: DrawnSprite) => boolean): void;
   /** The same for one entity, also while no view shows it. */
   drawnPartsOf(entity: EntityId): readonly DrawnPart[];
   /**
