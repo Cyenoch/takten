@@ -578,8 +578,7 @@ void main() {
         width,
         height,
       });
-      const texture = new Texture({ source });
-      return { texture, update() {}, dispose: () => texture.destroy(true) };
+      return new Texture({ source });
     },
     borrow(texture) {
       // getGlSource initializes a missing image and returns a resolved texture even

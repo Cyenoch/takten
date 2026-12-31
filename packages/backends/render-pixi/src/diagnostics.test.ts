@@ -1549,7 +1549,7 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       },
       createFilter: () => ({ fromEquirectangular: () => ({}) as never, dispose: () => {} }),
       bind: () => {},
-      publish: () => ({ texture: Texture.EMPTY, update: () => {}, dispose: () => {} }),
+      publish: () => Texture.EMPTY,
       borrow: () => ({}) as never,
       bindSampler,
       decode: () => {},

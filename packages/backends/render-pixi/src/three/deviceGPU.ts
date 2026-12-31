@@ -15,9 +15,8 @@ import {
   Vector2,
   Vector3,
   Vector4,
-  ExternalTexture,
+  type Texture as ThreeTexture,
   type FramebufferTexture,
-  HalfFloatType,
   FloatType,
   LinearSRGBColorSpace,
   LinearMipmapLinearFilter,
@@ -191,6 +190,10 @@ function createDevice(
   volumes: FluidVolumes,
   particleCompute?: ParticleCompute,
 ) {
+  // Three r188 stores each initialized GPU image in the owning backend's data map.
+  const backend = renderer.backend as unknown as {
+    get(source: ThreeTexture): { texture: GPUTexture };
+  };
   const input = texture(undefined, uv().flipY());
   const straight = unpremultiplyAlpha(input);
   const linear = texture();
@@ -309,9 +312,6 @@ function createDevice(
       writeRows(image, data, start, count) {
         // r188 WebGPUTextureUtils copies the full image for DataTexture updates.
         // The initial Three upload owns the texture and its lifetime.
-        const backend = renderer.backend as unknown as {
-          get(source: typeof image): { texture: GPUTexture };
-        };
         const bytesPerRow = image.width * 4 * data.BYTES_PER_ELEMENT;
         device.queue.writeTexture(
           { texture: backend.get(image).texture, origin: { y: start } },
@@ -605,35 +605,17 @@ function createDevice(
       };
     },
     publish(target) {
-      const { width, height } = target;
-      const format = target.texture.type === HalfFloatType ? "rgba16float" : "rgba8unorm";
-      const resource = device.createTexture({
-        label: "Takten spatial color",
-        size: { width, height },
-        format,
-        usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
-      });
-      const destination = new ExternalTexture(resource);
-      destination.generateMipmaps = false;
-      const texture = new Texture({
-        source: new ExternalSource({ resource, renderer: pixi, width, height }),
-      });
-      return {
-        texture,
-        update: () => renderer.copyTextureToTexture(target.texture, destination),
-        dispose() {
-          texture.destroy(true);
-          destination.dispose();
-          resource.destroy();
-        },
-      };
+      // Pixi and Three submit to the same queue. Three owns the display attachment
+      // until the view retires, so Pixi can sample it directly after encoding.
+      const resource = backend.get(target.texture).texture;
+      // ExternalSource substitutes a 1×1 placeholder if the resource is missing.
+      if (!resource)
+        throw new Error("[render-pixi] missing WebGPU display attachment after encoding");
+      return new Texture({ source: new ExternalSource({ resource, renderer: pixi }) });
     },
     borrow: (source) => pixi.texture.getGpuSource(source.source),
     bindSampler(texture, owner) {
       // r188 WebGPUBackend owns the texture and caches independent GPUSamplers.
-      const backend = renderer.backend as unknown as {
-        get(source: typeof owner): { texture: GPUTexture };
-      };
       texture.sourceTexture = backend.get(owner).texture;
       return { dispose() {} };
     },
@@ -709,7 +691,7 @@ function createDevice(
   });
 }
 
-/** Exercise the actual mesh, resolve and texture copy before requesting a presentation context. */
+/** Exercise the mesh, resolve and shared display texture before requesting a presentation context. */
 export function probeMesh(spatial: SpatialDevice): Texture {
   const scene = new Scene();
   const geometry = new PlaneGeometry(2, 2);

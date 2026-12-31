@@ -1292,7 +1292,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         bind() {},
         publish(target) {
           publishedDisplayTypes.push(target.texture.type);
-          return { texture: Texture.WHITE, update() {}, dispose() {} };
+          return Texture.WHITE;
         },
         borrow: () => ({}) as WebGLTexture,
         bindSampler: () => ({ dispose() {} }),

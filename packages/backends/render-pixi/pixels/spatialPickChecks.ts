@@ -424,15 +424,25 @@ async function portrait() {
     const diagnostic = render.consumeFrameDiagnostic()!;
     const work = diagnostic.spatial?.views;
     const bytes = periodic.spatial!.targetBytes;
+    const views = periodic.resources!.views;
+    // Each view owns scene color, depth and a single display attachment shared with Pixi.
+    const expectedBytes = views.reduce((sum, view) => sum + 128 * 64 * (view.hdr ? 16 : 12), 0);
     const summary = summarizeRenderDiagnostic(periodic);
     const { spatial: spatialWork, ...planar } = periodic;
     check(
       "periodic portraits keep both sets of attachments between refreshes",
-      bytes >= 2 * 128 * 64 * (periodic.backend === "webgpu" ? 16 : 12) &&
+      views.length === 2 &&
+        views.every((view) => view.samples === 1 && view.depthBytes === 128 * 64 * 4) &&
+        bytes === expectedBytes &&
         initial.totalTargetBytes === summary.totalTargetBytes &&
         summary.totalTargetBytes === bytes + 128 * 64 * 4 &&
         summary.totalTargetBytes - summarizeRenderDiagnostic(planar).totalTargetBytes === bytes,
-      { initial: initial.totalTargetBytes, held: summary.totalTargetBytes, spatialWork },
+      {
+        initial: initial.totalTargetBytes,
+        held: summary.totalTargetBytes,
+        expectedBytes,
+        spatialWork,
+      },
     );
     const costs = diagnostic.resources!.views;
     check(
@@ -547,8 +557,7 @@ async function frozenOnly() {
   const scratch = new Set<number>();
   let allocations = 0;
   const stop = render.traceResources(({ kind, owner, id }) => {
-    if (!["spatial.view.linear", "spatial.view.display", "spatial.view.published"].includes(owner))
-      return;
+    if (!owner.startsWith("spatial.view.")) return;
     if (kind === "create") {
       scratch.add(id);
       allocations++;
@@ -597,7 +606,7 @@ async function frozenOnly() {
       visits === 2 &&
         first === periodic &&
         shown !== first &&
-        count === (render.backend === "webgpu" ? 3 : 2) &&
+        count === 2 &&
         allocations === count &&
         scratch.size === count,
       { visits, count, allocations, live: scratch.size },

@@ -284,12 +284,6 @@ export interface SpatialDevice {
   dispose(): void | Promise<void>;
 }
 
-interface Published {
-  readonly texture: Texture;
-  update(): void;
-  dispose(): void;
-}
-
 interface SpatialCaps extends GpuCaps {
   readonly limits: Pick<GPUSupportedLimits, "maxTextureDimension2D" | "maxTextureArrayLayers">;
 }
@@ -341,7 +335,7 @@ interface Transfer<T extends RenderTarget, Cube extends RenderTarget> extends Pi
   createIndirect?(): IndirectPipeline<T>;
   createScattering(): ScatteringPass<T>;
   bindApertures?(): () => void;
-  publish(target: T): Published;
+  publish(target: T): Texture;
   borrow(texture: Texture): GPUTexture | WebGLTexture;
   bindSampler(texture: ExternalTexture, owner: ThreeTexture): { dispose(): void };
   decode(source: ExternalTexture, role: TextureRole): void;
@@ -451,10 +445,9 @@ interface Picture<T extends RenderTarget> {
   destinationId?: number;
   linear: T;
   display: T;
-  published?: Published;
+  published?: Texture;
   linearId?: number;
   displayId?: number;
-  publishedId?: number;
   opaqueId?: number;
   pyramidId?: number;
 }
@@ -690,12 +683,6 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         pass: "world3D.encode",
       });
     }
-    if (picture.published && webGPU && !ledger.isLive(picture.publishedId))
-      picture.publishedId = ledger.create({
-        resourceClass: "texture",
-        owner: "spatial.view.published",
-        bytes: pixels * displayBytes,
-      });
     if (picture.destinationResolve && !ledger.isLive(picture.destinationId))
       picture.destinationId = ledger.create({
         resourceClass: linear.samples ? "target" : "texture",
@@ -873,8 +860,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
   }
 
   function pictureBytes(picture: Picture<T>): number {
-    const { linear, display, published, opaque } = picture;
-    const pixels = linear.width * linear.height;
+    const { linear, display, opaque } = picture;
     const displayBytes = display.texture.type === HalfFloatType ? 8 : 4;
     let bytes = linearBytes(linear);
     if (opaque) bytes += snapshotBytes(opaque);
@@ -891,7 +877,6 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     if (picture.meter) bytes += picture.meter.bytes;
     if (picture.destinationResolve) bytes += bytesOf(picture.destinationResolve.texture);
     bytes += display.width * display.height * displayBytes;
-    if (published && webGPU) bytes += pixels * displayBytes;
     return bytes;
   }
 
@@ -997,7 +982,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       picture.display.texture.type !== displayType ||
       picture.display.width !== width ||
       picture.display.height !== height ||
-      picture.published?.texture.destroyed
+      picture.published?.destroyed
     ) {
       releasePicture(key);
       picture = {
@@ -1089,11 +1074,10 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     pictures.delete(key);
     if (picture.linearId !== undefined) ledger?.release(picture.linearId);
     if (picture.displayId !== undefined) ledger?.release(picture.displayId);
-    if (picture.publishedId !== undefined) ledger?.release(picture.publishedId);
     releaseSnapshot(picture);
     releaseDestination(picture);
     releaseWeighted(picture);
-    picture.published?.dispose();
+    picture.published?.destroy(true);
     picture.display.dispose();
     picture.linear.dispose();
     releaseMeter(picture);
@@ -2481,13 +2465,9 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
             ledger,
           );
         }
-        if (!picture.published) {
-          picture.published = transfer.publish(picture.display);
-          trackPicture(picture);
-        }
+        picture.published ??= transfer.publish(picture.display);
         diagnostic?.recordStage("postProcess", postStart);
-        picture.published.update();
-        return picture.published.texture;
+        return picture.published;
       } catch (error) {
         release(key);
         throw error;
