@@ -525,61 +525,6 @@ test("visibility separates a rotated box at a frustum corner and follows a reloc
   expect(visibility.visible3D(subject)).toBe(true);
 });
 
-test("Performance: 200 static VisibilityNotifier3D entities across two spatial views stays well within budget", () => {
-  const app = buildTestApp(
-    createApp({ maxEntities: 512 })
-      .use(transformPlugin)
-      .use(transform3D())
-      .use(headlessRender({ size: { width: 1280, height: 720, pixelRatio: 1 } }))
-      .use(cameraPlugin)
-      .use(camera3D()),
-  );
-  const { world } = app;
-  const camA = world.spawn();
-  addTransform3D(world, camA, { x: 0, y: 0, z: 20 });
-  world.add(camA, Camera3D, {
-    order: 0,
-    projection: "perspective",
-    fovY: Math.PI / 3,
-    near: 0.5,
-    far: 100,
-    viewportX: 0,
-    viewportWidth: 0.5,
-  });
-  const camB = world.spawn();
-  addTransform3D(world, camB, { x: 10, y: 0, z: 20 });
-  world.add(camB, Camera3D, {
-    order: 1,
-    projection: "perspective",
-    fovY: Math.PI / 3,
-    near: 0.5,
-    far: 100,
-    viewportX: 0.5,
-    viewportWidth: 0.5,
-  });
-  for (let i = 0; i < 200; i++) {
-    const e = world.spawn();
-    addTransform3D(world, e, {
-      x: ((i % 20) - 10) * 3,
-      y: (Math.floor(i / 20) - 5) * 2,
-      z: (i % 7) * 4 - 10,
-    });
-    world.add(e, VisibilityNotifier3D, { hx: 0.5, hy: 0.5, hz: 0.5 });
-  }
-  app.step();
-  const render = app.get(Render);
-  for (let i = 0; i < 100; i++) app.frame(0);
-  expect(render.displayedViews).toHaveLength(2);
-  // Median of batches keeps individual GC pauses out of the steady-state frame budget.
-  const batches = Array.from({ length: 7 }, () => {
-    const start = performance.now();
-    for (let i = 0; i < 100; i++) app.frame(0);
-    expect(render.lastFramePresents).toBe(1);
-    return (performance.now() - start) / 100;
-  });
-  expect(batches.sort((a, b) => a - b)[3]!).toBeLessThan(0.15);
-});
-
 test("visibility samples a newly parented subject before the first fixed step", () => {
   const app = buildTestApp(
     createApp({ maxEntities: 32 })

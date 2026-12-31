@@ -60,8 +60,12 @@ jobs:
         run: |
           bun packages/backends/physics3d-rapier/bench/window.ts 100
           bun packages/backends/physics3d-rapier/bench/memory.ts
-      - name: Measure spatial profiling overhead without parallel test workers
-        run: NODE_ENV=production bun packages/features/debug/bench/spatial.bench.ts
+      - name: Measure visibility and profiling overhead without parallel test workers
+        env:
+          NODE_ENV: production
+        run: |
+          bun packages/features/camera/bench/visibility.bench.ts
+          bun packages/features/debug/bench/spatial.bench.ts
 
   test-workspace:
     name: Test workspace (${{ matrix.shard }})
