@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/physics3d-rapier@0.1.0-alpha.5...@takten/physics3d-rapier@0.1.0-alpha.6) (2026-12-31)
+
+
+### Features
+
+* reconcile local prediction, version scene saves and audit shipped game packages ([aec5969](https://github.com/Cyenoch/takten/commit/aec5969fd7956ac2419986f703b05b9f5777a43b))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/physics3d-rapier@0.1.0-alpha.4...@takten/physics3d-rapier@0.1.0-alpha.5) (2026-12-29)
 
 

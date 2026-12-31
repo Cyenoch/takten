@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/scene@0.1.0-alpha.9...@takten/scene@0.1.0-alpha.10) (2026-12-31)
+
+
+### Features
+
+* **animation:** bake directional sprites and inspect their displayed motion ([635f628](https://github.com/Cyenoch/takten/commit/635f628f67f841fd5d9565e0a144b62bb17f9a08))
+* **animation:** bake directional sprites and inspect their displayed motion ([1f203d5](https://github.com/Cyenoch/takten/commit/1f203d5d8dc93ff63bfffcc5ec6694c80cc205a9))
+* reconcile local prediction, version scene saves and audit shipped game packages ([aec5969](https://github.com/Cyenoch/takten/commit/aec5969fd7956ac2419986f703b05b9f5777a43b))
+* **render:** integrate spatial lighting, streaming and per-view rendering ([f81418a](https://github.com/Cyenoch/takten/commit/f81418acfeda2cd07a1265d0201ba01d6a5b738e))
+* **render:** integrate spatial lighting, streaming and per-view rendering ([c0c1183](https://github.com/Cyenoch/takten/commit/c0c1183c01e575e61ca2029ce6acb7fe41351a2c))
+
 ## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/scene@0.1.0-alpha.8...@takten/scene@0.1.0-alpha.9) (2026-12-30)
 
 

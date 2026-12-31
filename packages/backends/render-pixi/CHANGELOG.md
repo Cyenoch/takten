@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.1.0-alpha.11](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.10...@takten/render-pixi@0.1.0-alpha.11) (2026-12-31)
+
+
+### Features
+
+* **animation:** bake directional sprites and inspect their displayed motion ([635f628](https://github.com/Cyenoch/takten/commit/635f628f67f841fd5d9565e0a144b62bb17f9a08))
+* **animation:** bake directional sprites and inspect their displayed motion ([1f203d5](https://github.com/Cyenoch/takten/commit/1f203d5d8dc93ff63bfffcc5ec6694c80cc205a9))
+* reconcile local prediction, version scene saves and audit shipped game packages ([aec5969](https://github.com/Cyenoch/takten/commit/aec5969fd7956ac2419986f703b05b9f5777a43b))
+* **render:** integrate spatial lighting, streaming and per-view rendering ([f81418a](https://github.com/Cyenoch/takten/commit/f81418acfeda2cd07a1265d0201ba01d6a5b738e))
+* **render:** integrate spatial lighting, streaming and per-view rendering ([c0c1183](https://github.com/Cyenoch/takten/commit/c0c1183c01e575e61ca2029ce6acb7fe41351a2c))
+
+
+### Bug Fixes
+
+* **render:** align rotated atlas outlines and sprite normal axes ([ba0a504](https://github.com/Cyenoch/takten/commit/ba0a50478234d4be731c804dc25308bbfae6dcc1))
+* **render:** share sprite outline geometry across materials and portraits ([47f691f](https://github.com/Cyenoch/takten/commit/47f691f31559e33f6a19c39a06274e5fd590baa5))
+
+
+### Performance Improvements
+
+* **render:** reuse unchanged normal and instance buffers ([4b08d14](https://github.com/Cyenoch/takten/commit/4b08d145a15bcdb8cb24fafa7453fde2a5b12c4d))
+* **render:** share the WebGPU display attachment with Pixi ([47bcd79](https://github.com/Cyenoch/takten/commit/47bcd7933e94681fbb42787a0e25b69506b66c8f))
+
 ## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.9...@takten/render-pixi@0.1.0-alpha.10) (2026-12-30)
 
 

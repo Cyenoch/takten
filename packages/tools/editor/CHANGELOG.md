@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0-alpha.13](https://github.com/Cyenoch/takten/compare/@takten/editor@0.1.0-alpha.12...@takten/editor@0.1.0-alpha.13) (2026-12-31)
+
+
+### Features
+
+* **animation:** bake directional sprites and inspect their displayed motion ([635f628](https://github.com/Cyenoch/takten/commit/635f628f67f841fd5d9565e0a144b62bb17f9a08))
+* **animation:** bake directional sprites and inspect their displayed motion ([1f203d5](https://github.com/Cyenoch/takten/commit/1f203d5d8dc93ff63bfffcc5ec6694c80cc205a9))
+* **editor:** isolate visibility groups across scene and prefab branches ([00450a4](https://github.com/Cyenoch/takten/commit/00450a42d2f197a23af33cfa8271e6de455f8fc3))
+* **editor:** isolate visibility groups across scene and prefab branches ([422c0db](https://github.com/Cyenoch/takten/commit/422c0dbde85fb2de93a45a2d9bdb80cedc867924))
+* **render:** integrate spatial lighting, streaming and per-view rendering ([f81418a](https://github.com/Cyenoch/takten/commit/f81418acfeda2cd07a1265d0201ba01d6a5b738e))
+* **render:** integrate spatial lighting, streaming and per-view rendering ([c0c1183](https://github.com/Cyenoch/takten/commit/c0c1183c01e575e61ca2029ce6acb7fe41351a2c))
+
 ## [0.1.0-alpha.12](https://github.com/Cyenoch/takten/compare/@takten/editor@0.1.0-alpha.11...@takten/editor@0.1.0-alpha.12) (2026-12-30)
 
 
