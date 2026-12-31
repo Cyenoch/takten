@@ -50,6 +50,8 @@ export interface BatchEffects {
   flash: number;
   /** Adds to what is behind it without a blend mode of its own, so the batch goes on. */
   additive: boolean;
+  /** Sample the sprite's outline at the pixel centre after rasterization. */
+  spriteOutline?: boolean;
   /** Only for meshes of upright quads. */
   cut?: Cut | undefined;
 }
@@ -107,6 +109,7 @@ export class BatchSprite extends Sprite implements BatchEffects {
 /** A mesh that can have a colour per vertex and is batched like any other. Set its blend mode after its shader. */
 export class ColorMesh extends Mesh<MeshGeometry, Shader> implements BatchEffects {
   override renderPipeId: string = "mesh";
+  spriteOutline = false;
   flash = 0;
   additive = false;
   /** `TextureWrap`s. Other than 0, it shows its texture more than once, which only its own shader can. */

@@ -237,6 +237,7 @@ export class Outlines {
     const render = this.app.get(Render);
     const units = unitsOfLine(render, layer, width);
     const node = this.nodes.get(entitySlot(e));
+    node.mesh.spriteOutline = shape === this.quad;
     node.update(shape, texture, m, units);
     node.mesh.alpha = alpha * opacity;
     setFlash(node.mesh, swapBytes(((color << 8) | 0xff) >>> 0));

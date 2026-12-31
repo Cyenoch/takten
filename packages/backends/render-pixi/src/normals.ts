@@ -42,8 +42,8 @@ export function setSurface(node: Container, surface: OwnSurface): void {
   ownSurfaces.set(node, surface);
 }
 
-/** x, y, uv of the picture, uv of the normal map, and four numbers of the surface. */
-const STRIDE = 10;
+/** World position, both UVs, surface parameters and the two world-space edges of a sprite. */
+const STRIDE = 14;
 const QUAD = new Uint32Array([0, 1, 2, 0, 2, 3]);
 const corners = new Float32Array(8);
 const shares = new Float32Array(8);
@@ -155,6 +155,7 @@ class Run {
           aPosition: { buffer, format: "float32x2", stride, offset: 0 },
           aUv: { buffer, format: "float32x4", stride, offset: 8 },
           aSurface: { buffer, format: "float32x4", stride, offset: 24 },
+          aAxes: { buffer, format: "float32x4", stride, offset: 40 },
         },
         indexBuffer: this.triangles,
       }),
@@ -205,7 +206,7 @@ class Run {
   }
 
   add(
-    { positions, uvs, indices }: Shape,
+    shape: Shape,
     { a, b, c, d, tx, ty }: Matrix,
     texture: Texture,
     normal: Normal | undefined,
@@ -213,10 +214,16 @@ class Run {
   ): void {
     this.texture = texture.source;
     if (normal) this.normal = normal.texture.source;
+    const { positions, uvs, indices } = shape;
     const count = positions.length / 2;
     this.grow(this.vertexCount + count, this.indexCount + indices.length);
     const picture = this.repeats ? Matrix.IDENTITY : texture.textureMatrix.mapCoord;
     const map = this.repeats ? undefined : normal?.texture.textureMatrix.mapCoord;
+    // Match RunQuads' affine basis. Differencing interpolated world positions loses precision
+    // at rotated mask edges. Meshes still need the basis of each deformed triangle.
+    const quad = normal && shape === spriteShape ? (texture.trim ?? texture.orig) : undefined;
+    const width = quad?.width ?? 0;
+    const height = quad?.height ?? 0;
     const { data, vertexCount: first } = this;
     for (let i = 0, at = first * STRIDE; i < count; i++, at += STRIDE) {
       const x = positions[2 * i] as number;
@@ -233,6 +240,10 @@ class Run {
       data[at + 7] = normal?.strength ?? 0;
       data[at + 8] = normal?.specular ?? 0;
       data[at + 9] = alpha;
+      data[at + 10] = a * width;
+      data[at + 11] = b * width;
+      data[at + 12] = c * height;
+      data[at + 13] = d * height;
     }
     for (let i = 0; i < indices.length; i++) {
       this.indices[this.indexCount + i] = first + (indices[i] as number);
