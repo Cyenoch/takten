@@ -256,13 +256,14 @@ function createLabelSync(
         labels.delete(e);
         label.node.destroy();
       }
-      if (ownsAtlas) drawWarmUps(time);
     },
     pending: () => ownsAtlas && atlas.behind,
-    // Every sync has asked for its characters by now, and none is drawn yet.
-    beforeView() {
+    afterUpdate(alpha) {
+      if (!ownsAtlas) return;
+      // Only spend the remaining glyph budget on upcoming screens.
+      if (warmUps.length) drawWarmUps(world.resource(Time).elapsed + alpha * app.stepDt);
       const renderer = ctx.renderer();
-      if (ownsAtlas && renderer) atlas.upload(renderer);
+      if (renderer) atlas.upload(renderer);
     },
     dispose() {
       for (const { node } of labels.values()) node.destroy();

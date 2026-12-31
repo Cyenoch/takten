@@ -290,6 +290,8 @@ export interface PixiSync {
   /** Stage queued uploads before the first picture without advancing the game. */
   prepareStartup?(signal: AbortSignal): Promise<void>;
   update(alpha: number): void;
+  /** Flush shared resources once both worlds and the UI have submitted their visible work. */
+  afterUpdate?(alpha: number): void;
   /** Re-syncs dependents when a live canvas texture changed structure/dimensions during this frame's upload. */
   onCanvasResize?(alpha: number): void;
   /** Resets non-Arena transient visuals (e.g. `AfterImages`) on timeline seek. */
@@ -1286,6 +1288,8 @@ export class PixiRender extends RenderBase {
         for (const sync of this.visualSyncs) sync.onCanvasResize?.(alpha);
       }
     }
+    for (const sync of this.syncs) sync.afterUpdate?.(alpha);
+    for (const sync of this.visualSyncs) sync.afterUpdate?.(alpha);
     const rendererUid = this.renderer?.uid;
     const hiddenUnuploaded = this.pixiCanvases.hasUnuploaded(rendererUid)
       ? this.collectUnuploadedNodes(rendererUid)

@@ -58,13 +58,19 @@ export function loadStyles(assets: AssetsApi, { bold, italic, boldItalic }: Font
   };
 }
 
+interface FaceSelection {
+  readonly faces: readonly GlyphFace[];
+  /** Includes fonts still loading, whose arrival can replace a fallback. */
+  readonly paths: readonly string[];
+}
+
 /** Keeps loaded assets of kind "font" and picks the face that draws each character. */
 export class Fonts implements FaceMeasure {
   /** Goes up when a font finished loading. */
   version = 0;
   private readonly loaded = new Map<string, LoadedFont>();
   /** One font cache per bold/italic combination. */
-  private readonly faces = Array.from({ length: 4 }, () => new Map<number, readonly GlyphFace[]>());
+  private readonly faces = Array.from({ length: 4 }, () => new Map<number, FaceSelection>());
   private defaultFont: number = NO_ASSET;
 
   constructor(
@@ -79,25 +85,33 @@ export class Fonts implements FaceMeasure {
 
   install(path: string, font: LoadedFont): void {
     this.loaded.set(path, font);
-    for (const byFont of this.faces) byFont.clear();
-    this.version++;
+    this.invalidate(path);
   }
 
   uninstall(path: string): void {
     this.loaded.delete(path);
-    for (const byFont of this.faces) byFont.clear();
+    this.invalidate(path);
+  }
+
+  private invalidate(path: string): void {
+    // Measurements and the glyph atlas share a face by identity across layout revisions.
+    for (const byFont of this.faces) {
+      for (const [font, selection] of byFont) {
+        if (selection.paths.includes(path)) byFont.delete(font);
+      }
+    }
     this.version++;
   }
 
   /** The font itself, or the default font while it is loading, after it failed, or for characters it does not have. */
   faceOf(font: number, bold: boolean, italic: boolean, char: string): GlyphFace {
     const byFont = this.faces[(bold ? 2 : 0) + (italic ? 1 : 0)]!;
-    let faces = byFont.get(font);
-    if (!faces) {
-      faces = this.facesFor(font, bold, italic);
-      byFont.set(font, faces);
+    let selection = byFont.get(font);
+    if (!selection) {
+      selection = this.facesFor(font, bold, italic);
+      byFont.set(font, selection);
     }
-    for (const face of faces) {
+    for (const face of selection.faces) {
       if (face.kind === "outline") return face;
       if (face.font.glyphs.has(char) || isSpace(char) || isInvisible(char)) return face;
     }
@@ -122,19 +136,20 @@ export class Fonts implements FaceMeasure {
     return { ascent: base / size, descent: (lineHeight - base) / size };
   }
 
-  private lookup(handle: number | undefined): LoadedFont | undefined {
-    return handle === undefined || handle === NO_ASSET
-      ? undefined
-      : this.loaded.get(this.assets.nameOf(handle));
-  }
-
-  private facesFor(font: number, bold: boolean, italic: boolean): GlyphFace[] {
+  private facesFor(font: number, bold: boolean, italic: boolean): FaceSelection {
+    const paths: string[] = [];
+    const lookup = (handle: number | undefined): LoadedFont | undefined => {
+      if (handle === undefined || handle === NO_ASSET) return undefined;
+      const path = this.assets.nameOf(handle);
+      paths.push(path);
+      return this.loaded.get(path);
+    };
     const order = STYLE_ORDER[`${bold}|${italic}`] ?? [];
-    const primary = this.lookup(font || this.defaultFont);
+    const primary = lookup(font || this.defaultFont);
     const familiesInOrder =
-      font && font !== this.defaultFont ? [primary, this.lookup(this.defaultFont)] : [primary];
+      font && font !== this.defaultFont ? [primary, lookup(this.defaultFont)] : [primary];
     const fonts = familiesInOrder.flatMap((regular) => [
-      ...order.map((style) => this.lookup(regular?.styles[style])),
+      ...order.map((style) => lookup(regular?.styles[style])),
       regular,
     ]);
     const families = new Set<string>();
@@ -155,6 +170,7 @@ export class Fonts implements FaceMeasure {
         : faces.length
           ? "missing-glyph"
           : undefined;
-    return [...faces, { kind: "outline", family, bold, italic, ...(fallback && { fallback }) }];
+    faces.push({ kind: "outline", family, bold, italic, ...(fallback && { fallback }) });
+    return { faces, paths };
   }
 }

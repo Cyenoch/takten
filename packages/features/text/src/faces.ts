@@ -16,7 +16,7 @@ export interface BitmapFace {
   readonly font: BitmapFont;
 }
 
-/** Compared by identity: the same font in the same style is the same object until a font finishes loading. */
+/** A face keeps its identity until a font in its style or fallback chain changes. */
 export type GlyphFace = OutlineFace | BitmapFace;
 
 /** Parts of the font size. */
