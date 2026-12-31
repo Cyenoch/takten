@@ -114,6 +114,14 @@ export interface BakeReceipt extends BakePublication {
 }
 
 const request = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("publishSprites"),
+    stage: Schema.String.check(Schema.isUUID()),
+    name: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)),
+    expectedRevision: digest,
+    previous: Schema.NullOr(digest),
+    digest,
+  }),
   Schema.Struct({ type: Schema.Literal("publishBake"), input: bakePublication }),
   Schema.Struct({ type: Schema.Literal("explain"), ...explainInput.fields }),
   Schema.Struct({ type: Schema.Literal("impact"), ...impactInput.fields }),
@@ -289,6 +297,7 @@ export interface ExplanationPage extends ProjectIdentity, FieldExplanation {
 }
 
 export interface SessionResults {
+  publishSprites: { path: string; digest: string; frames: number };
   publishBake: BakeReceipt;
   explain: ExplanationPage;
   impact: ImpactPage;

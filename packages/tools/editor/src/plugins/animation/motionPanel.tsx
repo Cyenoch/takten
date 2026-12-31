@@ -24,6 +24,7 @@ import { Choice, Numbers, Scalar, styles } from "./motionUi";
 import { useMotionSource, type Source } from "./motionSource";
 import { RigFields } from "./motionRig";
 import { CopyTake, Delivery, formatPoint, samplePath } from "./motionReview";
+import { useMotionBake } from "./motionBake";
 import { MotionViewport } from "./motionViewport";
 import { localPose, modelPoint, type SceneState } from "./motionScene";
 import { copyPose, pastePose } from "./motionKeys";
@@ -266,6 +267,25 @@ function Workspace({
       Math.min(duration, ...times.filter((v) => v > time)),
     ].map((t) => sampleMotion(sampleDoc, "view", t, voxel));
   }, [clip, duration, sampleDoc, time, view.ghosts, voxel, layer, clock.fps]);
+  const bake = useMotionBake(
+    source,
+    takeId,
+    time,
+    duration,
+    clock.loop,
+    mode === "Review" && !transfer && !status && !source.conflict,
+    (joint, at) => {
+      navigate(() => {
+        setMode("Pose");
+        setTarget(joint);
+        const parents: string[] = [];
+        for (let parent = nodes[joint]?.parent; parent; parent = nodes[parent]?.parent)
+          parents.push(parent);
+        setOthers(parents);
+        setTransport((last) => ({ ...last, time: at, playing: false }));
+      });
+    },
+  );
   const markers = useMemo(
     () => gameMarkers(data, doc.model, clip, mode === "Game" ? layer : null),
     [data, doc.model, clip, mode, layer],
@@ -287,7 +307,7 @@ function Workspace({
     }));
   }, [id, duration]);
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || bake.waiting) return;
     let frame = 0;
     let last = performance.now();
     function tick(now: number) {
@@ -307,7 +327,7 @@ function Workspace({
     }
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [playing, from, to]);
+  }, [playing, from, to, bake.waiting]);
 
   function revert() {
     setDraft(null);
@@ -798,6 +818,7 @@ function Workspace({
           showGhosts={view.ghosts}
           toggle={(option) => setView({ ...view, [option]: !view[option] })}
         >
+          {bake.picture}
           {current && (
             <div {...stylex.props(styles.actionTray)}>
               <Button look="primary" onClick={() => commit(current.changes)}>
@@ -1159,6 +1180,7 @@ function Workspace({
                     </Button>
                   </details>
                 )}
+                {selectedClip && !transfer && bake.inspector}
                 <strong>Loop & contact</strong>
                 <Choice
                   label="Review point"
@@ -1322,7 +1344,8 @@ function Workspace({
           active={layer ? null : selected + ":" + property}
           clock={clock}
           editable={editable && !current}
-          markers={markers}
+          markers={bake.active ? [...bake.markers, ...markers] : markers}
+          onPeak={bake.selectPeak}
           setClock={setClock}
           activate={(id, path) => {
             pick(id);

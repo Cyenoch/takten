@@ -3,6 +3,7 @@ import type { Problem, ToolHost } from "@takten/tools-host";
 import { Effect } from "effect";
 
 import { looseAssets, scanAssets, toUrl } from "./assets";
+import { spriteDigests } from "./spriteGeneration";
 import { assertEngineCurrent } from "./authoring";
 import { bundleCode, bundleCodeEntries, gameEntry } from "./bundle";
 import { codeForRun } from "./codeHash";
@@ -78,7 +79,7 @@ export function prepareDevPage(
         devRenderer(project, assetsService, code.files, batchModules, { signal, documents }),
       catch: (cause) => cause,
     });
-    const selected = assetsService.runtimeAssets(scanAssets(project), {
+    const selected = assetsService.runtimeAssets(scanAssets(project, documents.models.sprites), {
       graphics3D: !!renderer.graphics3D,
       animation: renderer.modelLayers,
       models: documents.models,
@@ -98,7 +99,12 @@ export function prepareDevPage(
       (path) => `code/${code.hash}/${toUrl(path)}`,
     );
     const entry = gameEntry(project, "web-dev", published, {
-      hashes: { contentHash, codeHash: code.hash, revision: options.revision },
+      hashes: {
+        contentHash,
+        codeHash: code.hash,
+        revision: options.revision,
+        ...spriteDigests(documents.models.sprites),
+      },
       scene,
       modelLayers: renderer.modelLayers,
       navigationInspection: !!documents.navigation3D,

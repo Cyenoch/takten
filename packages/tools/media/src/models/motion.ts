@@ -87,7 +87,7 @@ class MotionIO extends NodeIO {
   }
 }
 
-async function openMotion(bytes: Uint8Array, model: string) {
+export async function openMotion(bytes: Uint8Array, model: string) {
   await validateModelBytes(bytes);
   const io = new MotionIO()
     .registerExtensions(extensions)

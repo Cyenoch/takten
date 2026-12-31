@@ -270,7 +270,90 @@ const inspectCollision = S.Struct({
   topic: optional(S.Literals(["parts", "sources", "uses", "geometry"])),
   part: optional(id),
 });
+const positive = S.Finite.check(S.isGreaterThan(0));
+const unitPair = S.Tuple([S.Finite, S.Finite]);
+const matrix4 = S.Array(S.Finite).check(S.isMinLength(16), S.isMaxLength(16));
+const plant = S.Struct({
+  socket: id,
+  support: id,
+  from: S.Natural,
+  to: S.Natural,
+  normal: optional(vector),
+  axis: optional(vector),
+  trialTravel: optional(S.Finite),
+  condition: S.Literals(["straight", "turn", "collision", "interrupted", "uncertain", "unknown"]),
+  tolerance: time,
+  motion: optional(
+    S.Array(
+      S.Struct({ actor: matrix4, supportMatrix: matrix4, occluded: optional(S.Boolean) }),
+    ).check(S.isMaxLength(1024)),
+  ),
+});
+const traceSubject = S.Struct({ entity: uint, world: S.Literals(["game", "presentation"]) });
+const spriteBake = S.Struct({
+  ...project,
+  ...motionSource,
+  name: destination.name,
+  placement: optional(
+    S.Struct({ file: id, actor: id, attachments: S.Array(id).check(S.isMaxLength(32)) }),
+  ),
+  recipe: S.Struct({
+    actions: S.Array(
+      S.Struct({
+        id,
+        contacts: optional(S.Array(plant).check(S.isMaxLength(16))),
+        samples: S.Int.check(S.isBetween({ minimum: 1, maximum: 1024 })),
+        loop: S.Boolean,
+        terminalHold: optional(positive),
+        rootMotion: optional(
+          S.Struct({
+            node: id,
+            x: optional(S.Boolean),
+            y: optional(S.Boolean),
+            z: optional(S.Boolean),
+            yaw: optional(S.Boolean),
+          }),
+        ),
+      }),
+    ).check(S.isMinLength(1), S.isMaxLength(32)),
+    headings: S.Array(S.Finite.check(S.isBetween({ minimum: -360, maximum: 360 }))).check(
+      S.isMinLength(1),
+      S.isMaxLength(64),
+    ),
+    camera: view,
+    width: dimension,
+    height: dimension,
+    padding: time,
+    outline: optional(S.Natural),
+    stepRate: optional(positive),
+    pivot: optional(vector),
+    lock: optional(S.Struct({ pixelsPerMeter: positive, anchor: unitPair })),
+  }),
+  view: optional(S.Literals(["source", "sprite", "previous"])),
+  replay: optional(
+    S.Struct({
+      file: id,
+      ...traceSubject.fields,
+      support: S.Union([S.Literal("fixed"), traceSubject]),
+      contact: S.Natural,
+      start: optional(S.Natural),
+    }),
+  ),
+  contactPage: optional(S.Struct({ index: S.Natural, start: S.Natural })),
+  start: optional(S.Natural),
+  limit: optional(S.Int.check(S.isBetween({ minimum: 1, maximum: 4 }))),
+  cursor: query.cursor,
+  budget: optional(
+    S.Struct({ pixels: optional(uint), work: optional(uint), bytes: optional(uint) }),
+  ),
+  publish: optional(S.Struct({ candidateHash: id, previous: S.NullOr(id) })),
+});
 export const modelTools = [
+  tool(
+    "motion.bake",
+    "Preview directional sprite frames by model or motion file. Use stable action IDs and headings in degrees. To publish the complete reviewed set, include expectedRevision and publish { candidateHash, previous }.",
+    spriteBake,
+  ),
   tool(
     "collision.inspect",
     "Inspect collision parts, source selections, affected uses or a page of vertices.",

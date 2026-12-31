@@ -1,5 +1,13 @@
 import type { AnyToolPlugin } from "@takten/tools-host";
 export { isProjectInput, listProjectFiles } from "./projectFiles";
+export {
+  isSpriteManifest,
+  spriteManifest,
+  currentSprites,
+  spriteBundleLimit,
+  readSpriteGeneration,
+} from "./spriteGeneration";
+export { decodeDeviceTrace } from "./runtime/deviceProtocol";
 export { validateSpatialBake } from "./reviewedEffects";
 export { fixedOccurrences3D, type FixedOccurrence3D } from "@takten/physics3d/authoring";
 

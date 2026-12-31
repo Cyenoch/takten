@@ -48,6 +48,7 @@ import { assignedWasm, resolveCodeSubpackages } from "./subpackages";
 import { isManagedShaderFile } from "./shaders/files";
 import { TABLE_DATA, tableDataPath, tablesInSubpackages } from "./tables";
 import { checkEffectModel, effectModels, type CompiledEffect } from "./visualEffects";
+import { spriteAssets } from "./spriteGeneration";
 import { reviewedPages } from "./reviewedEffects";
 
 export interface Asset {
@@ -55,6 +56,13 @@ export interface Asset {
   readonly path: string;
   readonly file: string;
   readonly bytes: number;
+  readonly sprite?: {
+    cache: string;
+    digest: string;
+    content: Buffer;
+    manifest: string;
+    generation: string;
+  };
 }
 
 /** `dev` is the dev server and `takten run`, which read the project's own files. */
@@ -100,6 +108,7 @@ export interface ConvertedAsset {
 }
 
 export interface PreparedModels {
+  readonly sprites?: readonly Asset[];
   readonly assets: ReadonlyMap<string, ConvertedAsset>;
   /** Game clips and controllers linked to model curves, also usable without a renderer. */
   readonly animations: ReadonlySet<string>;
@@ -237,7 +246,10 @@ function managedRawRealPaths(project: Project): readonly string[] {
 }
 
 /** `closed` are the folders that may not be read; `leaked` are assets/symlinks resolving into managed raw i18n/table files. */
-function readAssets(project: Project): { assets: Asset[]; closed: string[]; leaked: string[] } {
+function readAssets(
+  project: Project,
+  sprites = spriteAssets(project),
+): { assets: Asset[]; closed: string[]; leaked: string[] } {
   const { assetsDir } = project;
   const managedRaw = managedRawRealPaths(project);
   const overrideDirs = overrideExcludedDirs(project);
@@ -307,11 +319,22 @@ function readAssets(project: Project): { assets: Asset[]; closed: string[]; leak
     const file = join(assetsDir, path);
     return { path, file, bytes: Bun.file(file).size };
   });
+  if (sprites.length) {
+    const taken = new Set(paths.map((path) => path.toLowerCase()));
+    for (const asset of sprites) {
+      if (taken.has(asset.path.toLowerCase()))
+        throw new Error("Sprite output conflicts with " + asset.path);
+      taken.add(asset.path.toLowerCase());
+      assets.push(asset);
+    }
+    assets.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  }
   return { assets, closed, leaked };
 }
 
 /** Every file of the assets folder that can be found, except dotfiles and links, sorted by path. */
-export const scanAssets = (project: Project): Asset[] => readAssets(project).assets;
+export const scanAssets = (project: Project, sprites?: readonly Asset[]): Asset[] =>
+  readAssets(project, sprites).assets;
 
 /** The subpackage of an asset, or null for the main package. */
 export function subpackageOf({ config }: Project, path: string): string | null {
@@ -662,6 +685,15 @@ function createAssetsService(): AssetsServiceShape {
       const text = compiled.get(path);
       return text === undefined ? undefined : { name: path, content: new Blob([text]) };
     }
+    if (path.startsWith("sprites/")) {
+      const baked = (prepared?.sprites ?? spriteAssets(project)).find(
+        (asset) => asset.path === path,
+      );
+      if (baked?.sprite) {
+        const text = compiled.get(path);
+        return { name: path, content: new Blob([text ?? new Uint8Array(baked.sprite.content)]) };
+      }
+    }
     const file = join(project.assetsDir, path);
     const inside = relative(project.assetsDir, file);
     if (inside.startsWith("..") || inside.split(sep).some((part) => part.startsWith("."))) {
@@ -713,12 +745,22 @@ function createAssetsService(): AssetsServiceShape {
     async prepareDevModels(project, assets, linked, signal) {
       const frozenExtensions = modelExtensions();
       const models = new Map(linked.assets);
-      for (const { path, file } of assets) {
+      for (const { path, file, sprite } of assets) {
+        if (sprite && path.endsWith(".png")) {
+          models.set(path, {
+            file: {
+              name: path,
+              content: new Blob([new Uint8Array(sprite.content)], { type: "image/png" }),
+            },
+            changes: [],
+          });
+          continue;
+        }
         if (!frozenExtensions.has(extensionOf(path)) || models.has(path)) continue;
         signal.throwIfAborted();
         models.set(path, await convert(path, Bun.file(file), { project, target: "dev", signal }));
       }
-      return { assets: models, animations: linked.animations, frozenExtensions };
+      return { ...linked, assets: models, frozenExtensions };
     },
     async read(project, path, mode) {
       const source = siblingSource(path);

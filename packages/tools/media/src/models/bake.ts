@@ -11,3 +11,9 @@ export { bakeLightProbeVolume, type LightProbeBake3D, type LightProbeEmitter3D }
 export { cachedLightProbeVolume } from "./probeCache";
 export { renderMotionStrip } from "./evidence/motion";
 export type { MotionStripOptions } from "./evidence";
+export {
+  measureSpriteContacts,
+  type SpritePlant,
+  type PlantObservation,
+} from "./evidence/spriteContacts";
+export { compareSpriteReplay, type SpriteReference } from "./evidence/spriteReplay";

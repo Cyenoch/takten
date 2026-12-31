@@ -43,7 +43,7 @@ export const modelsCommand = definePlugin({
         const cli = yield* CliRegistryService;
         const host = yield* ToolHostKey;
         for (const family of ["voxel", "motion", "collision"] as const) {
-          const subcommand = (action: "inspect" | "preview" | "export" | "accept") => {
+          const subcommand = (action: "inspect" | "preview" | "export" | "accept" | "bake") => {
             const tool = modelTools.find((item) => item.name === family + "." + action)!;
             return Command.make(
               action,
@@ -76,6 +76,7 @@ export const modelsCommand = definePlugin({
                 subcommand("inspect"),
                 subcommand("preview"),
                 subcommand(family === "collision" ? "accept" : "export"),
+                ...(family === "motion" ? [subcommand("bake")] : []),
               ]),
             ),
             "command-models",

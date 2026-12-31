@@ -21,12 +21,15 @@ const REFERRING_FILE =
 const NOT_SOURCE = /(?:^|[/\\])(?:node_modules|dist)[/\\]/;
 
 /** The texts among these files that can name an asset, by file. */
-export const referringTexts = (files: readonly string[]): Map<string, string> =>
-  new Map(
-    files
-      .filter((file) => REFERRING_FILE.test(file))
-      .map((file) => [file, readFileSync(file, "utf8")]),
-  );
+export function referringTexts(files: readonly (string | Asset)[]): Map<string, string> {
+  const texts = new Map<string, string>();
+  for (const input of files) {
+    const { file, sprite } = typeof input === "string" ? { file: input, sprite: undefined } : input;
+    if (REFERRING_FILE.test(file))
+      texts.set(file, sprite?.content.toString("utf8") ?? readFileSync(file, "utf8"));
+  }
+  return texts;
+}
 
 /** Everything in `src`, and what is next to the entry of the game and below, if that is elsewhere. */
 export function sourceFiles({ root, entry }: Project): string[] {
@@ -64,7 +67,7 @@ export function playedByCode(
 ): NamedAsset[] {
   const assets = scanAssets(project);
   const sources = referringTexts(sourceFiles(project));
-  const texts = referringTexts(assets.map((asset) => asset.file));
+  const texts = referringTexts(assets);
   const isInMainPackage = (asset: Asset, seen = new Set<Asset>()): boolean => {
     if (seen.has(asset)) return true;
     seen.add(asset);

@@ -142,7 +142,7 @@ function collectGroupInputs(
       const assetsRelDir = projectRel(project, project.assetsDir);
       for (const asset of scanAssets(project)) {
         if (isAnimationAsset(asset.path)) {
-          addFile(`${assetsRelDir}/${asset.path}`);
+          addFile(asset.sprite?.manifest ?? `${assetsRelDir}/${asset.path}`);
         }
       }
       break;

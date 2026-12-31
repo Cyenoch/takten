@@ -34,7 +34,29 @@ const detail = Schema.Struct({
     }),
   ),
 });
+const matrix = Schema.Struct({
+  a: Schema.Finite,
+  b: Schema.Finite,
+  c: Schema.Finite,
+  d: Schema.Finite,
+  tx: Schema.Finite,
+  ty: Schema.Finite,
+});
 const frame = Schema.Struct({
+  sprites: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        entity: id,
+        world: Schema.Literals(["game", "presentation"]),
+        texture: label,
+        matrix,
+        anchor: Schema.Tuple([Schema.Finite, Schema.Finite]),
+        trim: Schema.optionalKey(Schema.Tuple([ms, ms, positive, positive])),
+        camera: Schema.optionalKey(matrix),
+        view: Schema.optionalKey(id),
+      }),
+    ).check(Schema.isMaxLength(limits.details)),
+  ),
   frame: id,
   generation: id,
   epoch: id,
@@ -94,6 +116,9 @@ const wire = Schema.Struct({
   height: positive,
   dpr: positive,
   revision: Schema.optionalKey(label),
+  spriteGenerations: Schema.optionalKey(
+    Schema.Record(label, Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
+  ),
   buildId: Schema.optionalKey(label),
   codeHash: label,
   contentHash: Schema.NonEmptyString,

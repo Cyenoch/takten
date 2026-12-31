@@ -30,6 +30,7 @@ import {
   worldOfCamera,
   type CanvasTextureDescriptor,
   type DrawnPart,
+  type DrawnSprite,
   type Layers,
   type QualityTier,
   type View3D,
@@ -920,6 +921,10 @@ export class PixiRender extends RenderBase {
 
   override drawnParts(): readonly DrawnPart[] {
     return this.syncContext.drawList.drawnParts();
+  }
+
+  visitDrawnSprites(visit: (sprite: DrawnSprite) => boolean) {
+    this.syncContext.drawList.visitDrawnSprites(visit);
   }
 
   override drawnPartsOf(entity: EntityId): readonly DrawnPart[] {

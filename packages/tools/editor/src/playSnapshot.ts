@@ -71,16 +71,22 @@ export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
       const changed = new Set(modified);
       const assets = [];
       const assetSubpackages = { ...content.snapshot.assetSubpackages };
-      const playable = assetsService.runtimeAssets(scanAssets(project), {
+      const playable = assetsService.runtimeAssets(scanAssets(project, generated.models.sprites), {
         graphics3D: page.graphics3D,
       });
-      for (const { path, file } of playable) {
+      for (const { path, file, sprite } of playable) {
         // The compiled payload is already included once below, including its linked curves.
         if (generated.animations.has(path)) continue;
-        const asset = await assetsService.readImport(project, path);
+        const asset = sprite
+          ? {
+              content: new Blob([new Uint8Array(sprite.content)], { type: "image/png" }),
+              siblings: undefined,
+            }
+          : await assetsService.readImport(project, path);
         if (!asset) throw new Error(`[play] missing asset: ${path}`);
         // Accepted asset buffers may have no matching bytes on disk.
         const inline =
+          sprite !== undefined ||
           generated.models.assets.has(path) ||
           changed.has(relative(project.root, file).replaceAll("\\", "/"));
         const capture = (key: string, bytes: Uint8Array, type: string) => ({

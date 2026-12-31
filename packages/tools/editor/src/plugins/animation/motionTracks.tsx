@@ -33,7 +33,8 @@ interface Props {
   active: string | null;
   editable: boolean;
   clock: Transport;
-  markers: TimelineRow[];
+  markers: (TimelineRow & { plantIndex?: number })[];
+  onPeak(index: number): void;
   setClock(values: Partial<Transport>): void;
   activate(target: string, path: MotionPath): void;
   onKey(track: MotionTrack, time: number): void;
@@ -53,6 +54,7 @@ export function MotionTracks({
   editable,
   clock,
   markers,
+  onPeak,
   setClock,
   activate,
   onKey,
@@ -183,6 +185,8 @@ export function MotionTracks({
     event.stopPropagation();
   }
   function activateRow(row: string) {
+    const peak = markers.find((m) => m.id === row)?.plantIndex;
+    if (peak !== undefined) onPeak(peak);
     const current = tracks.find((t) => channel(t) === row);
     if (current) activate(current.target, current.path);
   }

@@ -98,11 +98,7 @@ const unreferencedAssets: AuditCheck = async ({ project, assets, builds, unusedA
         }),
       ].map((file) => join(project.root, file))
     : [];
-  const texts = referringTexts([
-    ...sourceFiles(project),
-    ...assets.map((a) => a.file),
-    ...tableFiles,
-  ]);
+  const texts = referringTexts([...sourceFiles(project), ...assets, ...tableFiles]);
   for (const [file, data] of scenes) texts.set(file, JSON.stringify(data));
   const included = new Set(builds.flatMap(({ configured }) => configured.includedEffects ?? []));
   const used = (asset: Asset) => included.has(asset.path) || isReferred(asset, texts);

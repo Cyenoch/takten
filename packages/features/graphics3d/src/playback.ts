@@ -139,7 +139,7 @@ export interface ModelSample3D {
   readonly weight: number;
 }
 
-function clipTime(seconds: number, mode: "loop" | "clamp", duration: number): number {
+export function modelClipTime(seconds: number, mode: "loop" | "clamp", duration: number): number {
   if (duration === 0) return 0;
   if (mode === "clamp") return Math.max(0, Math.min(duration, seconds));
   const remainder = seconds % duration;
@@ -192,14 +192,14 @@ export function sampleModelAnimation3D(
           : requested;
       return {
         clip,
-        seconds: clipTime(
+        seconds: modelClipTime(
           seconds(0, playback.playing, playback.seconds),
           playback.mode,
           duration("clip", clip),
         ),
         clip2,
         seconds2: clip2
-          ? clipTime(
+          ? modelClipTime(
               seconds(1, playback.playing2, playback.seconds2),
               playback.mode2,
               duration("clip2", clip2),

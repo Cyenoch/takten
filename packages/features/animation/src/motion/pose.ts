@@ -1,4 +1,6 @@
 import { affine3D, type Affine3D } from "@takten/math";
+import { stripRoot } from "../modelRoot";
+import type { ModelBindingDoc } from "../modelData";
 import { localPose } from "../modelCurves";
 import { sampleMotionTrack } from "./curves";
 import type {
@@ -71,8 +73,13 @@ function restPose(rig: MotionRig, order: string[], grid?: MotionGrid): MotionPos
   return { local, world, sockets: Object.create(null) };
 }
 
-export function restMotion(rig: MotionRig, grid?: MotionGrid): MotionPose {
-  return restPose(rig, motionOrder(rig), grid);
+export function restMotion(
+  rig: MotionRig,
+  grid?: MotionGrid,
+  sockets?: MotionDocument["sockets"],
+): MotionPose {
+  const pose = restPose(rig, motionOrder(rig), grid);
+  return sockets ? placeSockets(pose, sockets) : pose;
 }
 
 export function sampleMotion(
@@ -80,6 +87,8 @@ export function sampleMotion(
   clipId: string,
   time: number,
   grid?: MotionGrid,
+  extraction?: { policy: NonNullable<ModelBindingDoc["rootMotion"]>; initial: Affine3D },
+  blend?: { pose: MotionPose; weight: number },
 ): MotionPose {
   if (!Object.hasOwn(doc.clips, clipId)) throw new Error("Missing clip " + clipId);
   const clip = doc.clips[clipId]!;
@@ -93,10 +102,43 @@ export function sampleMotion(
   }
   for (const id of order) {
     const { parent } = nodes[id]!;
-    const m = matrixOf(pose.local[id]!);
+    const transform = pose.local[id]!;
+    if (blend) {
+      const next = blend.pose.local[id]!;
+      const local = localPose(transform);
+      const { x, y, z, qx, qy, qz, qw, scaleX, scaleY, scaleZ } = affine3D.interpolate(
+        local,
+        local,
+        localPose(next),
+        blend.weight,
+      );
+      transform.translation = [x, y, z];
+      transform.rotation = [qx, qy, qz, qw];
+      transform.scale = [scaleX, scaleY, scaleZ];
+      if (transform.weights)
+        transform.weights = transform.weights.map(
+          (w, i) => w + (next.weights![i]! - w) * blend.weight,
+        );
+    }
+    const m = matrixOf(transform);
     pose.world[id] = parent ? affine3D.multiply(m, pose.world[parent]!, m) : m;
+    if (extraction?.policy.node === id) {
+      stripRoot(m, extraction.initial, extraction.policy, clipId + "." + id);
+      const local = parent
+        ? affine3D.multiply(
+            affine3D.identity(),
+            affine3D.invert(affine3D.identity(), pose.world[parent]!),
+            m,
+          )
+        : m;
+      Object.assign(pose.local[id]!, transformOf(local));
+    }
   }
-  for (const [id, socket] of Object.entries(doc.sockets)) {
+  return placeSockets(pose, doc.sockets);
+}
+
+function placeSockets(pose: MotionPose, sockets: MotionDocument["sockets"]) {
+  for (const [id, socket] of Object.entries(sockets)) {
     const offset = matrixOf({
       translation: socket.translation,
       rotation: socket.rotation ?? [0, 0, 0, 1],

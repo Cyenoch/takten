@@ -9,6 +9,7 @@ import {
   SortGroup,
   SortOrigin,
   type DrawnPart,
+  type DrawnSprite,
   type RenderApi,
   type View2D,
 } from "@takten/render";
@@ -25,7 +26,7 @@ import type { Container } from "pixi.js";
 import { canFlash, ColorMesh, setFlash, swapBytes, type FlashingNode } from "./batchNodes";
 import { boundsOf, isOnTriangles } from "./bounds";
 import { FadingGroups } from "./groupFade";
-import { SpriteSequence } from "./shadedSprites";
+import { PlainSprite, ShadedSprite, SpriteSequence } from "./shadedSprites";
 import { shownPixelSize } from "./pixelPicture";
 
 /** Components of one entity, back to front where their zIndex is the same. `Sprite` is the first. */
@@ -490,6 +491,45 @@ export class DrawList {
     });
     const on = (screen: boolean) => parts.filter((_, i) => this.layers[i]?.onScreen === screen);
     return [...on(false), ...on(true)].flat();
+  }
+
+  visitDrawnSprites(visit: (sprite: DrawnSprite) => boolean) {
+    this.showMainView();
+    for (const [layer, entry] of this.layers.entries()) {
+      for (const [i, node] of entry.nodes.entries()) {
+        if (
+          entry.parts[i] !== Part.Sprite ||
+          !(
+            node instanceof PlainSprite ||
+            node instanceof ShadedSprite ||
+            node instanceof ColorMesh
+          ) ||
+          !node.textureHandle
+        )
+          continue;
+        const { a, b, c, d, tx, ty } = node.localTransform;
+        const { orig, trim } = node.texture;
+        // Large material uniforms use a mesh with the same logical sprite bounds.
+        let anchor: [number, number];
+        if (node instanceof ColorMesh) {
+          const bounds = boundsOf(node);
+          if (!bounds) continue;
+          anchor = [-bounds.x, -bounds.y];
+        } else anchor = [node.anchor.x * orig.width, node.anchor.y * orig.height];
+        if (
+          !visit({
+            entity: entry.entities[i]!,
+            world: entry.presentation[i] ? "presentation" : "game",
+            layer,
+            matrix: { a, b, c, d, tx, ty },
+            texture: node.textureHandle,
+            anchor,
+            ...(trim && { trim: [trim.x, trim.y, trim.width, trim.height] as const }),
+          })
+        )
+          return;
+      }
+    }
   }
 
   drawnPartsOf(entity: EntityId): DrawnPart[] {

@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { readSpriteGeneration, spriteBundleLimit, spriteManifest } from "@takten/build";
 import { CommandError } from "@takten/commands";
 import { logger } from "@takten/log";
 import {
@@ -16,6 +17,7 @@ import {
   type BakePublication,
   type BakeReceipt,
   type ProjectSnapshot,
+  type SessionRequest,
 } from "../protocol";
 import { StaleRevisionError } from "./snapshot";
 
@@ -175,4 +177,51 @@ export async function publishBake(
     }
   }
   return receipt(input);
+}
+
+/** A single project input contains the regeneration record and every image and clip. */
+export async function publishSprites(
+  project: ProjectFiles,
+  assetsDir: string,
+  input: Extract<SessionRequest, { type: "publishSprites" }>,
+  capture: () => ProjectSnapshot,
+  signal: AbortSignal,
+) {
+  const { root } = project;
+  const { digest, name, previous, expectedRevision } = input;
+  const staged = ".takten/exports/models/" + input.stage + "-" + digest + ".json";
+  const path = spriteManifest(name);
+  const read = readRegularFileBytes(join(root, staged), spriteBundleLimit, staged, {
+    boundaryRoot: root,
+  });
+  if (Result.isFailure(read)) throw read.failure;
+  if (sha256Hex(read.success) !== digest)
+    throw new CommandError({ code: "CONFLICT", message: "Changed staged generation " + staged });
+  const bundle = readSpriteGeneration(read.success, name);
+  const outcome = await writeProjectRegularFileAtomicAsync(root, path, read.success, {
+    expectedHash: previous,
+    maxBytes: spriteBundleLimit,
+    requireWritable: true,
+    beforeSwap() {
+      signal.throwIfAborted();
+      const snapshot = capture();
+      const generated = new Set(
+        bundle.files.map((entry) => (assetsDir + "/" + entry.path).toLowerCase()),
+      );
+      const collision = project.scan().files.find((file) => generated.has(file.toLowerCase()));
+      if (collision)
+        throw new CommandError({
+          code: "CONFLICT",
+          message: "Sprite output conflicts with " + collision,
+        });
+      if (snapshot.revision !== expectedRevision)
+        throw new StaleRevisionError(snapshot.revision, [path]);
+      signal.throwIfAborted();
+    },
+  });
+  if (outcome.kind === "invalid-target")
+    throw new CommandError({ code: "NOT_ALLOWED", message: path + ": " + outcome.message });
+  if (outcome.kind === "conflict" && outcome.baseHash !== digest)
+    throw new CommandError({ code: "CONFLICT", message: "Changed output " + path });
+  return { path, digest, frames: bundle.frames.length };
 }

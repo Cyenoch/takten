@@ -154,6 +154,7 @@ takten voxel preview request.json --json
 takten list --source session --json
 takten save reviewed.json --json
 takten motion export export.json --source disk --json
+takten motion bake recipe.json --source session --json
 ```
 
 1. Use `voxel.inspect` or `motion.inspect` with `topic: "schema"` to discover available actions, units and examples. Supply an action name to get its schema. With a large result, keep the same filters and pass `nextCursor` as `cursor`. MCP includes the page in `structuredContent`.
@@ -161,6 +162,8 @@ takten motion export export.json --source disk --json
 3. For motion, pass an asset-relative `model` such as `models/head.voxel` or `Fox.glb`, or a `file` such as `motions/head.motion3d.json`. Inspect `targets`, `clips`, `tracks` and `keys` by stable ID. Use `motion.preview` with `commands`, a clip ID and times in seconds. A strip covers up to four times. Use `from` and `to` for a narrower sampling interval. Cross-model `copy` returns a guarded command batch and the target mapping.
 4. Run `takten apply` or MCP `edit` with the reviewed commands, base `expectedRevision` and a fresh `idempotencyKey`. Retry the exact request if the reply is lost. For session edits, review `list` and send `files`, `expectedRevision` and the shared files' `contributors` to `save`.
 5. Export with the accepted revision, `expectedCandidateHash`, model or file, `name` and `format`. Both domains deliver GLB. Voxel export also supports `png`, `palette-json` and `palette-png`. Receipts include a SHA-256 digest and path under `.takten/exports/models/`. The GLB carries visual animation. Keep the motion document for sockets and the listed game assets for masks, markers, events, root motion and state machines.
+
+Use `motion.bake` to preview directional frames. Pass the same recipe with the reviewed revision, candidate hash and previous output digest to publish the complete set. The [media guide](../media/README.md#directional-sprites) covers the JSON recipe, logical asset names, contact measurements and trace comparison.
 
 By default, requests use the open editor's session, including unsaved edits. Explicit `source: "disk"` reads the saved project configuration, plugin registrations and asset directory even with the editor open. On a revision or dependency conflict, inspect the new input and preview the change again. Export checks the revision before publishing the complete file atomically. Retrying an identical export returns the same artifact. A different file at that path triggers a conflict.
 
