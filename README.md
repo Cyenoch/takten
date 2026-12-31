@@ -104,6 +104,7 @@ Try this prompt on a new `my-game` project:
 
 - **Live editor cooperation.** If the project is open in the editor, edits appear there as one unsaved agent undo step; otherwise they are written to disk. Run `save` before `run_start`, `run`, `screenshot`, `check`, or `audit_render` when edits are still unsaved.
 - **Project docs for agents.** Run `bunx takten@alpha docs` inside your project to generate `.takten/docs/llms.txt` with your game's own components and commands. Built-in entries live in [docs/llms.txt](docs/llms.txt).
+- **Game UI.** Build HUDs, menus and touch controls with [Takten TSX on the canvas](packages/tools/cli/templates/game-ui.md). Ask MCP for `ui.guide` or open `.takten/docs/game-ui.md` in your game. The `action-2d` starter connects a [Dash button](packages/tools/cli/templates/action-2d/src/hud.tsx.txt) to the same action as the keyboard and gamepad.
 - **Inside this repo.** Use `bun run takten mcp examples/cloudstep` instead of `bunx takten@alpha mcp`. See the [CLI and MCP guide](packages/tools/cli/README.md#editing-from-outside-the-editor) for full details and editing rules.
 
 ## Examples

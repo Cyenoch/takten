@@ -45,6 +45,17 @@ test("readProjectTemplate returns pure deduplicated byte-identical files across 
     expect(byPath.size).toBe(planned.length);
     expect(planned.some((item) => item.relativePath.endsWith(".ts.txt"))).toBe(false);
     expect(byPath.has("src/main.test.ts")).toBe(true);
+    const instructions = new TextDecoder().decode(byPath.get("AGENTS.md"));
+    const entry = template === "fullstack-rpc" ? "src/client/main.ts" : "src/main.ts";
+    expect(byPath.has(entry)).toBe(true);
+    expect(instructions).toContain(`\`${entry}\``);
+    expect(instructions).toContain("@takten/ui-kit");
+    expect(instructions).toContain(".takten/docs/game-ui.md");
+    expect(byPath.has(".takten/docs/game-ui.md")).toBe(true);
+    if (template === "action-2d") {
+      expect(instructions).toContain("src/hud.tsx");
+      expect(byPath.has("src/hud.tsx")).toBe(true);
+    }
     expect(new TextDecoder().decode(byPath.get("bunfig.toml"))).toBe(
       '[fmt]\nprintWidth = 100\n\n[test]\npreload = ["@takten/build/tsx-preload"]\n',
     );

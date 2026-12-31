@@ -4,6 +4,10 @@ import { basename, dirname, join, posix, resolve } from "node:path";
 
 const TEMPLATES_DIR = resolve(import.meta.dir, "../templates");
 
+export function readGameUiGuide(): Promise<string> {
+  return Bun.file(join(TEMPLATES_DIR, "game-ui.md")).text();
+}
+
 export const TEMPLATES = ["blank", "action-2d", "fullstack-rpc"] as const;
 
 export type TemplateId = (typeof TEMPLATES)[number];
@@ -161,6 +165,27 @@ export async function readProjectTemplate(
     existingTaktenBytes !== undefined
       ? (JSON.parse(new TextDecoder().decode(existingTaktenBytes)) as Record<string, unknown>)
       : {};
+  const entry = existingConfig.entry ?? "src/main.ts";
+  byPath.set(".takten/docs/game-ui.md", encodeUtf8(await readGameUiGuide()));
+  byPath.set(
+    "AGENTS.md",
+    encodeUtf8(
+      [
+        "# Game UI",
+        "",
+        "Build HUDs, menus, dialogs and touch controls on the game canvas in Takten TSX.",
+        "Use `@takten/ui` for layout and signals and `@takten/ui-kit` for controls.",
+        "Keep HTML and React DOM in the browser host or admin site.",
+        "",
+        template === "action-2d"
+          ? "Edit `src/hud.tsx`. Follow the Dash button through `src/setup.ts` and `src/main.ts`."
+          : `Add \`hud.tsx\` beside \`${entry}\`. Route game input through \`ui.input\`.`,
+        "Start with `.takten/docs/game-ui.md` or MCP `ui.guide`. Run `takten docs` to refresh the example.",
+        "Run `takten check` and try the control in `takten dev` or inspect a live run with MCP `ui.layout_tree`.",
+        "",
+      ].join("\n"),
+    ),
+  );
   byPath.set(
     "takten.json",
     encodeUtf8(`${JSON.stringify({ ...existingConfig, name: trimmedName }, null, 2)}\n`),

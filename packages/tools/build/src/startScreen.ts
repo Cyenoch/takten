@@ -104,6 +104,14 @@ export function resolveStartScreenFile(
   );
 }
 
+/** Candidate paths in build order, also used to identify the loading screen in a typechecked game. */
+export function startScreenModuleCandidates(use: string): string[] {
+  const normalized = use.replaceAll("\\", "/");
+  return extname(normalized) !== ""
+    ? [normalized]
+    : [normalized, ...START_SCREEN_MODULE_EXTS.map((ext) => `${normalized}${ext}`)];
+}
+
 /**
  * Resolves `startScreen.use` inside `project.root`, rejecting traversal and symbolic links.
  */
@@ -115,13 +123,7 @@ export function resolveStartScreenModule(project: Project, use: string): string 
       { severity: "error", code: "start-screen-module", message, file, path },
     ]);
   };
-  const normalized = use.replaceAll("\\", "/");
-  const candidates =
-    extname(normalized) !== ""
-      ? [normalized]
-      : [normalized, ...START_SCREEN_MODULE_EXTS.map((ext) => `${normalized}${ext}`)];
-
-  for (const candidate of candidates) {
+  for (const candidate of startScreenModuleCandidates(use)) {
     const resolved = resolveContainedFileResult(project.root, candidate, {
       allowBackslash: true,
       field: "startScreen.use",

@@ -2,11 +2,19 @@ import { expect, test } from "bun:test";
 import { With } from "@takten/ecs";
 import { createTestGame } from "@takten/build/testing";
 import { Transform2D } from "@takten/transform";
+import { type InspectedNode, UiApi } from "@takten/ui";
 
 import { ArenaState, Hero } from "./components";
 
+function hudText(node: InspectedNode): string[] {
+  return node.text ? [node.text] : node.children.flatMap(hudText);
+}
+
 test("hero collects gems along the arena and stops at Box2D tilemap StaticGround2D walls", async () => {
   const game = await createTestGame(import.meta.dir, { seed: 11 });
+  const ui = game.app.get(UiApi);
+  game.app.frame(0);
+  expect(hudText(ui.inspect())).toContain("Gems 0/2");
   const [hero] = game.entities(With(Hero));
   if (!hero) throw new Error("the scene has no hero");
 
@@ -16,6 +24,8 @@ test("hero collects gems along the arena and stops at Box2D tilemap StaticGround
   // Move right through both gems and continue into the right tilemap wall (x = 576).
   game.hold("move.right");
   game.step(150);
+  game.app.frame(0);
+  expect(hudText(ui.inspect())).toContain("Gems 2/2");
 
   const endX = game.app.world.get(hero, Transform2D).x;
   const stats = game.app.world.resource(ArenaState);
@@ -26,6 +36,43 @@ test("hero collects gems along the arena and stops at Box2D tilemap StaticGround
   // Wall starts at column 9 (9 * 64 = 576) and hero circle radius is 20.
   expect(endX).toBeLessThanOrEqual(557);
   game.close();
+});
+
+test("holding the HUD button dashes once and replays the dash after a rewind", async () => {
+  const game = await createTestGame(import.meta.dir, {
+    seed: 42,
+    viewport: {
+      width: 320,
+      height: 568,
+      safeArea: { top: 40, right: 12, bottom: 24, left: 12 },
+    },
+  });
+  try {
+    game.frame();
+    const [hero] = game.entities(With(Hero));
+    if (!hero) throw new Error("the scene has no hero");
+    const cooldown = () => game.app.world.getField(hero, Hero, "dashCooldown");
+    // The right thumb rests 72 px from the bottom-right corner of the safe area.
+    const touch = { id: 1, pointerType: "touch", x: 236, y: 472 } as const;
+    const button = game.app.get(UiApi).hitTest(touch.x, touch.y);
+    expect(button?.role).toBe("button");
+    expect(button?.label).toBe("Dash Ready");
+    game.platform.input.emit({ ...touch, type: "pointerdown", buttons: 1 });
+    game.frame();
+    const dashStep = game.stepIndex;
+    expect(cooldown()).toBe(30);
+    expect(button?.label).toBe("Dash Recharging");
+    expect(button?.disabled).toBe(true);
+    game.frame(30);
+    expect(cooldown()).toBe(0);
+    expect(button?.label).toBe("Dash Ready");
+    expect(button?.disabled).toBe(false);
+    game.platform.input.emit({ ...touch, type: "pointerup", buttons: 0 });
+    game.goTo(dashStep);
+    expect(cooldown()).toBe(30);
+  } finally {
+    await game.close();
+  }
 });
 
 test("simulation is bit-deterministic for the same seed and input sequence", async () => {

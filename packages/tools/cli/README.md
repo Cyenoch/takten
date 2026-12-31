@@ -16,7 +16,7 @@ Link `@takten/cli` in a consuming project's `devDependencies` (`"@takten/cli": "
 
 | Command                                                                                                                                                             | Does                                                                                                                                                                                                                                                                                                |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `takten new <dir> [--template empty]`                                                                                                                               | Creates a project in a new or empty folder.                                                                                                                                                                                                                                                         |
+| `takten new <dir> [--template blank\|action-2d\|fullstack-rpc]`                                                                                                     | Creates a game with canvas UI guidance in `AGENTS.md`. The action starter includes a playable TSX HUD.                                                                                                                                                                                              |
 | `takten admin init [dir] [--json]`                                                                                                                                  | Creates the editable [admin console](#game-administration) and its local demo in `admin/`.                                                                                                                                                                                                          |
 | `takten admin export [dir] [--json]`                                                                                                                                | Packs the project's browser client, TypeScript declarations and OpenAPI 3.1 document into `dist/admin-api/`.                                                                                                                                                                                        |
 | `takten dev [dir] [--port 3100] [--host localhost] [--scene target] [--room-peers 2]`                                                                               | Serves the game. After a change it [goes on where it was](#changes-while-the-game-runs). `--host 0.0.0.0` opens it to phones on the network; otherwise it only answers for `localhost`. Add `--room-peers 2` to serve a single paired A/B playtest URL against the configured bundled room backend. |
@@ -32,7 +32,7 @@ Link `@takten/cli` in a consuming project's `devDependencies` (`"@takten/cli": "
 | `takten mcp [dir]`                                                                                                                                                  | Lets agents read, edit, run and look at the project, over stdio.                                                                                                                                                                                                                                    |
 | `takten audit [dir] [--target name] [--ignore-unused-assets <glob>]`                                                                                                | Stages the selected clients and reports failed checks, unreferenced assets and package sizes.                                                                                                                                                                                                       |
 | `takten release`, `symbolicate`, `preview`, `upload`                                                                                                                | See `@takten/release` in `tools/release`.                                                                                                                                                                                                                                                           |
-| `takten docs [dir]`                                                                                                                                                 | Writes `.takten/docs`: a page for each component that scenes may use, the project's own too, and for each command. Start with `llms.txt`.                                                                                                                                                           |
+| `takten docs [dir]`                                                                                                                                                 | Writes the project component and command reference and a working game UI example to `.takten/docs`. Start with `llms.txt`.                                                                                                                                                                          |
 | `takten types [dir] [--check]`                                                                                                                                      | Writes `.takten/`, which `tsc` needs in a fresh clone. With `--check`, verifies `.takten/` matches current inputs without modifying files.                                                                                                                                                          |
 | `takten migrate-vfx [dir] [--json]`                                                                                                                                 | With the Editor closed, validate saved `.vfx.json` files and their target overrides together, then upgrade v1 compositions to v2. A failed upgrade restores earlier files.                                                                                                                          |
 
@@ -557,6 +557,21 @@ export const configure = (options: AppOptions, start: { readonly scene?: string 
 
 A game whose scenes use asset kinds that a plugin resolves also exports `resolveAsset`, e.g.
 `(app) => app.get(Animations).resolveAsset`.
+
+### Game UI
+
+Build player-facing UI in Takten TSX with `@takten/ui` and `@takten/ui-kit`.
+Open `.takten/docs/game-ui.md` for a [controls dialog](templates/game-ui.md) you can add to the client.
+New games include it immediately. Run `takten docs` to regenerate it in an existing checkout.
+MCP `ui.guide` returns the same example directly.
+
+To see gameplay input in action, run `takten new arena --template action-2d` and open
+`arena/src/hud.tsx`. The Dash button sends the same action as a key or gamepad press.
+Use MCP `ui.layout_tree` with a `run_start` handle to inspect the mounted controls.
+
+CLI and MCP `check` flag common browser overlays in game code with a `dom-game-ui` warning.
+The location and suggested fix help you move controls onto the canvas before shipping to mini games.
+Web hosts and the separate admin console can use HTML.
 
 ### Start screen
 
