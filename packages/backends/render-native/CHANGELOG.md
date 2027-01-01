@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.11](https://github.com/Cyenoch/takten/compare/@takten/render-native@0.1.0-alpha.10...@takten/render-native@0.1.0-alpha.11) (2027-01-01)
+
+
+### Bug Fixes
+
+* **render-native:** tint UI content without painting transparent pixels ([1f5dca3](https://github.com/Cyenoch/takten/commit/1f5dca30e218ab49ffa9e2daeaaad3a2d3b3baf1))
+* **render-native:** tint UI content without painting transparent pixels ([5968509](https://github.com/Cyenoch/takten/commit/59685091f710395576238c3270e866f46816e386))
+
 ## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/render-native@0.1.0-alpha.9...@takten/render-native@0.1.0-alpha.10) (2026-12-31)
 
 
