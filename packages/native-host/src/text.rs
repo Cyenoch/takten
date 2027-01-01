@@ -346,11 +346,17 @@ impl TextEngine {
         const MAX_FACE_MATCHES: usize = 256;
         // cosmic-text's script fallbacks require the exact weight. Match the platform
         // family through fontdb instead, so a 700 request can use a 600 static face.
-        let mut platform = PlatformFallback
-            .script_fallback(Script::Han, han_locale(self.font_system.locale()))
-            .iter()
-            .copied()
-            .map(Family::Name);
+        let locale = han_locale(self.font_system.locale());
+        let platform = PlatformFallback.script_fallback(Script::Han, locale).iter();
+        // PingFang is a downloadable asset on some Macs. Keep a local Chinese
+        // sans family ahead of the shaper's per-character, cross-script fallback.
+        #[cfg(target_os = "macos")]
+        let platform = platform.chain(match locale {
+            "ja" | "ko" => &[][..],
+            "zh-TW" | "zh-HK" => &["Hiragino Sans CNS", "Heiti TC"],
+            _ => &["Hiragino Sans GB", "Heiti SC"],
+        });
+        let mut platform = platform.copied().map(Family::Name);
         let mut select = |family| {
             if self.han_faces.len() >= MAX_FACE_MATCHES {
                 self.han_faces.clear();
@@ -734,41 +740,101 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn installed_sans(engine: &TextEngine, families: &[&'static str]) -> &'static str {
+        families
+            .iter()
+            .copied()
+            .find(|name| installed_family(engine.font_system.db(), name).is_some())
+            .unwrap_or_else(|| panic!("expected a system sans face from {families:?}"))
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn bold_system_han_uses_the_nearest_local_sans_face() {
         let mut engine = TextEngine::new();
         let db = std::mem::take(engine.font_system.db_mut());
         engine.font_system = FontSystem::new_with_locale_and_db("zh-CN".into(), db);
+        let reference = installed_sans(&engine, &["PingFang SC", "Hiragino Sans GB"]);
         let system = r#"system-ui, -apple-system, "PingFang SC", sans-serif"#;
-        for sample in ["雾", "松", "雾松", "继续游戏", "存档管理", "雾，松。"] {
-            let expected = engine.measure("PingFang SC", 600, false, 48.0, sample);
+        for sample in ["雾", "松", "雾松湖", "继续游戏", "存档管理", "雾，松。"] {
+            let expected = engine.measure(reference, 600, false, 48.0, sample);
             assert_eq!(
                 engine.measure(system, 700, false, 48.0, sample),
                 expected,
-                "{sample}"
+                "{sample} ({reference})"
             );
             assert!(
                 glyph_masks(&mut engine, system, sample, 700)
-                    == glyph_masks(&mut engine, "PingFang SC", sample, 600),
-                "{sample}"
+                    == glyph_masks(&mut engine, reference, sample, 600),
+                "{sample} ({reference})"
             );
         }
         assert!(
             glyph_masks(&mut engine, "Helvetica", "雾松", 700)
-                == glyph_masks(&mut engine, "PingFang SC", "雾松", 600)
+                == glyph_masks(&mut engine, reference, "雾松", 600)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_han_stays_in_a_regional_sans_family_without_pingfang() {
+        let mut engine = TextEngine::new();
+        let mut db = std::mem::take(engine.font_system.db_mut());
+        let optional: Vec<_> = db
+            .faces()
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.starts_with("PingFang") || name == "Hiragino Sans CNS")
+            })
+            .map(|face| face.id)
+            .collect();
+        for id in optional {
+            db.remove_face(id);
+        }
+        for (locale, family, weight) in [
+            ("zh-CN", "Hiragino Sans GB", 600),
+            ("zh-Hant-TW", "Heiti TC", 400),
+        ] {
+            engine.font_system = FontSystem::new_with_locale_and_db(locale.into(), db.clone());
+            let expected = engine
+                .font_system
+                .db()
+                .query(&fontdb::Query {
+                    families: &[Family::Name(family)],
+                    weight: Weight(weight),
+                    ..Default::default()
+                })
+                .unwrap();
+            let sample = "雾松湖，继续游戏。存档管理";
+            let buffer = engine.shape("system-ui", 700, false, 48.0, sample);
+            let run = buffer.layout_runs().next().unwrap();
+            assert_eq!(run.glyphs.len(), sample.chars().count());
+            for glyph in run.glyphs {
+                assert_ne!(glyph.glyph_id, 0);
+                assert_eq!(glyph.font_id, expected, "{locale}: expected {family}");
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn system_han_keeps_the_locale_and_respects_explicit_faces() {
         let mut engine = TextEngine::new();
+        let simplified = installed_sans(&engine, &["PingFang SC", "Hiragino Sans GB"]);
+        let traditional = installed_sans(&engine, &["Hiragino Sans CNS", "Heiti TC"]);
         for (locale, family) in [
             ("ja-JP", "Hiragino Sans"),
             ("ko-KR", "Apple SD Gothic Neo"),
-            ("zh-Hant-HK", "PingFang HK"),
-            ("zh-Hant-TW", "PingFang TC"),
-            ("en-US", "PingFang SC"),
+            (
+                "zh-Hant-HK",
+                installed_sans(&engine, &["PingFang HK", traditional]),
+            ),
+            (
+                "zh-Hant-TW",
+                installed_sans(&engine, &["PingFang TC", traditional]),
+            ),
+            ("en-US", simplified),
         ] {
             let db = std::mem::take(engine.font_system.db_mut());
             engine.font_system = FontSystem::new_with_locale_and_db(locale.into(), db);
@@ -784,7 +850,7 @@ mod tests {
         );
         engine.load_font("title", FONT).unwrap();
         let mut expected = glyph_masks(&mut engine, "title", "设置A", 400);
-        expected.extend(glyph_masks(&mut engine, "PingFang SC", "松", 600));
+        expected.extend(glyph_masks(&mut engine, simplified, "松", 600));
         assert!(glyph_masks(&mut engine, "title, system-ui", "设置A松", 700) == expected);
     }
 
