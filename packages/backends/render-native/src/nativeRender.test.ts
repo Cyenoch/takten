@@ -119,7 +119,8 @@ describe("batcher.wgsl", () => {
     expect(src).toContain("@fragment fn mainFragment");
 
     const flashing = batchWgsl(2, true, true);
-    expect(flashing).toContain("@location(4) aFlash: vec4<f32>");
+    expect(flashing).toContain("@location(3) aTags: vec4<u32>");
+    expect(flashing).toContain("@location(3) flash: vec3<f32>");
     expect(flashing).toContain("uTexture1");
   });
 });

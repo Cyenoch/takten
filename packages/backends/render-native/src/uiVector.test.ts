@@ -4,11 +4,15 @@ import { buildApp, createApp } from "@takten/core";
 import { runTest } from "@takten/core/testing";
 import { Platform } from "@takten/platform";
 import { nativePlatform, type NativeHostBindings } from "@takten/platform/native";
+import { MeshWriter } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { textPlugin } from "@takten/text";
 import { transformPlugin } from "@takten/transform";
 import {
   Box,
+  Drawing,
+  Icon,
+  Image,
   Scroll,
   setConcealed,
   signal,
@@ -355,6 +359,74 @@ test("mapped clips intersect at device resolution, restore for siblings, and sup
     ]);
     reveal.set(0);
     expect(frame().indices.length).toBe(12);
+  }));
+
+test("hover and disabled washes tint batched icons and meshes and leave missing images empty", () =>
+  withNativeUi((ui, frame) => {
+    const disabled = signal(false);
+    const mesh = new MeshWriter();
+    mesh.rect(0, 0, 24, 24, 0, 0, 1, 1);
+    ui.mount(() =>
+      Box(
+        {
+          ...overlay,
+          width: 96,
+          height: 96,
+          disabled,
+          transition: "none",
+          hoverStyle: { wash: "#ff000080" },
+          disabledStyle: { wash: "#00ff00" },
+          onPress() {},
+        },
+        [
+          Icon({ name: "minus", size: 24, color: 0x0000ff }),
+          Image({ src: 0, width: 24, height: 24 }),
+          Drawing({ width: 24, height: 24, draw: () => mesh.build() }),
+          Icon({ name: "minus", size: 24, wash: "#ffffff" }),
+        ],
+      ),
+    );
+    const normal = frame();
+    expect(normal.indices).toHaveLength(18);
+    const firstColor = (f: Frame) => Array.from(f.vertices.subarray(4, 8));
+    // The middle quad carries straight RGBA in the host's fourth tag, one per vertex.
+    const meshWash = (f: Frame) => {
+      const words = new Uint32Array(f.vertices.buffer);
+      return [4, 5, 6, 7].map((vertex) => words[vertex * VERTEX_STRIDE_WORDS + 11]);
+    };
+    expect(meshWash(normal)).toEqual([0, 0, 0, 0]);
+    expect(firstColor(normal)).toEqual([0, 0, 1, 1]);
+    ui.pointer.handle({
+      type: "pointermove",
+      id: 1,
+      pointerType: "mouse",
+      x: 20,
+      y: 20,
+      buttons: 0,
+    });
+    const hovered = frame();
+    expect(hovered.indices).toEqual(normal.indices);
+    expect(hovered.commands).toEqual(normal.commands);
+    expect(firstColor(hovered)).toEqual([Math.fround(128 / 255), 0, Math.fround(127 / 255), 1]);
+    expect(meshWash(hovered)).toEqual(Array.from({ length: 4 }, () => 0xff000080));
+    const ownWash = 8 * VERTEX_STRIDE_WORDS;
+    expect(hovered.vertices.subarray(ownWash)).toEqual(normal.vertices.subarray(ownWash));
+    ui.pointer.handle({
+      type: "pointermove",
+      id: 1,
+      pointerType: "mouse",
+      x: 200,
+      y: 200,
+      buttons: 0,
+    });
+    expect(frame().vertices).toEqual(normal.vertices);
+    disabled.set(true);
+    const dimmed = frame();
+    expect(dimmed.indices).toEqual(normal.indices);
+    expect(dimmed.commands).toEqual(normal.commands);
+    expect(firstColor(dimmed)).toEqual([0, 1, 0, 1]);
+    expect(meshWash(dimmed)).toEqual(Array.from({ length: 4 }, () => 0x00ff00ff));
+    expect(dimmed.vertices.subarray(ownWash)).toEqual(normal.vertices.subarray(ownWash));
   }));
 
 test("a painted ancestor tints ink outside its box and respects a vector's own wash", () =>

@@ -465,7 +465,7 @@ export class NativeRender extends RenderBase {
   /** Registers built-in WGSL sprite/mesh/additive/UI-SDF pipelines with `libtakten_native`. */
   registerBuiltinShaders(): void {
     if (this.shadersRegistered || this.disposed) return;
-    const batchSrc = utf8.encode(batchWgsl(1, false, false));
+    const batchSrc = utf8.encode(batchWgsl(1, true, false));
     const rc1 = this.bindings.registerShader(this.hostPtr, BUILTIN_SHADER_BATCH, batchSrc, 0);
     if (rc1 < 0) {
       throw new Error(`[render-native] failed to register batch shader (code ${rc1})`);

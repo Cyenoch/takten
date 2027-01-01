@@ -1,7 +1,6 @@
 /**
- * Shared WGSL global uniforms and sprite batch shader matching
- * `packages/backends/render-pixi/src/wgsl.ts` and `batcher.wgsl.ts` verbatim,
- * with zero `pixi.js` or DOM dependencies.
+ * Native batch shader with the same premultiplied colour math as the Pixi batcher.
+ * The host's 48-byte vertex carries the wash in the last word of aTags.
  */
 
 export const GLOBALS = `
@@ -45,14 +44,19 @@ struct BatchOut {
   @location(1) aUV: vec2<f32>,
   @location(2) aColor: vec4<f32>,
   @location(3) aTags: vec4<u32>,
-  ${flashing ? "@location(4) aFlash: vec4<f32>," : ""}
 ) -> BatchOut {
   var out: BatchOut;
   out.uv = aUV;
   out.texture = aTags.x;
   let color = vec4<f32>(aColor.rgb * aColor.a, aColor.a) * globalUniforms.uWorldColorAlpha;
   out.color = vec4<f32>(color.rgb, color.a * (1.0 - f32(aTags.z) * ${merging ? "1.0" : "0.0"}));
-  ${flashing ? "out.color = vec4<f32>(out.color.rgb * (1.0 - aFlash.a), out.color.a);\n  out.flash = aFlash.rgb * aFlash.a * color.a;" : ""}
+  ${
+    flashing
+      ? `let wash = unpack4x8unorm(aTags.w).abgr;
+  out.color = vec4<f32>(out.color.rgb * (1.0 - wash.a), out.color.a);
+  out.flash = wash.rgb * wash.a * color.a;`
+      : ""
+  }
   var p = (globalUniforms.uProjectionMatrix * globalUniforms.uWorldTransformMatrix * vec3<f32>(aPosition, 1.0)).xy;
   let size = globalUniforms.uResolution;
   if (aTags.y == 1u) { p = floor((p * 0.5 + 0.5) * size + 0.5) / size * 2.0 - 1.0; }

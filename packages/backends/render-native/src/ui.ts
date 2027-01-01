@@ -12,6 +12,7 @@ import {
   originInParent,
   resolveCanvasGroup,
   textLayoutOf,
+  toRgbNumber,
   UiApi,
   writeNodeRadii,
   type IconShape,
@@ -23,7 +24,7 @@ import {
 import { Effect, Layer } from "effect";
 
 import type { NativeContributor, NativeRender } from "./backend";
-import { BUILTIN_SHADER_BATCH, WHITE_TEX_ID, type NativeBatchBuffer } from "./batch";
+import { BUILTIN_SHADER_BATCH, packRgbaU32, WHITE_TEX_ID, type NativeBatchBuffer } from "./batch";
 import { drawNativeTextLayout } from "./text";
 import { UI_SDF_ARC } from "./uiSdf.wgsl";
 
@@ -254,6 +255,7 @@ function drawUiImage(
   tintG: number,
   tintB: number,
   alpha: number,
+  wash: number,
 ): void {
   if (img.texture === 0 || w <= 0 || h <= 0 || alpha <= 0) return;
   const tex = render.resolveTexture(img.texture);
@@ -304,6 +306,8 @@ function drawUiImage(
       BUILTIN_SHADER_BATCH,
       tex.texId,
       mesh.colors,
+      0,
+      wash,
     );
     return;
   }
@@ -384,6 +388,9 @@ function drawUiImage(
     alpha,
     BUILTIN_SHADER_BATCH,
     tex.texId,
+    0,
+    0,
+    wash,
   );
 }
 
@@ -1044,6 +1051,9 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                 else applyScissor(batch, nextScissor, contentTarget);
               }
 
+              // The batch shader applies this colour through the sampled alpha, including glyph edges.
+              const contentWash = wash ? packRgbaU32(toRgbNumber(wash), wash[3], false) : 0;
+
               // 5. Image content
               if (node.image) {
                 const hasTint = paint.color[3] > 0;
@@ -1063,6 +1073,7 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                   hasTint ? paint.color[1] / 255 : 1,
                   hasTint ? paint.color[2] / 255 : 1,
                   alpha * (hasTint ? paint.color[3] : 1),
+                  contentWash,
                 );
               }
 
@@ -1079,9 +1090,9 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                   mD,
                   mTx,
                   mTy,
-                  paint.color[0] / 255,
-                  paint.color[1] / 255,
-                  paint.color[2] / 255,
+                  colorChannel(paint.color[0], 0, wash),
+                  colorChannel(paint.color[1], 1, wash),
+                  colorChannel(paint.color[2], 2, wash),
                   paint.color[3] * alpha,
                 );
               }
@@ -1112,6 +1123,8 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                   BUILTIN_SHADER_BATCH,
                   WHITE_TEX_ID,
                   mesh.colors,
+                  0,
+                  contentWash,
                 );
               }
 
@@ -1149,6 +1162,7 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                       g: tg,
                       b: tb,
                       a: ta,
+                      wash: contentWash,
                       ...(inh?.outline && {
                         outlineWidth: inh.outline.width,
                         outlineR: inh.outline.color[0] / 255,
@@ -1201,6 +1215,7 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                       g: ((lbl.color >>> 8) & 0xff) / 255,
                       b: (lbl.color & 0xff) / 255,
                       a: lbl.alpha * alpha,
+                      wash: contentWash,
                       outlineWidth: fontDef.outlineWidth,
                       outlineR: ((fontDef.outlineColor >>> 16) & 0xff) / 255,
                       outlineG: ((fontDef.outlineColor >>> 8) & 0xff) / 255,
@@ -1211,54 +1226,6 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                     },
                   );
                 }
-              }
-
-              // Apply the existing content overlay before children inherit their own wash.
-              if (
-                wash &&
-                w > 0 &&
-                h > 0 &&
-                (node.image || node.icon || node.drawing || node.text || node.labels)
-              ) {
-                emitSdfRect(
-                  batch,
-                  mA,
-                  mB,
-                  mC,
-                  mD,
-                  mTx,
-                  mTy,
-                  halfW,
-                  halfH,
-                  halfW,
-                  halfH,
-                  1,
-                  1,
-                  rTL,
-                  rTR,
-                  rBR,
-                  rBL,
-                  0,
-                  0,
-                  0,
-                  0,
-                  wash[0] / 255,
-                  wash[1] / 255,
-                  wash[2] / 255,
-                  wash[3] * alpha,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                );
               }
 
               // 10. Children in painted z-order.
