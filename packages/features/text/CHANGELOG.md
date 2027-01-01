@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/text@0.1.0-alpha.5...@takten/text@0.1.0-alpha.6) (2027-01-01)
+
+
+### Bug Fixes
+
+* **text:** keep visible HUD glyphs during font loading and warm-up ([f0b1cde](https://github.com/Cyenoch/takten/commit/f0b1cde5ae300946b7bf68783ae888abf047ed31))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/text@0.1.0-alpha.4...@takten/text@0.1.0-alpha.5) (2026-12-30)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/navigation@0.1.0-alpha.7...@takten/navigation@0.1.0-alpha.8) (2027-01-01)
+
+
+### Features
+
+* **navigation:** find the cheapest route to any available graph point ([eb6284d](https://github.com/Cyenoch/takten/commit/eb6284d7a91eaf8e17a3ce0ed51fd55e47fdb339))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/navigation@0.1.0-alpha.6...@takten/navigation@0.1.0-alpha.7) (2026-12-30)
 
 

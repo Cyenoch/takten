@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.14](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.13...@takten/build@0.1.0-alpha.14) (2027-01-01)
+
+
+### Features
+
+* **cli:** guide game authors toward canvas UI ([7b93498](https://github.com/Cyenoch/takten/commit/7b93498d62d1be730c25e620f5fcba452302302f))
+* **cli:** guide game authors toward canvas UI ([66fff0a](https://github.com/Cyenoch/takten/commit/66fff0a73d64471b796a47984ab18cc844f3930b))
+
 ## [0.1.0-alpha.13](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.12...@takten/build@0.1.0-alpha.13) (2026-12-31)
 
 

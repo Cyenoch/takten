@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.12](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.11...@takten/render-pixi@0.1.0-alpha.12) (2027-01-01)
+
+
+### Bug Fixes
+
+* **text:** keep visible HUD glyphs during font loading and warm-up ([f0b1cde](https://github.com/Cyenoch/takten/commit/f0b1cde5ae300946b7bf68783ae888abf047ed31))
+
 ## [0.1.0-alpha.11](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.10...@takten/render-pixi@0.1.0-alpha.11) (2026-12-31)
 
 
