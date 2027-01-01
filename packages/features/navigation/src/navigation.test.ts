@@ -1997,6 +1997,90 @@ test("a graph finds the cheapest way over open points and one-way connections", 
   expect(graph.closestPoint(9, 1, (p) => p !== 1)).toBe(0);
 });
 
+test("a graph chooses the cheapest reachable station with the current point weights", () => {
+  const graph = new NavGraph({
+    points: [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 0, y: 2 },
+      { x: 0, y: 3 },
+    ],
+    edges: [
+      { from: 0, to: 1 },
+      { from: 0, to: 2, oneWay: true },
+      { from: 2, to: 3 },
+    ],
+  });
+  const stations = [1, 3] as const;
+  const weights = [1, 4, 1, 1];
+  const cost = (point: number) => weights[point]!;
+  expect(graph.findPathToAny(0, stations, cost)).toEqual([0, 2, 3]);
+  weights[2] = Infinity;
+  expect(graph.findPathToAny(0, stations, cost)).toEqual([0, 1]);
+  weights[2] = 1;
+  expect(graph.findPathToAny(0, stations, cost)).toEqual([0, 2, 3]);
+  expect(graph.findPathToAny(3, [1, 0])).toBeNull();
+  expect(graph.findPath(0, 3)).toEqual([0, 2, 3]);
+});
+
+test("a graph follows the fixed route when only one distinct station is offered", () => {
+  // Both routes cost four. The fixed-goal search prefers the longer first leg.
+  const graph = new NavGraph({
+    points: [0, 1, 3, 4].map((x) => ({ x, y: 0 })),
+    edges: [
+      { from: 0, to: 1 },
+      { from: 0, to: 2 },
+      { from: 1, to: 3 },
+      { from: 2, to: 3 },
+    ],
+  });
+  const fixed = graph.findPath(0, 3);
+  expect(fixed).toEqual([0, 2, 3]);
+  expect(graph.findPathToAny(0, [3])).toEqual(fixed);
+  expect(graph.findPathToAny(0, [3, 3])).toEqual(fixed);
+});
+
+test("a graph resolves equal goal costs by point index, including zero-length links", () => {
+  const graph = new NavGraph({
+    points: [
+      { x: 0, y: 0 },
+      { x: 2, y: 0 },
+      { x: 2, y: 0 },
+      { x: 0, y: 2 },
+    ],
+    edges: [
+      { from: 0, to: 3 },
+      { from: 0, to: 2 },
+      { from: 2, to: 1 },
+    ],
+  });
+  expect(graph.findPathToAny(0, [3, 2])).toEqual([0, 2]);
+  expect(graph.findPathToAny(0, [3, 2, 1, 2])).toEqual([0, 2, 1]);
+  expect(graph.findPathToAny(0, [1, 2, 3])).toEqual([0, 2, 1]);
+  expect(graph.findPathToAny(2, [1, 2], (p) => (p === 2 ? Infinity : 1))).toEqual([2]);
+  expect(graph.findPathToAny(2, [1, 3], (p) => (p === 1 ? Infinity : 1))).toEqual([2, 0, 3]);
+});
+
+test("a graph distinguishes invalid input from an empty or unreachable goal set", () => {
+  const graph = new NavGraph({
+    points: [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 2, y: 0 },
+    ],
+    edges: [
+      { from: 0, to: 1 },
+      { from: 1, to: 2 },
+    ],
+  });
+  expect(graph.findPathToAny(0, [])).toBeNull();
+  expect(graph.findPathToAny(0, [1, 2], () => Infinity)).toBeNull();
+  expect(() => graph.findPathToAny(-1, [])).toThrow(/start -1/);
+  expect(() => graph.findPathToAny(0, [0, 3])).toThrow(/goal 3/);
+  expect(() => graph.findPathToAny(0, [1], () => NaN)).toThrow(/point 1.*weight/);
+  expect(graph.findPathToAny(0, [2])).toEqual([0, 1, 2]);
+});
+
 describe("grid path costs", () => {
   test("an agent walking around a corner never takes a round trip through a nearby link", () => {
     const from = at(3, 0);
