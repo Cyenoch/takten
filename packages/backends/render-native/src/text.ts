@@ -31,6 +31,8 @@ export interface NativeTextDrawOptions {
   readonly g: number;
   readonly b: number;
   readonly a: number;
+  /** Straight 0xRRGGBBAA wash applied to visible text and inline content. */
+  readonly wash?: number;
   /** Optional outline (in layout units). */
   readonly outlineWidth?: number;
   readonly outlineR?: number;
@@ -81,6 +83,7 @@ export function drawNativeTextLayout(
       ? Infinity
       : Math.floor(opts.visibleCharacters);
   const time = opts.time ?? 0;
+  const wash = opts.wash ?? 0;
 
   let visibleIndex = 0;
 
@@ -169,6 +172,9 @@ export function drawNativeTextLayout(
           baseA,
           BUILTIN_SHADER_BATCH,
           tex.texId,
+          0,
+          0,
+          wash,
         );
       }
       continue;
@@ -206,6 +212,9 @@ export function drawNativeTextLayout(
         baseA,
         BUILTIN_SHADER_BATCH,
         WHITE_TEX_ID,
+        0,
+        0,
+        wash,
       );
     }
 
@@ -250,6 +259,7 @@ export function drawNativeTextLayout(
         baseA,
         run.gradient,
         tex.texId,
+        wash,
       );
       continue;
     }
@@ -299,6 +309,7 @@ export function drawNativeTextLayout(
           outA,
           undefined,
           GLYPH_ATLAS_TEX_ID,
+          wash,
         );
       }
     }
@@ -343,6 +354,7 @@ export function drawNativeTextLayout(
           opts.shadowA * baseA,
           undefined,
           GLYPH_ATLAS_TEX_ID,
+          wash,
         );
       }
 
@@ -368,6 +380,7 @@ export function drawNativeTextLayout(
         baseA,
         run.gradient,
         GLYPH_ATLAS_TEX_ID,
+        wash,
       );
     }
   }
@@ -397,6 +410,7 @@ function emitGlyphQuad(
     | { readonly from: number; readonly to: number; readonly direction: "vertical" | "horizontal" }
     | undefined,
   texId: number,
+  wash: number,
 ): void {
   const px0 = mA * x0 + mC * y0 + mTx;
   const py0 = mB * x0 + mD * y0 + mTy;
@@ -431,6 +445,9 @@ function emitGlyphQuad(
       a,
       BUILTIN_SHADER_BATCH,
       texId,
+      0,
+      0,
+      wash,
     );
     return;
   }
@@ -478,6 +495,9 @@ function emitGlyphQuad(
       a,
       BUILTIN_SHADER_BATCH,
       texId,
+      0,
+      0,
+      wash,
     );
   } else {
     batch.pushColoredQuad(
@@ -515,6 +535,9 @@ function emitGlyphQuad(
       a,
       BUILTIN_SHADER_BATCH,
       texId,
+      0,
+      0,
+      wash,
     );
   }
 }

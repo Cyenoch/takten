@@ -2,11 +2,11 @@ import type { Mat2d } from "@takten/math";
 import type { NativeHostBindings, NativeHostPtr } from "@takten/platform/native";
 
 /**
- * Vertex layout matching `batchWgsl(1, false, *)`:
+ * Standard native batch vertex layout:
  *   @location(0) aPosition: vec2<f32>  (offset 0)
  *   @location(1) aUV: vec2<f32>        (offset 8)
  *   @location(2) aColor: vec4<f32>     (offset 16)
- *   @location(3) aTags: vec4<u32>      (offset 32)
+ *   @location(3) aTags: vec4<u32>      (offset 32, texture, snap, additive, straight 0xRRGGBBAA wash)
  * Total = 48 bytes (12 32-bit words) per vertex.
  */
 export const VERTEX_STRIDE_WORDS = 12;
@@ -671,6 +671,7 @@ export class NativeBatchBuffer {
     texId: number,
     pixelSnap = 0,
     additiveTag = 0,
+    wash = 0,
   ): void {
     this.pushColoredQuad(
       x0,
@@ -709,6 +710,7 @@ export class NativeBatchBuffer {
       texId,
       pixelSnap,
       additiveTag,
+      wash,
     );
   }
 
@@ -750,6 +752,7 @@ export class NativeBatchBuffer {
     texId: number,
     pixelSnap = 0,
     additiveTag = 0,
+    wash = 0,
   ): void {
     const baseVtx = this._vtxCount;
     const firstIdx = this._idxCount;
@@ -774,7 +777,7 @@ export class NativeBatchBuffer {
     u[o + 8] = 0;
     u[o + 9] = snap;
     u[o + 10] = add;
-    u[o + 11] = 0;
+    u[o + 11] = wash;
     o += VERTEX_STRIDE_WORDS;
     // v1
     f[o] = x1;
@@ -788,7 +791,7 @@ export class NativeBatchBuffer {
     u[o + 8] = 0;
     u[o + 9] = snap;
     u[o + 10] = add;
-    u[o + 11] = 0;
+    u[o + 11] = wash;
     o += VERTEX_STRIDE_WORDS;
     // v2
     f[o] = x2;
@@ -802,7 +805,7 @@ export class NativeBatchBuffer {
     u[o + 8] = 0;
     u[o + 9] = snap;
     u[o + 10] = add;
-    u[o + 11] = 0;
+    u[o + 11] = wash;
     o += VERTEX_STRIDE_WORDS;
     // v3
     f[o] = x3;
@@ -816,7 +819,7 @@ export class NativeBatchBuffer {
     u[o + 8] = 0;
     u[o + 9] = snap;
     u[o + 10] = add;
-    u[o + 11] = 0;
+    u[o + 11] = wash;
 
     const idx = this.idxData;
     idx[firstIdx] = baseVtx;
@@ -856,6 +859,7 @@ export class NativeBatchBuffer {
     texId: number,
     colors?: ArrayLike<number>,
     additiveTag = 0,
+    wash = 0,
   ): void {
     const vCount = (positions.length / 2) | 0;
     const iCount = indices.length;
@@ -898,7 +902,7 @@ export class NativeBatchBuffer {
       u[o + 8] = 0;
       u[o + 9] = 0;
       u[o + 10] = add;
-      u[o + 11] = 0;
+      u[o + 11] = wash;
       o += VERTEX_STRIDE_WORDS;
     }
 
