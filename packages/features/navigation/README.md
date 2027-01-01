@@ -173,7 +173,11 @@ createApp().use(transformPlugin).use(physics2dPlugin({ ... })).use(navigationPlu
 - An obstacle outline has up to 8 points; use several obstacles for more.
 - `@takten/navigation/authoring` has the editor hints and presets. All layers and masks use the project's `navigation` list of names.
 - Agents must not have a `ChildOf` parent. Colliders belong to physics; the map only knows its own cells, polygons and obstacles.
-- `NavGraph` finds paths between free points, such as rooms or stations.
+- `NavGraph` finds paths between free points, such as rooms or stations. Use `graph.findPath(from, to)` for a fixed destination. For a choice of stations, `graph.findPathToAny(from, stations, weightOf)` searches once and returns the cheapest route as point indices, including both ends.
+
+  Each step costs its length times the weight of the point entered. Supply a weight of at least 1 (the default) or `Infinity` to close a point. Keep weights stable during a query. For example, `graph.findPathToAny(start, stations, p => occupied.has(p) ? Infinity : 1)` uses the current reservations.
+
+  If `stations` includes the start, the result is `[start]`. Otherwise, the lowest point index wins a tie. A single distinct station gives the same route as `findPath`. An empty list or a list with no reachable station returns `null`.
 
 Benchmarks: `bun packages/features/navigation/bench/navigation.bench.ts`, and `corridors.bench.ts` beside it for groups that swap rooms.
 
