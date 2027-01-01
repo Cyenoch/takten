@@ -107,7 +107,7 @@ test("selective release:pack preserves sideEffects and rewrites workspace depend
       }
     }
 
-    // Run real npm publish --dry-run in an unauthenticated env (matching CI without ~/.npmrc).
+    // Even a dry run checks registry versions and can trigger npm's separate update check.
     const pubProc = Bun.spawn(
       [
         "bun",
@@ -127,6 +127,8 @@ test("selective release:pack preserves sideEffects and rewrites workspace depend
           ...process.env,
           HOME: tmpWork,
           NPM_CONFIG_USERCONFIG: join(tmpWork, "empty.npmrc"),
+          NPM_CONFIG_OFFLINE: "true",
+          NPM_CONFIG_UPDATE_NOTIFIER: "false",
           NPM_CONFIG_TOKEN: "",
           NODE_AUTH_TOKEN: "",
         },
