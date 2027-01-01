@@ -1598,7 +1598,10 @@ dependencies = [
  "image",
  "pollster",
  "sdl3",
+ "swash",
  "symphonia",
+ "unicode-script",
+ "unicode-segmentation",
  "wgpu",
  "wuff",
 ]

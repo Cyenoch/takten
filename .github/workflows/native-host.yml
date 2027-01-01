@@ -121,6 +121,10 @@ jobs:
       - name: Build takten_native (release)
         run: cargo build --release --locked --manifest-path packages/native-host/Cargo.toml --target ${{ matrix.rust_target }}
 
+      - name: Test native text against macOS system fonts
+        if: runner.os == 'macOS'
+        run: cargo test --release --locked --manifest-path packages/native-host/Cargo.toml --target ${{ matrix.rust_target }} --lib text::tests
+
       - name: Stage artifacts and compute SHA-256 checksums (POSIX)
         if: runner.os != 'Windows'
         run: |
